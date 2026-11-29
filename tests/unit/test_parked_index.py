@@ -381,6 +381,36 @@ async def test_put_reports_a_store_outage_as_503(monkeypatch):
     assert resp.json()["error_type"] == "ParkedIndexStoreUnavailable"
 
 
+@pytest.mark.asyncio
+async def test_put_reports_a_store_construction_failure_as_503(monkeypatch):
+    """PR #129 gate round 1, objection 2: the factory itself raising (e.g. the
+    db directory cannot be created) is the same outage, not an unhandled 500."""
+
+    def _factory():
+        raise PermissionError("cannot create db directory")
+
+    monkeypatch.setattr(decisions_module, "_get_parked_index_store", _factory)
+    resp = await _put(PATH, _body([]))
+    assert resp.status_code == 503
+    assert resp.json()["error_type"] == "ParkedIndexStoreUnavailable"
+    assert "cannot create db directory" in resp.json()["error"]
+
+
+@pytest.mark.asyncio
+async def test_put_reports_a_real_unwritable_db_parent_as_503(tmp_path, monkeypatch):
+    """The real ``ParkedIndexStore`` constructor, with a db parent that is a file."""
+    blocker = tmp_path / "not-a-dir"
+    blocker.write_text("x")
+    monkeypatch.setattr(
+        decisions_module,
+        "_get_parked_index_store",
+        lambda: ParkedIndexStore(db_path=str(blocker / "sub" / "magickit.db")),
+    )
+    resp = await _put(PATH, _body([]))
+    assert resp.status_code == 503
+    assert resp.json()["error_type"] == "ParkedIndexStoreUnavailable"
+
+
 def test_parked_route_does_not_collide_with_the_material_route():
     from tests.route_table import route_table
 

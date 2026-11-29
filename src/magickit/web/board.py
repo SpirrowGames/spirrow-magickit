@@ -114,6 +114,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from urllib.parse import quote
 
 from fastapi import APIRouter, Form, Request
 from fastapi.responses import HTMLResponse
@@ -1678,10 +1679,14 @@ def _build_parked(
                 }
             )
             thread = live.threads.get((project, thread_id))
+            # Path segments are percent-encoded (safe=""): the receiver accepts
+            # any non-empty string, and an id like ``T#1`` / ``a/b`` / ``x?y``
+            # must link to itself, not to a fragment, a deeper path or a query.
+            p_seg, t_seg = quote(project, safe=""), quote(thread_id, safe="")
             row = ParkedRow(
                 thread_id=thread_id,
                 title=str((thread or {}).get("title") or thread_id),
-                href=f"/ui/projects/{project}/threads/{thread_id}",
+                href=f"/ui/projects/{p_seg}/threads/{t_seg}",
                 last_msg_at=parse_ts(raw.get("last_msg_at")),
                 last_msg_at_raw=raw.get("last_msg_at"),
                 detail=ask_detail,
@@ -1697,7 +1702,7 @@ def _build_parked(
                 )
                 row.has_material = matched
                 if matched:
-                    row.material_href = f"/dashboard/decisions/{project}/{thread_id}"
+                    row.material_href = f"/dashboard/decisions/{p_seg}/{t_seg}"
                     row.has_card = f"decision:{project}:{thread_id}" in card_keys
             groups[ask].rows.append(row)
         for group in groups.values():

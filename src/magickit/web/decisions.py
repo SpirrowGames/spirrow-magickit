@@ -2010,8 +2010,11 @@ async def put_parked_index(
         seen.add(row["thread_id"])
         rows.append(row)
 
-    store = _get_parked_index_store()
     try:
+        # Acquisition is inside the guard: constructing the store creates the
+        # db directory, and a failure there is the same outage as a failed
+        # write (503), not an unhandled 500.
+        store = _get_parked_index_store()
         result = await store.replace(
             project,
             {

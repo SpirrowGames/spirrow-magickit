@@ -367,3 +367,48 @@ async def test_the_fragment_escapes_thread_ids(temp_db_path, monkeypatch):
 
     assert "<img src=x" not in html
     assert "&lt;img src=x" in html
+
+
+# --- links: reserved characters are encoded per path segment ----------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("thread_id", "encoded"),
+    [("T#1", "T%231"), ("a/b", "a%2Fb"), ("x?y", "x%3Fy"), ("sp ace", "sp%20ace")],
+)
+async def test_links_encode_reserved_characters_in_the_thread_id(
+    temp_db_path, monkeypatch, thread_id, encoded
+):
+    """PR #129 gate round 1, objection 1: ``T#1`` must not link to thread ``T``."""
+    _no_deploys(monkeypatch)
+    await _put_material(temp_db_path, project="p", thread_id=thread_id, head="msg-9")
+    await _sync(temp_db_path, "p", [_row(thread_id, head="msg-9")])
+
+    context = await _collect(_adapter(), _settings(temp_db_path))
+
+    (row,) = _group(_projects(context)["p"], "decision").rows
+    assert row.href == f"/ui/projects/p/threads/{encoded}"
+    assert row.material_href == f"/dashboard/decisions/p/{encoded}"
+
+
+@pytest.mark.asyncio
+async def test_links_encode_reserved_characters_in_the_project(temp_db_path, monkeypatch):
+    _no_deploys(monkeypatch)
+    await _sync(temp_db_path, "a/b#c", [_row("T-1")])
+
+    context = await _collect(_adapter(), _settings(temp_db_path))
+
+    (row,) = _group(_projects(context)["a/b#c"], "decision").rows
+    assert row.href == "/ui/projects/a%2Fb%23c/threads/T-1"
+
+
+@pytest.mark.asyncio
+async def test_the_rendered_link_carries_the_encoded_segment(temp_db_path, monkeypatch):
+    _no_deploys(monkeypatch)
+    await _sync(temp_db_path, "p", [_row("T#1")])
+
+    html = await _render(temp_db_path, _adapter())
+
+    assert 'href="/ui/projects/p/threads/T%231"' in html
+    assert 'href="/ui/projects/p/threads/T#1"' not in html
