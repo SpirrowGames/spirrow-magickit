@@ -1146,6 +1146,16 @@ textarea {
 .board-empty { font-size: 12px; padding: 4px 2px; }
 .board-trust { margin-top: 16px; font-size: 12px; line-height: 1.6; }
 
+/* 人待ち欄 (カンバンとは別の一覧) */
+.board-parked { margin-top: 24px; }
+.board-parked-head h2 { margin: 0 0 4px; font-size: 16px; }
+.board-parked-project { margin-top: 12px; }
+.board-parked-project h3 { margin: 0 0 4px; font-size: 14px; }
+.board-parked-group h4 { margin: 6px 0 2px; font-size: 13px; }
+.board-parked-rows { margin: 0 0 4px; padding-left: 18px; font-size: 13px; }
+.board-parked-row > * { margin-right: 6px; }
+.board-parked-unsynced { font-weight: 600; color: var(--gray-500); }
+
 @media (max-width: 900px) {
     .board-columns { grid-template-columns: minmax(0, 1fr); }
 }

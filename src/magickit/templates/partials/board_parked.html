@@ -1,0 +1,73 @@
+{#
+  人待ち欄 (T-board-parked-index-intake-and-human-wait-sections)。カンバンの
+  カードではなく一覧。中身は mindwire が PUT した project ごとの集合で、
+  board は分類し直さない (lane は board.py の _decision_ask が写す)。
+
+  空欄を「0」に見せない: store が読めなければ「読めません」、一度も受信して
+  いない project は「未同期」、受信が古ければ stale の帯。
+#}
+<section class="board-parked" aria-label="人待ち">
+    <header class="board-parked-head">
+        <h2>人待ち{% if not parked.error %} <span class="board-count">{{ parked.total }}</span>{% endif %}</h2>
+        <p class="muted">{{ parked.scope_note }}</p>
+    </header>
+
+    {% if parked.error %}
+    <p class="board-empty muted">人待ちの一覧を読めません（{{ parked.error }}）</p>
+    {% else %}
+    {% for proj in parked.projects %}
+    <div class="board-parked-project" data-project="{{ proj.project }}">
+        <h3>
+            {{ proj.project }}
+            {% if proj.synced %}
+            <span class="board-count">人待ち {{ proj.total }}</span>
+            <span class="muted board-parked-sync">最終同期 <span title="{{ proj.received_at | iso }}">{{ proj.received_at | iso }}</span></span>
+            {% else %}
+            <span class="board-parked-unsynced">未同期</span>
+            {% endif %}
+            {% if proj.not_in_conclair %}
+            <span class="muted">（Conclair の一覧に無い project）</span>
+            {% endif %}
+        </h3>
+
+        {% if proj.stale %}
+        <div class="alert alert-warn board-parked-stale">{{ parked.stale_band }}</div>
+        {% endif %}
+
+        {% if proj.synced %}
+        {% for group in proj.groups %}
+        <div class="board-parked-group board-parked-group-{{ group.ask }}">
+            <h4>{{ group.label }} <span class="board-count">{{ group.rows | length }}</span></h4>
+            {% if group.rows %}
+            <ul class="board-parked-rows">
+                {% for row in group.rows %}
+                <li class="board-parked-row" data-thread-id="{{ row.thread_id }}">
+                    <a href="{{ row.href }}" title="{{ proj.project }} / {{ row.thread_id }}">{{ row.title }}</a>
+                    {% if row.last_msg_at %}
+                    <span class="board-age" title="{{ row.last_msg_at | iso }}">{{ row.last_msg_at | ago }}</span>
+                    {% elif row.last_msg_at_raw %}
+                    <span class="board-age">{{ row.last_msg_at_raw }}</span>
+                    {% else %}
+                    <span class="board-age muted">時刻不明</span>
+                    {% endif %}
+                    {% if row.has_material is sameas true %}
+                    <a class="board-parked-material" href="{{ row.material_href }}">材料あり</a>{% if row.has_card %} <span class="muted">カードあり</span>{% endif %}
+                    {% elif row.has_material is sameas false %}
+                    <span class="muted board-parked-material-absent">材料なし</span>
+                    {% endif %}
+                    {% if row.detail %}
+                    <span class="muted board-card-sub">{{ row.detail }}</span>
+                    {% endif %}
+                </li>
+                {% endfor %}
+            </ul>
+            {% endif %}
+        </div>
+        {% endfor %}
+        {% endif %}
+    </div>
+    {% else %}
+    <p class="board-empty muted">project がありません</p>
+    {% endfor %}
+    {% endif %}
+</section>
