@@ -124,6 +124,7 @@ from magickit.core import pr_watch
 from magickit.core.active_summon import parse_active_summon
 from magickit.core.board_lanes import DEFAULT_LANE, LANES, BoardLaneStore, SeenItem
 from magickit.core.decision_materials import DecisionMaterialStore
+from magickit.core.parked_index import ParkedIndexStore
 from magickit.core.pr_watch import PrSnapshot
 from magickit.deploy import records
 from magickit.mcp.disposition import KIND_BLOCKED_ON, KIND_DONE
@@ -1559,6 +1560,198 @@ def _gone_reason(row: dict[str, Any], live: _Live) -> str:
     return "板から外れました（理由は確認できていません）"
 
 
+# --- 人待ち (parked index) ------------------------------------------------
+#
+# T-board-parked-index-intake-and-human-wait-sections (Bohr msg-1820 §2 /
+# v2 msg-1822)。カンバンとは別の一覧欄で、**カードにはしない**: カードに
+# すると lane-store / 完了列 / fingerprint に数十行が流れ込み、材料のある
+# 1 本は既存の判断カードと二重になる。
+#
+# 中身は mindwire が ``PUT /v1/decisions/{project}/parked`` で置いた集合
+# そのもの。magickit は ``NEXT:`` を読み直さず、lane の振り分けは
+# :func:`_decision_ask` を呼ぶ (D7 の不変条件を 2 箇所で実装しない)。
+
+#: 欄の頭に固定で出す範囲の注記。
+PARKED_SCOPE_NOTE = (
+    "一覧の範囲: sweep の対象（sweep.json と refused intake）。"
+    "sweep.json に無いスレッドは対象外"
+)
+
+#: lane → 欄の見出し。並びがそのまま表示順。
+PARKED_GROUPS = (
+    (ASK_DECISION, "判断待ち"),
+    (ASK_OPERATOR_WORK, "人手作業"),
+    (ASK_MISROUTE, "宛先要確認"),
+)
+
+PARKED_STALE_BAND = "同期が止まっている。一覧は古い可能性あり"
+
+
+@dataclass
+class ParkedRow:
+    """人待ち欄の 1 行。"""
+
+    thread_id: str
+    title: str
+    href: str
+    last_msg_at: datetime | None
+    last_msg_at_raw: str | None
+    #: 副題 (protocol 違反 / 知らない lane の token)。
+    detail: str = ""
+    #: 「判断待ち」の行だけが持つ材料の有無 (``True`` / ``False``)。
+    #: 他の lane では ``None`` (材料の表示を付けない)。
+    has_material: bool | None = None
+    material_href: str | None = None
+    #: 既存の判断カードが板に出ているか (材料ありのときだけ意味を持つ)。
+    has_card: bool = False
+
+
+@dataclass
+class ParkedGroup:
+    ask: str
+    label: str
+    rows: list[ParkedRow] = field(default_factory=list)
+
+
+@dataclass
+class ParkedProject:
+    project: str
+    #: 一度も受信していない (``False``) なら件数も欄も出さない。
+    synced: bool
+    received_at: datetime | None = None
+    stale: bool = False
+    total: int = 0
+    groups: list[ParkedGroup] = field(default_factory=list)
+    #: 受信済みだが Conclair の project 一覧に無い。
+    not_in_conclair: bool = False
+
+
+def _parked_row_sort_key(row: ParkedRow) -> tuple[float, str]:
+    # 待たせている順 (古いものが上)、時刻の無いものは末尾 (_sort_key と同じ考え)。
+    age = row.last_msg_at.timestamp() if row.last_msg_at else float("inf")
+    return (age, row.thread_id)
+
+
+def _build_parked(
+    snapshot: dict[str, dict[str, Any]] | None,
+    *,
+    known_projects: list[str] | None,
+    materials: list[dict[str, Any]],
+    live: _Live,
+    now: datetime,
+) -> list[ParkedProject]:
+    """snapshot (1 文で読んだもの) → project ごとの欄。
+
+    ``known_projects`` は Conclair の project 一覧 (Einstein msg-10171: 未同期は
+    受信済み index からは作れない)。``None`` は「読めなかった」で、そのときは
+    受信済みの project だけを出す (未同期の判定はできない)。
+    """
+    snapshot = snapshot or {}
+    material_by_key = {
+        (str(m.get("project") or ""), str(m.get("thread_id") or "")): m
+        for m in materials
+    }
+    card_keys = {card.key for card in live.cards}
+    known = set(known_projects or [])
+    names = sorted(set(snapshot) | known)
+
+    out: list[ParkedProject] = []
+    for project in names:
+        entry = snapshot.get(project)
+        if entry is None:
+            out.append(ParkedProject(project=project, synced=False))
+            continue
+        received_at = parse_ts(entry.get("received_at"))
+        stale_after = entry.get("stale_after_seconds")
+        stale = (
+            received_at is not None
+            and isinstance(stale_after, int)
+            and (now - received_at).total_seconds() > stale_after
+        )
+        groups = {ask: ParkedGroup(ask=ask, label=label) for ask, label in PARKED_GROUPS}
+        for raw in entry.get("rows") or []:
+            thread_id = str(raw.get("thread_id") or "")
+            ask, ask_detail = _decision_ask(
+                {
+                    "parked_lane": raw.get("lane"),
+                    "protocol_violation": raw.get("protocol_violation"),
+                }
+            )
+            thread = live.threads.get((project, thread_id))
+            row = ParkedRow(
+                thread_id=thread_id,
+                title=str((thread or {}).get("title") or thread_id),
+                href=f"/ui/projects/{project}/threads/{thread_id}",
+                last_msg_at=parse_ts(raw.get("last_msg_at")),
+                last_msg_at_raw=raw.get("last_msg_at"),
+                detail=ask_detail,
+            )
+            if ask == ASK_DECISION:
+                material = material_by_key.get((project, thread_id))
+                # 完全一致 (project, thread_id, head_msg_id) だけが「材料あり」。
+                # head が進んでいれば古い head の材料は付けない (M1)。
+                matched = (
+                    material is not None
+                    and str(material.get("head_msg_id") or "")
+                    == str(raw.get("head_msg_id") or "")
+                )
+                row.has_material = matched
+                if matched:
+                    row.material_href = f"/dashboard/decisions/{project}/{thread_id}"
+                    row.has_card = f"decision:{project}:{thread_id}" in card_keys
+            groups[ask].rows.append(row)
+        for group in groups.values():
+            group.rows.sort(key=_parked_row_sort_key)
+        out.append(
+            ParkedProject(
+                project=project,
+                synced=True,
+                received_at=received_at,
+                stale=stale,
+                total=sum(len(g.rows) for g in groups.values()),
+                groups=list(groups.values()),
+                not_in_conclair=known_projects is not None and project not in known,
+            )
+        )
+    return out
+
+
+async def _collect_parked(
+    settings: Settings,
+    *,
+    known_projects: list[str] | None,
+    materials: list[dict[str, Any]],
+    live: _Live,
+    now: datetime,
+) -> dict[str, Any]:
+    """人待ち欄の context。store が読めなければ ``error`` を立てる (0 に見せない)。"""
+    try:
+        snapshot = await ParkedIndexStore(db_path=settings.db_path).read_snapshot()
+    except Exception as e:  # noqa: BLE001 - 欄だけ「読めません」にする
+        logger.warning("board: parked index unreadable", error=str(e))
+        live.notices.append(f"人待ちの一覧が読めません ({e})")
+        return {"error": str(e), "projects": [], "scope_note": PARKED_SCOPE_NOTE}
+    if known_projects is None:
+        live.notices.append(
+            "conclair が読めないため、人待ちの一覧で未同期の project を判定できません"
+            "（受信済みの project だけを出しています）"
+        )
+    projects = _build_parked(
+        snapshot,
+        known_projects=known_projects,
+        materials=materials,
+        live=live,
+        now=now,
+    )
+    return {
+        "error": None,
+        "projects": projects,
+        "scope_note": PARKED_SCOPE_NOTE,
+        "stale_band": PARKED_STALE_BAND,
+        "total": sum(p.total for p in projects if p.synced),
+    }
+
+
 # --- 収集 ------------------------------------------------------------------
 
 
@@ -1611,6 +1804,8 @@ async def collect(
     adapter = ChatroomAdapter(
         base_url=settings.conclair_url, timeout=settings.conclair_timeout
     )
+    #: 人待ち欄の未同期判定の基準 (Conclair の project 一覧)。``None`` = 読めなかった。
+    known_projects: list[str] | None = None
     try:
         try:
             summaries = await adapter.list_project_summaries()
@@ -1628,6 +1823,13 @@ async def collect(
                 + (f" ({detail})" if detail else "")
             )
         else:
+            known_projects = sorted(
+                {
+                    str(item.get("project"))
+                    for item in summaries["items"]
+                    if isinstance(item, dict) and item.get("project")
+                }
+            )
             await asyncio.gather(
                 _collect_decisions(adapter, materials, live),
                 _collect_loops(
@@ -1647,6 +1849,15 @@ async def collect(
             live.notices.append(f"マージ待ち PR が読めません ({e})")
     finally:
         await adapter.close()
+
+    # カードが出揃ってから (「カードあり」の照合に live.cards を使う)。
+    parked = await _collect_parked(
+        settings,
+        known_projects=known_projects,
+        materials=materials,
+        live=live,
+        now=now,
+    )
 
     live.cards.sort(key=_sort_key)
 
@@ -1718,6 +1929,7 @@ async def collect(
         "done_error": done_error,
         "done_days": settings.board_done_days,
         "notices": live.notices,
+        "parked": parked,
         "total": len(live.cards),
         "checked_at": now,
         "stall_minutes": settings.ops_stall_minutes,
