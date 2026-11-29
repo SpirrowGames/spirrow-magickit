@@ -1679,9 +1679,10 @@ def _build_parked(
                 }
             )
             thread = live.threads.get((project, thread_id))
-            # Path segments are percent-encoded (safe=""): the receiver accepts
-            # any non-empty string, and an id like ``T#1`` / ``a/b`` / ``x?y``
-            # must link to itself, not to a fragment, a deeper path or a query.
+            # The PUT only admits ids the destinations can represent
+            # ([A-Za-z0-9._-]+, not "." / "..": decisions._is_addressable_id),
+            # so quote() is a no-op for anything the receiver stored. It stays
+            # as the second line for rows that reached the store another way.
             p_seg, t_seg = quote(project, safe=""), quote(thread_id, safe="")
             row = ParkedRow(
                 thread_id=thread_id,

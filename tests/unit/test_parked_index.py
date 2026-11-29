@@ -340,6 +340,16 @@ _BAD_BODIES = [
     pytest.param(_body(rows=["T-A"]), id="row-not-object"),
     pytest.param(_body(rows=[_row("")]), id="thread-empty"),
     pytest.param(_body(rows=[_row("T-A", head="")]), id="head-empty"),
+    # PR #129 gate round 2: ids the board links cannot represent.
+    pytest.param(_body(rows=[_row("..")]), id="thread-dotdot"),
+    pytest.param(_body(rows=[_row(".")]), id="thread-dot"),
+    pytest.param(_body(rows=[_row("a/b")]), id="thread-slash"),
+    pytest.param(_body(rows=[_row("T#1")]), id="thread-hash"),
+    pytest.param(_body(rows=[_row("x?y")]), id="thread-query"),
+    pytest.param(_body(rows=[_row("a%2Fb")]), id="thread-percent"),
+    pytest.param(_body(rows=[_row("sp ace")]), id="thread-space"),
+    pytest.param(_body(rows=[_row("a\\b")]), id="thread-backslash"),
+    pytest.param(_body(rows=[_row("スレッド")]), id="thread-non-ascii"),
     pytest.param(_body(rows=[_row("T-A", lane=None)]), id="lane-null"),
     pytest.param(_body(rows=[_row("T-A", last_msg_at=5)]), id="last-msg-at-int"),
     pytest.param(
@@ -367,6 +377,17 @@ async def test_put_refuses_a_malformed_body_and_stores_nothing(parked_store, bad
     assert resp.status_code == 400
     assert resp.json()["error_type"] == "InvalidParkedIndexPayload"
     assert await parked_store.read_snapshot() == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("project", ["a%23b", "a%3Fb", "%2E%2E", "a%20b"])
+async def test_put_refuses_a_project_the_board_links_cannot_represent(
+    parked_store, project
+):
+    resp = await _put(f"/v1/decisions/{project}/parked", _body([]))
+    assert resp.status_code == 400
+    assert resp.json()["error_type"] == "InvalidParkedIndexPayload"
+    assert await parked_store.read_snapshot() == {}
 
 
 @pytest.mark.asyncio

@@ -1900,6 +1900,27 @@ async def get_decision_material(project: str, thread_id: str) -> JSONResponse:
 _PARKED_SCHEMA = 1
 _PARKED_SCOPE = "sweep-candidates"
 
+#: project と thread_id に許す文字 (PR #129 gate round 2)。board はこの 2 つで
+#: ``/ui/projects/{p}/threads/{t}`` と ``/dashboard/decisions/{p}/{t}`` を組む。
+#: その行き先が表せない id は、受け取った時点で拒否する:
+#:
+#: - ``.`` / ``..`` はブラウザが dot segment として畳む (別のページに飛ぶ)。
+#: - ``/`` は ``%2F`` にしても ASGI が path を decode してから route するので、
+#:   区切りに化ける。
+#: - ``#`` / ``?`` / ``%`` は ``/ui/{path:path}`` の proxy が decode 済みの path を
+#:   ``f"/ui/{path}"`` のまま httpx に渡すので、上流では fragment / query /
+#:   escape に化ける。
+#:
+#: Conclair の id (``T-...`` / ``spirrow-mindwire`` など) はこの範囲に収まる。
+#: 外れる id を黙って捨てると集合が欠けたまま「最新」に見えるので、行単位では
+#: 落とさず body ごと 400 にする (送り手の ⚠ 行と、board の stale 帯で見える)。
+_PARKED_ID_RE = re.compile(r"[A-Za-z0-9._-]+")
+_DOT_SEGMENTS = frozenset({".", ".."})
+
+
+def _is_addressable_id(value: str) -> bool:
+    return bool(_PARKED_ID_RE.fullmatch(value)) and value not in _DOT_SEGMENTS
+
 
 @functools.lru_cache(maxsize=1)
 def _get_parked_index_store() -> ParkedIndexStore:
@@ -1938,6 +1959,10 @@ def _validate_parked_row(index: int, row: Any) -> tuple[dict[str, Any] | None, s
         value = row.get(key)
         if not isinstance(value, str) or not value:
             return None, f"{where}.{key} is required and must be a non-empty string"
+    if not _is_addressable_id(row["thread_id"]):
+        return None, (
+            f"{where}.thread_id must match [A-Za-z0-9._-]+ and not be '.' or '..'"
+        )
     if not isinstance(row.get("lane"), str):
         return None, f"{where}.lane is required and must be a string"
     if "last_msg_at" not in row:
@@ -1973,6 +1998,11 @@ async def put_parked_index(
     ``thread_id`` と ``{project}`` が path の 2 セグメントなので、材料の
     ``/{project}/{thread_id}/material`` (3 セグメント) とは衝突しない。
     """
+    if not _is_addressable_id(project):
+        return _parked_bad_request(
+            "project must match [A-Za-z0-9._-]+ and not be '.' or '..'",
+            project=project,
+        )
     if not isinstance(body, dict):
         return _parked_bad_request("request body must be a JSON object")
     schema = body.get("schema")

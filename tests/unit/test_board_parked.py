@@ -19,14 +19,17 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from typing import Any
 from unittest.mock import patch
+from urllib.parse import unquote, urljoin, urlsplit
 
 import httpx
 import pytest
+from starlette.routing import Match
 
 from magickit.core import board_lanes
 from magickit.core.parked_index import ParkedIndexStore
 from magickit.main import create_app
-from magickit.web import board
+from magickit.web import board, chatroom_proxy, decisions
+from tests.route_table import _leaf_routes
 from tests.unit.test_board import (
     NOW,
     _adapter,
@@ -369,46 +372,103 @@ async def test_the_fragment_escapes_thread_ids(temp_db_path, monkeypatch):
     assert "&lt;img src=x" in html
 
 
-# --- links: reserved characters are encoded per path segment ----------------
+
+# --- links: every id the receiver accepts reaches its destination ----------
+#
+# PR #129 gate round 2: serialising an href is not the claim. The claim is that
+# a browser following it lands on the stored thread. So each test below takes
+# the href the board rendered, normalises it the way a browser does
+# (RFC 3986 dot-segment removal via urljoin), and routes it through the real
+# app -- the /ui proxy to a recording upstream, the decision page through the
+# router -- and checks the thread that arrives.
+
+#: Edge ids inside the accepted alphabet: dots that are *not* dot segments,
+#: and every allowed punctuation character.
+_ACCEPTED_IDS = ["T-1", "a.b", "x_y", "...", ".hidden", "T-board.v2_final"]
+
+
+def _browser_path(href: str) -> str:
+    return urlsplit(urljoin("http://board.test/dashboard/decisions", href)).path
+
+
+class _RecordingUpstream:
+    """Stands in for the Conclair client behind the /ui proxy."""
+
+    def __init__(self) -> None:
+        self.paths: list[str] = []
+        self.base_url = "http://conclair.test"
+
+    async def request(self, method, path, **_):
+        self.paths.append(path)
+        return httpx.Response(200, text="ok")
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("thread_id", "encoded"),
-    [("T#1", "T%231"), ("a/b", "a%2Fb"), ("x?y", "x%3Fy"), ("sp ace", "sp%20ace")],
-)
-async def test_links_encode_reserved_characters_in_the_thread_id(
-    temp_db_path, monkeypatch, thread_id, encoded
+@pytest.mark.parametrize("thread_id", _ACCEPTED_IDS)
+async def test_the_thread_link_reaches_the_stored_thread_through_the_proxy(
+    temp_db_path, monkeypatch, thread_id
 ):
-    """PR #129 gate round 1, objection 1: ``T#1`` must not link to thread ``T``."""
     _no_deploys(monkeypatch)
-    await _put_material(temp_db_path, project="p", thread_id=thread_id, head="msg-9")
-    await _sync(temp_db_path, "p", [_row(thread_id, head="msg-9")])
+    resp = await _put_via_receiver(temp_db_path, "p-1", [_row(thread_id)])
+    assert resp.status_code == 200, resp.text
 
     context = await _collect(_adapter(), _settings(temp_db_path))
+    (row,) = _group(_projects(context)["p-1"], "decision").rows
+    path = _browser_path(row.href)
+    assert path == row.href  # nothing for a browser to normalise away
 
-    (row,) = _group(_projects(context)["p"], "decision").rows
-    assert row.href == f"/ui/projects/p/threads/{encoded}"
-    assert row.material_href == f"/dashboard/decisions/p/{encoded}"
+    upstream = _RecordingUpstream()
+    monkeypatch.setattr(chatroom_proxy, "_get_client", lambda: upstream)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=create_app()), base_url="http://board.test"
+    ) as client:
+        got = await client.get(path)
+    assert got.status_code == 200
+    assert upstream.paths == [f"/ui/projects/p-1/threads/{thread_id}"]
+    assert urlsplit("http://conclair.test" + upstream.paths[0]).fragment == ""
 
 
 @pytest.mark.asyncio
-async def test_links_encode_reserved_characters_in_the_project(temp_db_path, monkeypatch):
+@pytest.mark.parametrize("thread_id", _ACCEPTED_IDS)
+async def test_the_material_link_routes_to_the_decision_page_for_that_thread(
+    temp_db_path, monkeypatch, thread_id
+):
     _no_deploys(monkeypatch)
-    await _sync(temp_db_path, "a/b#c", [_row("T-1")])
+    await _put_material(temp_db_path, project="p-1", thread_id=thread_id, head="msg-9")
+    resp = await _put_via_receiver(temp_db_path, "p-1", [_row(thread_id, head="msg-9")])
+    assert resp.status_code == 200, resp.text
 
     context = await _collect(_adapter(), _settings(temp_db_path))
+    (row,) = _group(_projects(context)["p-1"], "decision").rows
+    path = _browser_path(row.material_href)
+    assert path == row.material_href
 
-    (row,) = _group(_projects(context)["a/b#c"], "decision").rows
-    assert row.href == "/ui/projects/a%2Fb%23c/threads/T-1"
+    scope = {"type": "http", "method": "GET", "path": unquote(path), "root_path": ""}
+    matched = [
+        (route, child)
+        for route in _leaf_routes(create_app().routes)
+        if hasattr(route, "matches")
+        for match, child in [route.matches(scope)]
+        if match is Match.FULL
+    ]
+    assert [r.endpoint.__name__ for r, _ in matched][:1] == ["decision_page"]
+    assert matched[0][1]["path_params"] == {"project": "p-1", "thread_id": thread_id}
 
 
-@pytest.mark.asyncio
-async def test_the_rendered_link_carries_the_encoded_segment(temp_db_path, monkeypatch):
-    _no_deploys(monkeypatch)
-    await _sync(temp_db_path, "p", [_row("T#1")])
-
-    html = await _render(temp_db_path, _adapter())
-
-    assert 'href="/ui/projects/p/threads/T%231"' in html
-    assert 'href="/ui/projects/p/threads/T#1"' not in html
+async def _put_via_receiver(temp_db_path, project, rows):
+    """Store through the real PUT (so only ids it admits reach the board)."""
+    store = ParkedIndexStore(temp_db_path)
+    with patch.object(decisions, "_get_parked_index_store", lambda: store):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=create_app()), base_url="http://test"
+        ) as client:
+            return await client.put(
+                f"/v1/decisions/{project}/parked",
+                json={
+                    "schema": 1,
+                    "generated_at": "2026-09-02T11:59:00Z",
+                    "stale_after_seconds": STALE,
+                    "scope": "sweep-candidates",
+                    "rows": rows,
+                },
+            )
