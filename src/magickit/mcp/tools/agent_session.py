@@ -68,6 +68,32 @@ violation, so constants are never filtered. By origin:
 The log line carries ``kind``, ``project``, ``source``, the first 8
 characters of ``cc_session_uuid`` and the resulting ``status`` — never
 ``mindwire_session_id`` or ``transcript_path``.
+
+``session_list`` (T45 PR2b)
+---------------------------
+Read-only wrapper of ``GET /v1/agent_sessions?project=&identity=``. Design:
+same thread, msg-1891 (L1-L8) with L5 revised by msg-1893; approved
+msg-1894. Requirement source: spirrow-mindwire
+T-duplicate-dispatch-onto-one-thread-has-no-detector (A-1..A-3, quoted in
+msg-1886). Conclair's ``AgentSession`` has no ``mindwire_session_id``, so the
+reflection filter of ``session_declare`` does not apply here.
+
+* Input refusal (``ToolError``, nothing sent): ``project`` blank; ``identity``
+  given but blank. There is no all-projects listing.
+* ``status`` is one of exactly three values:
+
+  - ``listed`` — 2xx with a readable list. ``items`` is Conclair's list in
+    Conclair's order and count, each row cut to ``LIST_KEYS``. No cache,
+    paging, sorting or de-duplication.
+  - ``upstream_error`` — a non-2xx answer (allow-listed as above), or a 2xx
+    whose shape is not exactly readable. Shape is fail-closed: one bad row
+    fails the whole list, because a silently dropped row could hide a live
+    duplicate session (B-2).
+  - ``unreachable`` — no answer (``httpx.TransportError``). There is no
+    ``outcome_unknown``: a GET writes nothing.
+
+The log line carries ``project``, whether ``identity`` was given, the row
+count and ``status``.
 """
 
 from __future__ import annotations
@@ -179,10 +205,10 @@ def _safe_ident(value: Any, known: frozenset[str], shape: re.Pattern[str], secre
     return value
 
 
-def _safe_loc(loc: Any) -> list[Any]:
+def _safe_loc(loc: Any, names: frozenset[str] = _LOC_NAMES) -> list[Any]:
     if not isinstance(loc, (list, tuple)):
         return []
-    return [p for p in loc if (isinstance(p, int) and not isinstance(p, bool)) or _member(p, _LOC_NAMES)]
+    return [p for p in loc if (isinstance(p, int) and not isinstance(p, bool)) or _member(p, names)]
 
 
 class _SessionFilter:
@@ -268,6 +294,28 @@ def _envelope(http_status: int, payload: Any, sent: dict[str, Any], secret: str 
             "reason": reason,
             "error": f"{where}: write refused ({reason})",
         }
+    if 200 <= http_status < 300:
+        error = f"Conclair answered HTTP {http_status} with an unreadable body"
+    else:
+        error = f"Conclair refused the declaration (HTTP {http_status})"
+    return _upstream_error(http_status, payload, secret, _LOC_NAMES, error)
+
+
+def _upstream_error(
+    http_status: int | None,
+    payload: Any,
+    secret: str | None,
+    loc_names: frozenset[str],
+    error: str,
+) -> dict[str, Any]:
+    """The allow-listed ``upstream_error`` envelope (shared by both tools).
+
+    Forwards only ``http_status``, a shape-checked ``error_type``, the fixed
+    ``error`` text given by the caller, and for ``ValidationError`` each
+    error's ``loc`` (names in ``loc_names`` and integers) and ``type``.
+    """
+    body = payload if isinstance(payload, dict) else {}
+    details = body.get("details") if isinstance(body.get("details"), dict) else {}
     error_type = _safe_ident(body.get("error_type"), _KNOWN_ERROR_TYPES, _ERROR_TYPE_SHAPE, secret)
     safe_details: dict[str, Any] | None = None
     if error_type == "ValidationError":
@@ -275,17 +323,13 @@ def _envelope(http_status: int, payload: Any, sent: dict[str, Any], secret: str 
         safe_details = {
             "errors": [
                 {
-                    "loc": _safe_loc(e.get("loc")),
+                    "loc": _safe_loc(e.get("loc"), loc_names),
                     "type": _safe_ident(e.get("type"), frozenset(), _REASON_SHAPE, secret),
                 }
                 for e in errors
                 if isinstance(e, dict)
             ]
         }
-    if 200 <= http_status < 300:
-        error = f"Conclair answered HTTP {http_status} with an unreadable body"
-    else:
-        error = f"Conclair refused the declaration (HTTP {http_status})"
     return {
         "success": False,
         "status": "upstream_error",
@@ -338,8 +382,109 @@ async def declare(**args: Any) -> dict[str, Any]:
     return result
 
 
+# --- session_list (T45 PR2b) ------------------------------------------------
+
+LIST_STATUSES = ("listed", "upstream_error", "unreachable")
+#: The five keys each listed row is cut to (A-1).
+LIST_KEYS = ("cc_session_uuid", "thread_id", "identity", "ended_at", "source")
+_LIST_LOC_NAMES = frozenset({"query", "project", "identity"})
+_LIST_SHAPE_ERROR = "Conclair answered HTTP {} with a list this tool cannot read; nothing is listed"
+
+
+def _list_reject(why: str) -> ToolError:
+    return ToolError(f"session_list rejected: {why}. Nothing was sent.")
+
+
+def _row(raw: Any) -> dict[str, Any] | None:
+    """One row cut to ``LIST_KEYS``, or ``None`` if its shape is not exact.
+
+    Types are checked before set membership, so arrays and objects never
+    reach ``in`` (msg-1862). Pinned by
+    tests/unit/test_session_list.py::test_one_malformed_row_fails_the_whole_list.
+    """
+    if not isinstance(raw, dict) or any(k not in raw for k in LIST_KEYS):
+        return None
+    if not isinstance(raw["cc_session_uuid"], str):
+        return None
+    for name in ("thread_id", "identity"):
+        if raw[name] is not None and not isinstance(raw[name], str):
+            return None
+    if raw["ended_at"] is not None and _parse_instant(raw["ended_at"]) is None:
+        return None
+    if not _member(raw["source"], _SOURCES):
+        return None
+    return {k: raw[k] for k in LIST_KEYS}
+
+
+def _list_envelope(http_status: int, payload: Any) -> dict[str, Any]:
+    if not 200 <= http_status < 300:
+        return _upstream_error(
+            http_status, payload, None, _LIST_LOC_NAMES,
+            f"Conclair refused the list request (HTTP {http_status})",
+        )
+    shape_error = _LIST_SHAPE_ERROR.format(http_status)
+    raw_items = payload.get("items") if isinstance(payload, dict) else None
+    if not isinstance(raw_items, list):
+        return _upstream_error(http_status, None, None, _LIST_LOC_NAMES, shape_error)
+    items: list[dict[str, Any]] = []
+    for raw in raw_items:
+        row = _row(raw)
+        if row is None:
+            return _upstream_error(http_status, None, None, _LIST_LOC_NAMES, shape_error)
+        items.append(row)
+    return {"success": True, "status": "listed", "items": items}
+
+
+def _response_payload(response: httpx.Response) -> Any:
+    try:
+        return response.json()
+    except ValueError:
+        return None
+
+
+async def list_sessions(project: str, identity: str | None = None) -> dict[str, Any]:
+    """The body of ``session_list`` (separate so tests call it directly)."""
+    if not project.strip():
+        raise _list_reject("project is empty or whitespace-only; it is required")
+    if identity is not None and not identity.strip():
+        raise _list_reject("identity is empty or whitespace-only; omit it (null) instead")
+    adapter = _adapter()
+    try:
+        http_status, payload = await adapter.list_agent_sessions(project, identity)
+        result = _list_envelope(http_status, payload)
+    except httpx.HTTPStatusError as exc:
+        # The adapter does not raise this today. If it ever does, an error
+        # *answer* still classifies as upstream_error, never unreachable.
+        # Pinned by tests/unit/test_session_list.py::test_http_status_error_is_upstream_error.
+        result = _list_envelope(exc.response.status_code, _response_payload(exc.response))
+    except httpx.TransportError as exc:
+        result = {
+            "success": False,
+            "status": "unreachable",
+            "error": f"Conclair did not answer ({type(exc).__name__}); nothing is listed",
+        }
+    except httpx.HTTPError as exc:
+        # Neither an answer we can read nor a transport failure (e.g.
+        # DecodingError, TooManyRedirects): kept inside the 3-status envelope.
+        # Pinned by tests/unit/test_session_list.py::test_other_http_error_is_upstream_error.
+        result = _upstream_error(
+            None, None, None, _LIST_LOC_NAMES,
+            f"Conclair's answer could not be used ({type(exc).__name__}); nothing is listed",
+        )
+    finally:
+        await adapter.close()
+    logger.info(
+        "session_list",
+        project=project,
+        identity_given=identity is not None,
+        count=len(result["items"]) if result["status"] == "listed" else None,
+        status=result["status"],
+    )
+    return result
+
+
 def register_tools(mcp: FastMCP, settings: Settings) -> None:
-    """Register the ``session_declare`` MCP tool."""
+    """Register the ``session_declare`` and ``session_list`` MCP tools."""
     configure(settings)
 
     @mcp.tool()
@@ -399,3 +544,24 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
             ended_at=ended_at,
             end_reason=end_reason,
         )
+
+    @mcp.tool()
+    async def session_list(project: str, identity: str | None = None) -> dict[str, Any]:
+        """List a project's agent sessions from Conclair's board (read-only).
+
+        USE THIS WHEN: before starting work, check that no other unended
+        session holds the same project / thread_id / identity.
+
+        Args:
+            project: chatroom project (required, non-blank).
+            identity: optional filter; omit (null) for all identities, never ``""``.
+
+        Returns:
+            ``status`` ∈ listed / upstream_error / unreachable. ``listed``
+            carries ``items``: Conclair's rows in Conclair's order (newest
+            declaration first), each cut to cc_session_uuid, thread_id,
+            identity, ended_at, source. One malformed row makes the whole
+            answer ``upstream_error``. Invalid input raises an MCP error and
+            sends nothing.
+        """
+        return await list_sessions(project=project, identity=identity)
