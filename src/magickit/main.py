@@ -45,6 +45,7 @@ from magickit.web import (
     escalation_labels_router,
     ops_router,
     prs_router,
+    stops_router,
 )
 from magickit.web import router as chatroom_ui_router
 from magickit.web import writes_router as chatroom_writes_router
@@ -311,6 +312,10 @@ def create_app() -> FastAPI:
     # PR 一覧: org の open PR から「マージ待ち」と「停滞」を。The board
     # reads an allowlist; this page reads the whole org (web/prs.py says why).
     app.include_router(prs_router)
+
+    # 停止一覧の受け口 (`PUT /v1/stops/{host}`): mindwire の stall ledger が
+    # 毎 tick に置く集合。board の「停止（stall ledger）」欄がこれを読む。
+    app.include_router(stops_router)
 
     # ADR-2026-10-09-23 unit 3: executor reports, turn requests, reservations.
     # INV-0: off (the default) means the router is not included -- every
