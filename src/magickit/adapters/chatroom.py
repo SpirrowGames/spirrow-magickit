@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -586,3 +587,29 @@ class ChatroomAdapter(BaseAdapter):
         return await self._request_json(
             "POST", f"/v1/projects/{project}/control/summon/clear", json=body
         )
+
+    # --- agent sessions (T45 PR2) ----------------------------------------
+
+    async def declare_agent_session(
+        self, cc_session_uuid: str, body: dict[str, Any]
+    ) -> tuple[int, Any]:
+        """``PUT /v1/agent_sessions/{cc_session_uuid}``.
+
+        Returns ``(status_code, parsed_json_or_None)`` instead of going
+        through ``_request_json``, for two reasons: the caller must see the
+        status code (409 is a contract answer, not a generic error), and
+        ``_request_json`` logs the request path and a non-JSON body, neither
+        of which ``session_declare`` may let into a log. Nothing is logged
+        here; transport exceptions propagate unchanged so the tool can tell
+        "never connected" from "outcome unknown".
+        """
+        response = await self.client.request(
+            "PUT",
+            f"/v1/agent_sessions/{quote(cc_session_uuid, safe='')}",
+            json=body,
+        )
+        try:
+            payload: Any = response.json()
+        except ValueError:
+            payload = None
+        return response.status_code, payload
