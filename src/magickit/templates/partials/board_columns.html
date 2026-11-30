@@ -19,8 +19,15 @@
 <div class="alert alert-warn">{{ notice }}</div>
 {% endfor %}
 
+{#
+  停止欄は板の頭 (カンバンより上)。報告が途絶えた赤帯は「ループ全体が
+  見えていない」の印で、どのカードより先に目に入るべきもの。
+#}
+{% if stops %}{% include "partials/board_stops.html" %}{% endif %}
+
 <div class="board-meta muted">
     待ち <strong>{{ total }}</strong> 件
+    {% if stops and not stops.error %}・停止 <strong>{{ stops.total }}</strong> 件{% endif %}
     <span class="board-checked">{{ checked_at | iso }} 時点</span>
 </div>
 

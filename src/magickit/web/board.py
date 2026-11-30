@@ -127,6 +127,7 @@ from magickit.core.board_lanes import DEFAULT_LANE, LANES, BoardLaneStore, SeenI
 from magickit.core.decision_materials import DecisionMaterialStore
 from magickit.core.parked_index import ParkedIndexStore
 from magickit.core.pr_watch import PrSnapshot
+from magickit.core.stop_ledger import StopLedgerStore
 from magickit.deploy import records
 from magickit.mcp.disposition import KIND_BLOCKED_ON, KIND_DONE
 from magickit.mcp.pr_gate_ledger import (
@@ -1758,6 +1759,204 @@ async def _collect_parked(
     }
 
 
+# --- 停止 (stall ledger) ---------------------------------------------------
+#
+# spirrow-mindwire/T-unified-stop-watchdog。中身は mindwire の stall ledger が
+# ``PUT /v1/stops/{host}`` で置いた集合そのもの (:mod:`magickit.web.stops`)。
+# 板が分類し直すことはしない: 理由 (``reason``) で束ねて並べるだけ。
+#
+# **この欄の本題は赤帯のほう**: 板は sg-tomtebo-01 とは別の機械で動いている
+# ∴ host ごと止まった (あるいは ledger が死んだ) ことは、報告が来なくなった
+# ことでしか分からない。受信が ``stale_after_seconds`` より古い host には
+# 一覧の上に赤帯を出す。一覧そのものは最後に届いたもの (古い可能性がある)。
+
+STOPS_NEVER_REPORTED = "停止監視の報告をまだ受け取っていません"
+STOPS_STALE_BANNER = (
+    "{host} からの停止監視の報告が {minutes} 分途絶えています。"
+    "ホストが止まっているか、stall-ledger が動いていません。"
+)
+
+#: ``unit`` の kind → 表示名。知らない kind は素の文字列で出す。
+_STOP_UNIT_KINDS = {
+    "thread": "スレッド",
+    "pr": "PR",
+    "quarantine": "隔離",
+    "conductor": "conductor",
+}
+
+
+@dataclass
+class StopRow:
+    """停止欄の 1 行。"""
+
+    unit: str
+    label: str
+    href: str | None
+    external: bool
+    kind_label: str
+    next: str | None
+    since: datetime | None
+    since_raw: str | None
+    age: str
+
+
+@dataclass
+class StopGroup:
+    reason: str
+    rows: list[StopRow] = field(default_factory=list)
+
+
+@dataclass
+class BlindSource:
+    source: str
+    outcome: str
+    since: datetime | None
+    since_raw: str | None
+
+
+@dataclass
+class StopHost:
+    host: str
+    received_at: datetime | None
+    received_at_raw: str | None
+    stale: bool
+    stale_banner: str | None
+    total: int
+    groups: list[StopGroup] = field(default_factory=list)
+    blind: list[BlindSource] = field(default_factory=list)
+
+
+def stop_age(since: datetime | None, now: datetime) -> str:
+    """``since`` からの経過。48 時間未満は時間、以上は日 (どちらも切り捨て)。"""
+    if since is None:
+        return "経過不明"
+    seconds = (now - since).total_seconds()
+    if seconds < 3600:
+        return "1時間未満"
+    hours = int(seconds // 3600)
+    if hours < 48:
+        return f"{hours}時間"
+    return f"{hours // 24}日"
+
+
+def _stop_unit_link(unit: str) -> tuple[str, str | None, bool, str]:
+    """``unit`` → ``(表示, href, 外向きか, kind 表示)``。
+
+    - ``thread:{project}/{thread_id}`` → スレッドページ (人待ち欄と同じ
+      ``decisions._thread_page_url``)。どちらかの id が受け口の許す字種
+      (``decisions._is_addressable_id``) を外れるなら、行き先が表せないので
+      リンクにしない。
+    - ``pr:{owner}/{repo}#{n}`` → GitHub の PR。参照の切り出しは
+      ``parse_pr_ref`` (PR の指し方を 2 箇所で定義しない)。
+    - その他 (``quarantine:`` / ``conductor:`` / 知らない kind) は素の文字列。
+    """
+    kind, sep, rest = unit.partition(":")
+    kind_label = _STOP_UNIT_KINDS.get(kind, kind) if sep else ""
+    if not sep:
+        return unit, None, False, kind_label
+    if kind == "thread":
+        project, slash, thread_id = rest.partition("/")
+        if (
+            slash
+            and decisions._is_addressable_id(project)
+            and decisions._is_addressable_id(thread_id)
+        ):
+            return rest, decisions._thread_page_url(project, thread_id), False, kind_label
+        return rest, None, False, kind_label
+    if kind == "pr":
+        ref = parse_pr_ref(rest)
+        if ref is not None:
+            href = _PR_URL.format(owner=ref.owner, repo=ref.repo, number=ref.number)
+            return rest, href, True, kind_label
+        return rest, None, False, kind_label
+    return rest, None, False, kind_label
+
+
+def _build_stops(snapshot: dict[str, dict[str, Any]], *, now: datetime) -> list[StopHost]:
+    """snapshot → host ごとの欄。理由で束ね、束も行も古いものが上。"""
+    out: list[StopHost] = []
+    for host in sorted(snapshot):
+        entry = snapshot[host]
+        received_at = parse_ts(entry.get("received_at"))
+        stale_after = entry.get("stale_after_seconds")
+        silent = (now - received_at).total_seconds() if received_at else None
+        stale = silent is not None and isinstance(stale_after, int) and silent > stale_after
+        groups: dict[str, StopGroup] = {}
+        for raw in entry.get("stops") or []:
+            unit = str(raw.get("unit") or "")
+            label, href, external, kind_label = _stop_unit_link(unit)
+            since = parse_ts(raw.get("since"))
+            reason = str(raw.get("reason") or "")
+            next_ = raw.get("next")
+            groups.setdefault(reason, StopGroup(reason=reason)).rows.append(
+                StopRow(
+                    unit=unit,
+                    label=label,
+                    href=href,
+                    external=external,
+                    kind_label=kind_label,
+                    next=str(next_) if next_ else None,
+                    since=since,
+                    since_raw=raw.get("since"),
+                    age=stop_age(since, now),
+                )
+            )
+
+        def _row_key(row: StopRow) -> tuple[float, str]:
+            # 古いものが上、時刻の読めないものは末尾 (_sort_key と同じ考え)。
+            return (row.since.timestamp() if row.since else float("inf"), row.unit)
+
+        for group in groups.values():
+            group.rows.sort(key=_row_key)
+        ordered = sorted(
+            groups.values(),
+            key=lambda g: (_row_key(g.rows[0])[0], g.reason),
+        )
+        blind = [
+            BlindSource(
+                source=str(b.get("source") or ""),
+                outcome=str(b.get("outcome") or ""),
+                since=parse_ts(b.get("since")),
+                since_raw=b.get("since"),
+            )
+            for b in entry.get("blind") or []
+        ]
+        out.append(
+            StopHost(
+                host=host,
+                received_at=received_at,
+                received_at_raw=entry.get("received_at"),
+                stale=stale,
+                stale_banner=(
+                    STOPS_STALE_BANNER.format(host=host, minutes=int((silent or 0) // 60))
+                    if stale
+                    else None
+                ),
+                total=sum(len(g.rows) for g in ordered),
+                groups=ordered,
+                blind=blind,
+            )
+        )
+    return out
+
+
+async def _collect_stops(settings: Settings, *, live: _Live, now: datetime) -> dict[str, Any]:
+    """停止欄の context。store が読めなければ ``error`` を立てる (0 に見せない)。"""
+    try:
+        snapshot = await StopLedgerStore(db_path=settings.db_path).read_snapshot()
+    except Exception as e:  # noqa: BLE001 - 欄だけ「読めません」にする
+        logger.warning("board: stop ledger unreadable", error=str(e))
+        live.notices.append(f"停止の一覧が読めません ({e})")
+        return {"error": str(e), "hosts": [], "total": None}
+    hosts = _build_stops(snapshot, now=now)
+    return {
+        "error": None,
+        "hosts": hosts,
+        "total": sum(h.total for h in hosts),
+        "never_reported": STOPS_NEVER_REPORTED,
+    }
+
+
 # --- 収集 ------------------------------------------------------------------
 
 
@@ -1865,6 +2064,9 @@ async def collect(
         now=now,
     )
 
+    # 停止欄は Conclair に依存しない (ローカルの SQLite だけ)。
+    stops = await _collect_stops(settings, live=live, now=now)
+
     live.cards.sort(key=_sort_key)
 
     # lane を貼る。行が無いカードは new のまま (既定は行の不在で表す)。
@@ -1936,6 +2138,7 @@ async def collect(
         "done_days": settings.board_done_days,
         "notices": live.notices,
         "parked": parked,
+        "stops": stops,
         "total": len(live.cards),
         "checked_at": now,
         "stall_minutes": settings.ops_stall_minutes,

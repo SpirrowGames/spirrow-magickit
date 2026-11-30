@@ -16,6 +16,7 @@ from magickit.web.deploys import router as deploys_router
 from magickit.web.escalation_labels import router as escalation_labels_router
 from magickit.web.ops import router as ops_router
 from magickit.web.prs import router as prs_router
+from magickit.web.stops import router as stops_router
 
 __all__ = [
     "router",
@@ -28,5 +29,6 @@ __all__ = [
     "ops_router",
     "board_router",
     "prs_router",
+    "stops_router",
     "close_client",
 ]
