@@ -362,3 +362,39 @@ async def test_log_line_carries_only_the_allowed_fields(monkeypatch, log) -> Non
     assert call.kwargs == {"kind": "start", "project": "spirrow-magickit", "source": "loop",
                            "cc_session_uuid_prefix": UUID[:8], "status": "declared"}
     assert "/t/x.jsonl" not in repr(log.mock_calls)
+
+
+# ---- non-string JSON values in membership positions (PR-gate msg-1862) -------
+
+
+_ODD = [[], {}, [SECRET], {"k": SECRET}]
+
+
+@pytest.mark.parametrize("odd", _ODD)
+async def test_non_string_json_values_stay_in_the_envelope(monkeypatch, log, odd) -> None:
+    # conflict: details.field / details.reason
+    _install(monkeypatch, _reply(409, {"error_type": "ChatroomSessionConflictError",
+                                       "details": {"field": odd, "reason": odd}}))
+    out = await tools.declare(**_args())
+    assert (out["status"], out["field"], out["reason"]) == ("conflict", None, "unrecognized")
+    _assert_hidden(out, log)
+
+    # validation: loc parts / type / error_type
+    _install(monkeypatch, _reply(422, {"error_type": "ValidationError", "details": {
+        "errors": [{"loc": ["body", odd, 0, "host"], "type": odd}]}}))
+    out = await tools.declare(**_args())
+    assert out["status"] == "upstream_error"
+    assert out["details"]["errors"] == [{"loc": ["body", 0, "host"], "type": "unrecognized"}]
+    _assert_hidden(out, log)
+
+    _install(monkeypatch, _reply(500, {"error_type": odd}))
+    out = await tools.declare(**_args())
+    assert (out["status"], out["error_type"]) == ("upstream_error", "unrecognized")
+    _assert_hidden(out, log)
+
+    # success: source / board_state.state
+    _install(monkeypatch, _reply(200, _session(source=odd, board_state={"state": odd, "reason": None})))
+    out = await tools.declare(**_args())
+    assert out["status"] == "declared"
+    assert (out["session"]["source"], out["session"]["board_state"]["state"]) == ("unrecognized", "unrecognized")
+    _assert_hidden(out, log)

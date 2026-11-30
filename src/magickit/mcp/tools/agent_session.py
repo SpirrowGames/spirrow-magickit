@@ -158,11 +158,19 @@ def _parse_instant(value: Any) -> datetime | None:
         return None
 
 
+def _member(value: Any, known: frozenset[str]) -> bool:
+    """Set membership that tolerates any JSON value (lists/objects are unhashable).
+
+    Pinned by tests/unit/test_session_declare.py::test_non_string_json_values_stay_in_the_envelope.
+    """
+    return isinstance(value, str) and value in known
+
+
 def _safe_ident(value: Any, known: frozenset[str], shape: re.Pattern[str], secret: str | None) -> str | None:
     """An upstream identifier: known constant, or a short identifier free of the id."""
     if value is None:
         return None
-    if value in known:
+    if _member(value, known):
         return value
     if not isinstance(value, str) or not shape.fullmatch(value):
         return _UNRECOGNIZED
@@ -174,7 +182,7 @@ def _safe_ident(value: Any, known: frozenset[str], shape: re.Pattern[str], secre
 def _safe_loc(loc: Any) -> list[Any]:
     if not isinstance(loc, (list, tuple)):
         return []
-    return [p for p in loc if (isinstance(p, int) and not isinstance(p, bool)) or p in _LOC_NAMES]
+    return [p for p in loc if (isinstance(p, int) and not isinstance(p, bool)) or _member(p, _LOC_NAMES)]
 
 
 class _SessionFilter:
@@ -220,7 +228,7 @@ class _SessionFilter:
     def session(self, raw: dict[str, Any]) -> dict[str, Any]:
         out: dict[str, Any] = {name: self.echo(name, raw.get(name)) for name in _ECHO_FIELDS}
         source = raw.get("source")
-        out["source"] = source if source in _SOURCES else _UNRECOGNIZED
+        out["source"] = source if _member(source, _SOURCES) else _UNRECOGNIZED
         for name in ("started_at", "last_declared_at", "ended_at"):
             out[name] = self.instant(name, raw.get(name))
         out["end_reason"] = self.free("end_reason", raw.get("end_reason"))
@@ -228,7 +236,7 @@ class _SessionFilter:
         board = board if isinstance(board, dict) else {}
         state = board.get("state")
         out["board_state"] = {
-            "state": state if state in _BOARD_STATES else _UNRECOGNIZED,
+            "state": state if _member(state, _BOARD_STATES) else _UNRECOGNIZED,
             "reason": self.free("board_state.reason", board.get("reason")),
         }
         return out
@@ -250,7 +258,7 @@ def _envelope(http_status: int, payload: Any, sent: dict[str, Any], secret: str 
     body = payload if isinstance(payload, dict) else {}
     details = body.get("details") if isinstance(body.get("details"), dict) else {}
     if http_status == 409 and body.get("error_type") == _CONFLICT_ERROR_TYPE:
-        field = details.get("field") if details.get("field") in _REQUEST_FIELDS else None
+        field = details.get("field") if _member(details.get("field"), _REQUEST_FIELDS) else None
         reason = _safe_ident(details.get("reason"), _KNOWN_REASONS, _REASON_SHAPE, secret)
         where = f"agent_sessions.{field}" if field else "agent_sessions"
         return {
