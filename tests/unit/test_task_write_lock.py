@@ -343,7 +343,8 @@ async def test_release_is_idempotent(settings, fake):
     second = await task.release_satisfied_dependencies_impl(settings=settings, project=PROJECT)
     assert second == {
         "success": True, "released": [], "failed": [],
-        "dependencies_satisfied_but_blocked": [], "project": PROJECT,
+        "dependencies_satisfied_but_blocked": [], "ambiguous_dependencies": [],
+        "project": PROJECT,
     }
     assert len(fake.write_calls()) == writes_after_first
 
@@ -369,3 +370,54 @@ async def test_release_refuses_empty_project(settings, fake):
     r = await task.release_satisfied_dependencies_impl(settings=settings, project="")
     assert r["success"] is False and "project is required" in r["error"]
     assert fake.calls == []
+
+
+# --- duplicate task ids across phases (PR-gate #131 round 1, objection 1) ---
+
+
+def _add_duplicate_t01(fake: FakePrismind, status: str) -> None:
+    fake.tasks.append({"task_id": "T01", "phase": "Phase 2", "status": status,
+                       "notes": "", "blocked_by": []})
+
+
+@pytest.mark.asyncio
+async def test_release_keeps_ambiguous_duplicate_id(settings, fake):
+    fake._find("T01", "Phase 1")["status"] = "completed"
+    _add_duplicate_t01(fake, "in_progress")
+    writes_before = len(fake.write_calls())
+    r = await task.release_satisfied_dependencies_impl(settings=settings, project=PROJECT)
+    assert r["released"] == []
+    assert fake._find("T02")["blocked_by"] == ["T01"]
+    assert fake._find("T03")["blocked_by"] == ["T01", "T04"]
+    assert {(x["task_id"], tuple(x["dependencies"])) for x in r["ambiguous_dependencies"]} == {
+        ("T02", ("T01",)), ("T03", ("T01",)),
+    }
+    assert len(fake.write_calls()) == writes_before
+
+    # Even when every occurrence is completed the id is still ambiguous: kept.
+    fake._find("T01", "Phase 2")["status"] = "completed"
+    r = await task.release_satisfied_dependencies_impl(settings=settings, project=PROJECT)
+    assert r["released"] == []
+    assert fake._find("T02")["blocked_by"] == ["T01"]
+
+
+@pytest.mark.asyncio
+async def test_complete_auto_unblock_keeps_ambiguous_duplicate_id(settings, fake):
+    _add_duplicate_t01(fake, "in_progress")
+    r = await task.complete_task_impl(settings=settings, task_id="T01", phase="Phase 1",
+                                      project=PROJECT, auto_unblock=True)
+    assert r["success"] is True
+    assert fake._find("T01", "Phase 1")["status"] == "completed"
+    assert r["unblock"]["released"] == []
+    assert fake._find("T02")["blocked_by"] == ["T01"]
+    assert {x["task_id"] for x in r["unblock"]["ambiguous_dependencies"]} == {"T02", "T03"}
+
+
+@pytest.mark.asyncio
+async def test_release_unique_id_still_released_beside_ambiguous_one(settings, fake):
+    fake._find("T04")["status"] = "completed"
+    fake._find("T01", "Phase 1")["status"] = "completed"
+    _add_duplicate_t01(fake, "completed")
+    r = await task.release_satisfied_dependencies_impl(settings=settings, project=PROJECT)
+    assert [x["task_id"] for x in r["released"]] == ["T03"]
+    assert fake._find("T03")["blocked_by"] == ["T01"]

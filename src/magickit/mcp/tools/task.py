@@ -2293,9 +2293,26 @@ async def _release_satisfied_dependencies_locked(
     whose ``blocked_by`` is now empty but whose status is ``blocked`` are
     listed in ``dependencies_satisfied_but_blocked``. A task with nothing
     to remove is not written, so calling this again is safe.
+
+    A dependency id is released only when it names exactly one task in the
+    project and that task is completed. An id that occurs in more than one
+    phase cannot be resolved from ``blocked_by`` (which carries no phase),
+    so it is kept and reported in ``ambiguous_dependencies`` instead of
+    removed — removal would destroy dependency information that no later
+    check could recover. Pinned by
+    tests/unit/test_task_write_lock.py::test_release_keeps_ambiguous_duplicate_id
+    and ::test_complete_auto_unblock_keeps_ambiguous_duplicate_id.
     """
+    occurrences: dict[str, int] = {}
+    for t in all_tasks:
+        tid_ = t.get("task_id")
+        if tid_:
+            occurrences[tid_] = occurrences.get(tid_, 0) + 1
+    ambiguous_ids = {i for i, n in occurrences.items() if n > 1}
     completed_ids = {
-        t.get("task_id") for t in all_tasks if t.get("status") == "completed"
+        t.get("task_id")
+        for t in all_tasks
+        if t.get("status") == "completed" and t.get("task_id") not in ambiguous_ids
     }
     if scope_task_id is not None:
         removable = {scope_task_id} & completed_ids
@@ -2305,8 +2322,19 @@ async def _release_satisfied_dependencies_locked(
     released: list[dict[str, Any]] = []
     failed: list[dict[str, Any]] = []
     satisfied_but_blocked: list[str] = []
+    ambiguous: list[dict[str, Any]] = []
     for t in all_tasks:
         blocked_by = [d for d in (t.get("blocked_by") or []) if d]
+        amb = [
+            d for d in blocked_by
+            if d in ambiguous_ids and (scope_task_id is None or d == scope_task_id)
+        ]
+        if amb:
+            ambiguous.append({
+                "task_id": t.get("task_id", ""),
+                "phase": t.get("phase", ""),
+                "dependencies": amb,
+            })
         removed = [d for d in blocked_by if d in removable]
         if not removed:
             continue
@@ -2344,6 +2372,7 @@ async def _release_satisfied_dependencies_locked(
         "released": released,
         "failed": failed,
         "dependencies_satisfied_but_blocked": satisfied_but_blocked,
+        "ambiguous_dependencies": ambiguous,
     }
 
 
@@ -2972,6 +3001,12 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
                 current notes equals this. On mismatch nothing is written and
                 the result carries conflict=true and the current values.
 
+        CONCURRENCY LIMIT: the expected_* check and the write are serialized
+        only against other task writes made through this magickit server
+        process. Prismind has no atomic compare-and-save, so a writer in
+        another process (another magickit instance, or Prismind directly)
+        can still write between the check and the write.
+
         Returns:
             Dict with updated fields and phase move info
         """
@@ -3009,7 +3044,14 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
         """Append text to a task's notes in one serialized read-join-write.
 
         USE THIS WHEN: Adding to a task's notes without losing a concurrent
-        append (update_task's description overwrites the notes).
+        append made through this same magickit server process
+        (update_task's description overwrites the notes).
+
+        CONCURRENCY LIMIT: appends are serialized only within this server
+        process. Two processes (another magickit instance, or a direct
+        Prismind writer) can read the same notes and overwrite each other's
+        append; each may still report success, because the re-read only
+        shows the notes at the moment it ran.
 
         Args:
             task_id: Task ID (required)
@@ -3056,7 +3098,9 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
             user: User identifier (auto-detected if empty)
 
         Returns:
-            Dict with released, failed, and dependencies_satisfied_but_blocked.
+            Dict with released, failed, dependencies_satisfied_but_blocked,
+            and ambiguous_dependencies (ids that occur in more than one phase
+            are kept in blocked_by and listed here, never removed).
         """
         if _settings is None:
             raise RuntimeError("Settings not initialized")
