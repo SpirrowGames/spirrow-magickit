@@ -1156,6 +1156,16 @@ textarea {
 .board-parked-row > * { margin-right: 6px; }
 .board-parked-unsynced { font-weight: 600; color: var(--gray-500); }
 
+/* 停止 (stall ledger) 欄 — 板の頭。赤帯は alert-error をそのまま使う。 */
+.board-stops { margin-bottom: 16px; }
+.board-stops-head h2 { margin: 0 0 4px; font-size: 16px; }
+.board-stops-host { margin-top: 8px; }
+.board-stops-host h3 { margin: 0 0 4px; font-size: 14px; }
+.board-stops-group h4, .board-stops-blind h4 { margin: 6px 0 2px; font-size: 13px; }
+.board-stops-rows { margin: 0 0 4px; padding-left: 18px; font-size: 13px; }
+.board-stops-row > * { margin-right: 6px; }
+.board-stops-last { margin-left: 8px; font-size: 12px; }
+
 @media (max-width: 900px) {
     .board-columns { grid-template-columns: minmax(0, 1fr); }
 }

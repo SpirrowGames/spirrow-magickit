@@ -494,6 +494,32 @@ URL の分割は**形**であって登録順ではない: 板は 1 セグメン�
 **読めないものは空欄にしない。** Conclair が読めなければ判断待ちは「0 件」ではなく判定不能で、
 何が読めなかったかを板の上に書く。承認待ちはローカル file store ∴ chatroom が落ちていても出る。
 
+### Stops section 「停止（stall ledger）」 (`web/stops.py`, `core/stop_ledger.py`)
+
+Thread spirrow-mindwire/T-unified-stop-watchdog. mindwire's stall ledger (scheduled task on
+sg-tomtebo-01, every 15 min) is the loop's single stop watchdog and PUTs its whole set of open
+stops every tick:
+
+- `PUT /v1/stops/{host}` — `host` matches `[A-Za-z0-9._-]+`, not `.` / `..`. Body
+  `{schema: 1, generated_at: "…Z", stale_after_seconds: int >= 1,
+  stops: [{unit, since: "…Z", next: str|null, reason: str}],
+  blind: [{source, outcome, since: "…Z"}]}`. Replace-all per host; `stops: []` is valid and
+  clears. Unknown keys are dropped. `unit`'s kind prefix (`thread:` / `pr:` / `quarantine:` /
+  `conductor:`) is **not** validated, so a new kind from the sender cannot blank the watchdog.
+  Any validation error → 400 `InvalidStopsPayload`, nothing stored. Store failure → 503
+  `StopsStoreUnavailable`. Success → 200 `{host, received_at, stop_count, previous_stop_count}`
+  (`received_at` is magickit's clock). No GET.
+- Board: the section sits at the **top of the board fragment, above the kanban columns** (the
+  人待ち section stays at the bottom). Stops are grouped by `reason`; `thread:{p}/{t}` links to the
+  `/ui` thread page, `pr:{owner}/{repo}#{n}` to GitHub, other kinds are plain text. Age is hours
+  below 48h, days from 48h. Blind sources are listed under 「監視の入力を読めていません」. The
+  stops count is also shown in the board meta line (「待ち N 件・停止 M 件」).
+- **The red banner is the point.** The board runs on a different machine, so a whole-host outage
+  of sg-tomtebo-01 (or a dead ledger) is only visible as reports that stopped arriving: when
+  `now - received_at > stale_after_seconds` the host gets 「{host} からの停止監視の報告が {N} 分
+  途絶えています…」 with the last received time. Never reported → 「停止監視の報告をまだ受け取って
+  いません」. Store unreadable → 「停止の一覧を読めません」 plus a notice — never an empty section.
+
 ## PR 一覧 (`web/prs.py`)
 
 `/dashboard/prs` = org の open PR から **マージ待ち (次が merge クリック)** と **停滞 (`prs.stale_hours` 更新なし)** の 2 表。
