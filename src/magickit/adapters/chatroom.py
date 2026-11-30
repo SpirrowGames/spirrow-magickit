@@ -613,3 +613,24 @@ class ChatroomAdapter(BaseAdapter):
         except ValueError:
             payload = None
         return response.status_code, payload
+
+    async def list_agent_sessions(
+        self, project: str, identity: str | None = None
+    ) -> tuple[int, Any]:
+        """``GET /v1/agent_sessions?project=&identity=`` (T45 PR2b).
+
+        Same contract as :meth:`declare_agent_session`: returns
+        ``(status_code, parsed_json_or_None)``, never calls
+        ``raise_for_status()`` (a non-2xx answer is returned, not raised),
+        logs nothing, and lets transport exceptions propagate so the tool can
+        tell "no answer" from "an error answer".
+        """
+        params: dict[str, str] = {"project": project}
+        if identity is not None:
+            params["identity"] = identity
+        response = await self.client.request("GET", "/v1/agent_sessions", params=params)
+        try:
+            payload: Any = response.json()
+        except ValueError:
+            payload = None
+        return response.status_code, payload
