@@ -333,6 +333,14 @@ class Settings(BaseSettings):
     # the ref. Read only when executor_pool_enabled is true.
     executor_tag_pat_env: str = Field(default="GITHUB_MCP_PAT_IMPLEMENTER")
 
+    # 停止監視 (stall ledger) の途絶を Discord に知らせる watcher
+    # (core/stop_ledger_watch.py)。URL は秘密なので YAML (repo に入る) ではなく
+    # env ``MAGICKIT_STOP_LEDGER_DISCORD_WEBHOOK_URL`` で渡すのが本筋
+    # (YAML の ``stop_ledger.discord_webhook_url`` も読む)。未設定なら watcher は
+    # 回るが何も送らない。
+    stop_ledger_discord_webhook_url: str | None = Field(default=None)
+    stop_ledger_watch_interval_seconds: int = Field(default=300)
+
     digest_on_demand_enabled: bool = Field(default=True)
     # The only thing in Magickit that would start consuming the local GPU
     # with nobody asking, on the same card as the loop that writes code.
@@ -690,6 +698,15 @@ class Settings(BaseSettings):
                 flat_config["deploy_approver_logins"] = list(
                     deploy.get("approver_logins") or []
                 )
+
+        # Stall-ledger stale notice. Each key only when present, so an env
+        # var still wins when the YAML leaves it out.
+        if stop_ledger := yaml_config.get("stop_ledger"):
+            for yaml_key, field in (
+                ("discord_webhook_url", "stop_ledger_discord_webhook_url"),
+                ("watch_interval_seconds", "stop_ledger_watch_interval_seconds"),
+            ):
+                flat_config[field] = stop_ledger.get(yaml_key)
 
         # Chatroom thread digests. `False` survives the None-strip below, so
         # `sweeper_enabled: false` in YAML does take effect.
