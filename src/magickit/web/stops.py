@@ -20,9 +20,14 @@ Contract (schema 1)::
       "stops": [{"unit": "thread:p/T-x",         # non-empty string
                  "since": "...Z",                # last motion
                  "next": "Bohr" | null,
-                 "reason": "text"}],             # string, may be empty
-      "blind": [{"source": "chatroom:p", "outcome": "http_error", "since": "...Z"}]
+                 "reason": "text",               # string, may be empty
+                 "next_action": "text"}],        # optional string (次の一手)
+      "blind": [{"source": "chatroom:p", "outcome": "http_error", "since": "...Z",
+                 "next_action": "text"}]         # optional string (次の一手)
     }
+
+``next_action`` (T-unified-stop-watchdog 追記, 2026-12-01) は「誰が何をすれば解消するか」の
+1 行。任意: 無い送り手 (古い mindwire) の行もそのまま受け付ける。あれば文字列でなければ 400。
 
 ``unit`` の kind (``thread:`` / ``pr:`` / ``quarantine:`` / ``conductor:``) は
 **検証しない**: 送り手が kind を 1 つ増やした日に tick ごと 400 になると、
@@ -66,7 +71,7 @@ def _stops_bad_request(error: str, **details: Any) -> JSONResponse:
 
 
 def _validate_stop(index: int, row: Any) -> tuple[dict[str, Any] | None, str]:
-    """1 行を検証し、契約の 4 key だけを抜き出す。``(row, "")`` か ``(None, 理由)``。"""
+    """1 行を検証し、契約の key だけを抜き出す。``(row, "")`` か ``(None, 理由)``。"""
     where = f"stops[{index}]"
     if not isinstance(row, dict):
         return None, f"{where} must be an object"
@@ -82,16 +87,28 @@ def _validate_stop(index: int, row: Any) -> tuple[dict[str, Any] | None, str]:
         return None, f"{where}.next must be a string or null"
     if not isinstance(row.get("reason"), str):
         return None, f"{where}.reason is required and must be a string"
-    return {
+    out: dict[str, Any] = {
         "unit": unit,
         "since": row["since"],
         "next": next_,
         "reason": row["reason"],
-    }, ""
+    }
+    problem = _take_next_action(where, row, out)
+    return (None, problem) if problem else (out, "")
+
+
+def _take_next_action(where: str, row: dict[str, Any], out: dict[str, Any]) -> str:
+    """任意の ``next_action`` を ``out`` に写す。違反なら理由を返す。"""
+    if row.get("next_action") is None:
+        return ""
+    if not isinstance(row["next_action"], str):
+        return f"{where}.next_action must be a string when present"
+    out["next_action"] = row["next_action"]
+    return ""
 
 
 def _validate_blind(index: int, row: Any) -> tuple[dict[str, Any] | None, str]:
-    """blind の 1 行を検証し、契約の 3 key だけを抜き出す。"""
+    """blind の 1 行を検証し、契約の key だけを抜き出す。"""
     where = f"blind[{index}]"
     if not isinstance(row, dict):
         return None, f"{where} must be an object"
@@ -102,11 +119,13 @@ def _validate_blind(index: int, row: Any) -> tuple[dict[str, Any] | None, str]:
         return None, f"{where}.outcome is required and must be a string"
     if not _is_iso_z(row.get("since")):
         return None, f"{where}.since must be an ISO-8601 UTC string ending in 'Z'"
-    return {
+    out: dict[str, Any] = {
         "source": source,
         "outcome": row["outcome"],
         "since": row["since"],
-    }, ""
+    }
+    problem = _take_next_action(where, row, out)
+    return (None, problem) if problem else (out, "")
 
 
 @router.put("/v1/stops/{host}")

@@ -1783,6 +1783,8 @@ _STOP_UNIT_KINDS = {
     "pr": "PR",
     "quarantine": "隔離",
     "conductor": "conductor",
+    "clone": "clone",
+    "hold": "hold",
 }
 
 
@@ -1799,6 +1801,8 @@ class StopRow:
     since: datetime | None
     since_raw: str | None
     age: str
+    #: 次の一手 (誰が何をすれば解消するか)。古い送り手の行には無い。
+    next_action: str | None = None
 
 
 @dataclass
@@ -1813,6 +1817,7 @@ class BlindSource:
     outcome: str
     since: datetime | None
     since_raw: str | None
+    next_action: str | None = None
 
 
 @dataclass
@@ -1901,6 +1906,7 @@ def _build_stops(snapshot: dict[str, dict[str, Any]], *, now: datetime) -> list[
                     since=since,
                     since_raw=raw.get("since"),
                     age=stop_age(since, now),
+                    next_action=str(raw["next_action"]) if raw.get("next_action") else None,
                 )
             )
 
@@ -1920,6 +1926,7 @@ def _build_stops(snapshot: dict[str, dict[str, Any]], *, now: datetime) -> list[
                 outcome=str(b.get("outcome") or ""),
                 since=parse_ts(b.get("since")),
                 since_raw=b.get("since"),
+                next_action=str(b["next_action"]) if b.get("next_action") else None,
             )
             for b in entry.get("blind") or []
         ]

@@ -47,13 +47,18 @@ def _iso(value: datetime) -> str:
     return value.isoformat().replace("+00:00", "Z")
 
 
-def _stop(unit: str, *, hours: float = 3, reason: str = "no motion", next_=None):
-    return {
+def _stop(
+    unit: str, *, hours: float = 3, reason: str = "no motion", next_=None, step=None
+):
+    row = {
         "unit": unit,
         "since": _iso(NOW - timedelta(hours=hours)),
         "next": next_,
         "reason": reason,
     }
+    if step is not None:
+        row["next_action"] = step
+    return row
 
 
 async def _report(
@@ -304,3 +309,31 @@ async def test_the_fragment_escapes_units_and_reasons(temp_db_path, monkeypatch)
     assert "<img src=x" not in html
     assert "<script>x</script>" not in html
     assert "&lt;img src=x" in html
+
+
+@pytest.mark.asyncio
+async def test_the_fragment_renders_the_next_step_per_row(temp_db_path, monkeypatch):
+    """次の一手 (T-unified-stop-watchdog 追記): under every row that carries one."""
+    _no_deploys(monkeypatch)
+    await _report(
+        temp_db_path,
+        [
+            _stop("quarantine:p/T-q", reason="隔離", step="Takahito: Clear-Quarantine.ps1 <b>"),
+            _stop("hold:spirrow-voxelworld", hours=200, reason="hold のまま"),
+        ],
+        blind=[
+            {
+                "source": "board-parked:p",
+                "outcome": "put http_503",
+                "since": _iso(NOW - timedelta(hours=2)),
+                "next_action": "tomtebo の直接セッション: 確かめる",
+            }
+        ],
+    )
+
+    html = await _render(temp_db_path, _adapter())
+
+    assert "次の一手: Takahito: Clear-Quarantine.ps1 &lt;b&gt;" in html
+    assert "次の一手: tomtebo の直接セッション: 確かめる" in html
+    assert html.count("次の一手:") == 2  # a row without one shows none
+    assert '<span class="board-kind">hold</span>' in html

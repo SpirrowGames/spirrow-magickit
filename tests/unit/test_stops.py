@@ -184,6 +184,37 @@ async def test_unknown_keys_are_dropped(stop_store):
 
 
 @pytest.mark.asyncio
+async def test_next_action_is_kept_when_sent(stop_store):
+    """次の一手 (T-unified-stop-watchdog 追記): optional, stored as sent, on stops and blind."""
+    resp = await _put(
+        PATH,
+        _body(
+            [_stop(next_action="Takahito: Clear-Quarantine.ps1"), _stop("pr:o/r#1")],
+            [_blind(next_action="tomtebo の直接セッション: magickit を確かめる")],
+        ),
+    )
+
+    assert resp.status_code == 200, resp.text
+    snap = (await stop_store.read_snapshot())[HOST]
+    assert snap["stops"][0]["next_action"] == "Takahito: Clear-Quarantine.ps1"
+    assert "next_action" not in snap["stops"][1]
+    assert snap["blind"][0]["next_action"].startswith("tomtebo")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("where", ["stop", "blind"])
+async def test_a_non_string_next_action_is_400(stop_store, where):
+    body = (
+        _body([_stop(next_action=3)])
+        if where == "stop"
+        else _body([_stop()], [_blind(next_action=["x"])])
+    )
+    resp = await _put(PATH, body)
+    assert resp.status_code == 400, resp.text
+    assert "next_action must be a string" in resp.text
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "unit", ["thread:p/T-1", "pr:o/r#1", "quarantine:x", "conductor:y", "brand-new:z"]
 )
