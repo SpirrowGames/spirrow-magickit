@@ -45,6 +45,7 @@
                     {% endif %}
                     {% if row.next %}<span class="board-stops-next">次: {{ row.next }}</span>{% endif %}
                     <span class="board-age" title="{{ row.since_raw or '' }}">{{ row.age }}</span>
+                    {% if row.next_action %}<div class="board-stops-step">次の一手: {{ row.next_action }}</div>{% endif %}
                 </li>
                 {% endfor %}
             </ul>
@@ -60,6 +61,7 @@
                     <span>{{ b.source }}</span>
                     <span class="muted">{{ b.outcome }}</span>
                     {% if b.since %}<span class="board-age" title="{{ b.since | iso }}">{{ b.since | ago }}から</span>{% elif b.since_raw %}<span class="board-age">{{ b.since_raw }}</span>{% endif %}
+                    {% if b.next_action %}<div class="board-stops-step">次の一手: {{ b.next_action }}</div>{% endif %}
                 </li>
                 {% endfor %}
             </ul>
