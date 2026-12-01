@@ -31,6 +31,12 @@ from magickit.core.migrations import MigrationManager
 from magickit.core.notification_manager import NotificationManager
 from magickit.core.project_manager import ProjectManager
 from magickit.core.state_manager import StateManager
+from magickit.core.stop_ledger import StopLedgerStore
+from magickit.core.stop_ledger_watch import (
+    StopLedgerStaleWatcher,
+    discord_webhook_sender,
+    watch_forever,
+)
 from magickit.core.task_queue import TaskQueue
 from magickit.core.workspace_manager import WorkspaceManager
 from magickit.utils.logging import configure_logging, get_logger
@@ -218,6 +224,36 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             "Digest sweeper disabled", reason="digest.sweeper_enabled=false"
         )
 
+    # Stall-ledger stale notice (core/stop_ledger_watch.py): the board's red
+    # band for a host that stopped reporting is only seen by someone who opens
+    # the board, so the same check runs here and posts to Discord. Started
+    # here and ONLY here for the same reason as the digest sweeper above:
+    # `mcp_server.py` runs as two systemd units, and starting it there would
+    # post every notice three times. It always runs; with no webhook it sends
+    # nothing, and says so once.
+    webhook_url = settings.stop_ledger_discord_webhook_url
+    if not webhook_url:
+        logger.warning(
+            "stop ledger stale notice disabled: no webhook",
+            setting="MAGICKIT_STOP_LEDGER_DISCORD_WEBHOOK_URL",
+        )
+    stop_ledger_watcher = StopLedgerStaleWatcher(
+        StopLedgerStore(db_path=settings.db_path),
+        discord_webhook_sender(
+            webhook_url,
+            timeout=settings.webhook_timeout,
+            max_retries=settings.webhook_max_retries,
+        )
+        if webhook_url
+        else None,
+    )
+    app.state.stop_ledger_watcher = asyncio.create_task(
+        watch_forever(
+            stop_ledger_watcher,
+            interval=settings.stop_ledger_watch_interval_seconds,
+        )
+    )
+
     # Initialize templates
     if TEMPLATES_DIR.exists():
         templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
@@ -233,6 +269,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         # `sweep_forever` re-raises CancelledError, so gather it rather than
         # awaiting it directly.
         await asyncio.gather(app.state.digest_sweeper, return_exceptions=True)
+    app.state.stop_ledger_watcher.cancel()
+    await asyncio.gather(app.state.stop_ledger_watcher, return_exceptions=True)
     await close_chatroom_ui_client()
     await state_manager.close()
 

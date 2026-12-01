@@ -128,6 +128,7 @@ from magickit.core.decision_materials import DecisionMaterialStore
 from magickit.core.parked_index import ParkedIndexStore
 from magickit.core.pr_watch import PrSnapshot
 from magickit.core.stop_ledger import StopLedgerStore
+from magickit.core.stop_ledger_watch import is_stale
 from magickit.deploy import records
 from magickit.mcp.disposition import KIND_BLOCKED_ON, KIND_DONE
 from magickit.mcp.pr_gate_ledger import (
@@ -1880,7 +1881,8 @@ def _build_stops(snapshot: dict[str, dict[str, Any]], *, now: datetime) -> list[
         received_at = parse_ts(entry.get("received_at"))
         stale_after = entry.get("stale_after_seconds")
         silent = (now - received_at).total_seconds() if received_at else None
-        stale = silent is not None and isinstance(stale_after, int) and silent > stale_after
+        # 判定は途絶通知の watcher と同じ関数 (赤帯と Discord 通知を食い違わせない)。
+        stale = is_stale(received_at, stale_after, now)
         groups: dict[str, StopGroup] = {}
         for raw in entry.get("stops") or []:
             unit = str(raw.get("unit") or "")

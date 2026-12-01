@@ -46,6 +46,26 @@ def _iso_z(value: datetime) -> str:
     return value.astimezone(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
+#: 後から足した列 (順番どおり)。名前はここのリテラルだけ (呼び出し側の入力では
+#: ない) ∴ 下の f-string ``ALTER TABLE`` は安全。``DecisionMaterialStore`` の
+#: ``_LATE_COLUMNS`` と同じ作法 (この app に alembic は無い)。
+#:
+#: 4 列とも途絶通知 (:mod:`magickit.core.stop_ledger_watch`) の記憶で、
+#: magickit が再起動しても同じ通知を二度送らないためにある。NULL = 「通知して
+#: いない」。``replace`` は受信列だけを UPSERT で書き、これらを消さない
+#: (消すと復旧の通知が出せない)。
+_LATE_COLUMNS = (
+    # 途絶を通知した時刻。NULL でなければ「途絶中として通知済み」。
+    ("stale_notified_at", "TEXT"),
+    # 途絶中の再通知 (24h ごと) を最後に送った時刻。
+    ("stale_reminded_at", "TEXT"),
+    # 途絶を通知した時点の received_at (= 途絶前の最終受信)。
+    ("stale_last_received_at", "TEXT"),
+    # 通知済みの途絶のあと、最初に受信した時刻 (``replace`` が刻む)。
+    ("stale_recovered_at", "TEXT"),
+)
+
+
 class StopLedgerStore:
     """host → 停止集合 の SQLite storage (置き換えのみ)。
 
@@ -71,9 +91,20 @@ class StopLedgerStore:
                 received_at         TEXT NOT NULL,
                 stop_count          INTEGER NOT NULL,
                 stops_json          TEXT NOT NULL,
-                blind_json          TEXT NOT NULL
+                blind_json          TEXT NOT NULL,
+                stale_notified_at   TEXT,
+                stale_reminded_at   TEXT,
+                stale_last_received_at TEXT,
+                stale_recovered_at  TEXT
             )
         """)
+        # 列を足す前に作られた表 (本番) 向け。PRAGMA で見てから足す: 重複列の
+        # OperationalError を握りつぶすと、本当に壊れた表まで黙らせてしまう。
+        cursor = await conn.execute("PRAGMA table_info(stop_ledger_hosts)")
+        columns = {row[1] for row in await cursor.fetchall()}
+        for name, sql_type in _LATE_COLUMNS:
+            if name not in columns:
+                await conn.execute(f"ALTER TABLE stop_ledger_hosts ADD COLUMN {name} {sql_type}")
 
     async def replace(self, host: str, payload: dict[str, Any]) -> dict[str, Any]:
         """``host`` の集合を ``payload`` で丸ごと置き換える (1 トランザクション)。
@@ -97,12 +128,30 @@ class StopLedgerStore:
                     (host,),
                 )
                 prior = await cursor.fetchone()
+                # UPSERT (``INSERT OR REPLACE`` ではない): 行を消して入れ直すと
+                # 途絶通知の列まで NULL に戻り、復旧の通知が出せなくなる。
+                # 通知済みの途絶のあとの最初の受信だけを stale_recovered_at に
+                # 刻む (以後の受信では動かない ∴ 途絶の長さが正しく出る)。
                 await conn.execute(
                     """
-                    INSERT OR REPLACE INTO stop_ledger_hosts (
+                    INSERT INTO stop_ledger_hosts (
                         host, schema, generated_at, stale_after_seconds,
                         received_at, stop_count, stops_json, blind_json
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(host) DO UPDATE SET
+                        schema = excluded.schema,
+                        generated_at = excluded.generated_at,
+                        stale_after_seconds = excluded.stale_after_seconds,
+                        received_at = excluded.received_at,
+                        stop_count = excluded.stop_count,
+                        stops_json = excluded.stops_json,
+                        blind_json = excluded.blind_json,
+                        stale_recovered_at = CASE
+                            WHEN stale_notified_at IS NOT NULL
+                                 AND stale_recovered_at IS NULL
+                            THEN excluded.received_at
+                            ELSE stale_recovered_at
+                        END
                     """,
                     (
                         host,
@@ -167,6 +216,71 @@ class StopLedgerStore:
             }
             for rec in records
         }
+
+    # --- 途絶通知の記憶 (magickit.core.stop_ledger_watch) ----------------
+
+    async def read_watch_rows(self) -> list[dict[str, Any]]:
+        """途絶判定に要る列だけを全 host 分読む (stops / blind は読まない)。"""
+        async with self._connect() as conn:
+            conn.row_factory = aiosqlite.Row
+            await self._create_tables(conn)
+            cursor = await conn.execute(
+                """
+                SELECT host, stale_after_seconds, received_at,
+                       stale_notified_at, stale_reminded_at,
+                       stale_last_received_at, stale_recovered_at
+                FROM stop_ledger_hosts
+                ORDER BY host
+                """
+            )
+            records = await cursor.fetchall()
+        return [dict(rec) for rec in records]
+
+    async def mark_stale_notified(self, host: str, *, at: str, last_received_at: str) -> None:
+        """途絶を通知したと記録する (``last_received_at`` = 判定に使った最終受信)。
+
+        判定と記録の間に受信が割り込んでも壊れない: その受信は
+        ``stale_recovered_at`` に刻まれない (まだ通知済みでなかった) が、次の
+        周回は「通知済みなのに新しい」で復旧として拾い、途絶の長さは
+        ``received_at`` で代わりに測る。
+        """
+        async with self._connect() as conn:
+            await self._create_tables(conn)
+            await conn.execute(
+                """
+                UPDATE stop_ledger_hosts
+                SET stale_notified_at = ?, stale_reminded_at = NULL,
+                    stale_last_received_at = ?, stale_recovered_at = NULL
+                WHERE host = ?
+                """,
+                (at, last_received_at, host),
+            )
+            await conn.commit()
+
+    async def mark_stale_reminded(self, host: str, *, at: str) -> None:
+        """途絶中の再通知を送ったと記録する。"""
+        async with self._connect() as conn:
+            await self._create_tables(conn)
+            await conn.execute(
+                "UPDATE stop_ledger_hosts SET stale_reminded_at = ? WHERE host = ?",
+                (at, host),
+            )
+            await conn.commit()
+
+    async def clear_stale(self, host: str) -> None:
+        """復旧を通知したので、途絶通知の記憶を消す。"""
+        async with self._connect() as conn:
+            await self._create_tables(conn)
+            await conn.execute(
+                """
+                UPDATE stop_ledger_hosts
+                SET stale_notified_at = NULL, stale_reminded_at = NULL,
+                    stale_last_received_at = NULL, stale_recovered_at = NULL
+                WHERE host = ?
+                """,
+                (host,),
+            )
+            await conn.commit()
 
 
 __all__ = ["StopLedgerStore"]
