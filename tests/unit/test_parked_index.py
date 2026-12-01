@@ -197,6 +197,14 @@ async def test_snapshot_never_mixes_generations_under_concurrent_replace(temp_db
     readers and the writer are separate connections really running at the same
     time; the timing intervals recorded below prove the overlap happened rather
     than assuming it.
+
+    The writer is paced by the readers: after each replace it waits for one
+    read to finish before starting the next. Left unpaced, the writer can
+    retake the lock so quickly that every reader sits in SQLite's busy handler
+    until all 90 generations are written, and then sees only the last one
+    (CI, Python 3.11, 2026-12-01: ``assert 1 >= 3``). That is a test that
+    raced nothing, not a store defect. The other readers are still mid-read
+    when the next replace starts, so the overlap stays real.
     """
     generations = 90
     shapes = (("T-A", "T-B", "T-C"), (), ("T-A",))
@@ -217,20 +225,25 @@ async def test_snapshot_never_mixes_generations_under_concurrent_replace(temp_db
     seen_generations: set[str] = set()
     violations: list[str] = []
     done = asyncio.Event()
+    read_finished = asyncio.Event()
 
     async def write() -> None:
-        for payload in payloads:
-            start = time.perf_counter()
-            await writer.replace(PROJECT, payload)
-            write_spans.append((start, time.perf_counter()))
-            await asyncio.sleep(0)
-        done.set()
+        try:
+            for payload in payloads:
+                start = time.perf_counter()
+                await writer.replace(PROJECT, payload)
+                write_spans.append((start, time.perf_counter()))
+                read_finished.clear()
+                await asyncio.wait_for(read_finished.wait(), timeout=30)
+        finally:
+            done.set()  # also on failure, so the readers stop
 
     async def read() -> None:
         while not done.is_set():
             start = time.perf_counter()
             snap = await reader.read_snapshot()
             read_spans.append((start, time.perf_counter()))
+            read_finished.set()
             entry = snap.get(PROJECT)
             if entry is None:
                 continue  # before the first commit
