@@ -124,7 +124,7 @@ def test_tool_is_registered() -> None:
     mcp = MagicMock()
     mcp.tool = fake_tool
     tools.register_tools(mcp, Settings(conclair_url=BASE_URL, conclair_timeout=5.0))
-    assert set(registered) == {"session_declare"}
+    assert set(registered) == {"session_declare", "session_list"}
 
 
 async def test_put_goes_to_the_uuid_path_with_the_given_fields(monkeypatch, log) -> None:
