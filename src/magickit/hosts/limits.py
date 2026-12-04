@@ -22,7 +22,12 @@ from dataclasses import dataclass
 
 @dataclass(frozen=True)
 class Window:
-    """At most ``limit`` calls per ``seconds``."""
+    """At most ``limit`` calls per ``seconds``.
+
+    Half-open: a call counts for ``seconds`` after it was made, and from that
+    instant on it no longer does (age ``< seconds``). The pruning, the count
+    and the retry delay all use that one boundary (PR-gate #142 Obj-1-1).
+    """
 
     limit: int
     seconds: float
@@ -60,12 +65,14 @@ class RateLimiter:
     def _retry_after(self, key: str, windows: tuple[Window, ...], now: float) -> float:
         calls = self._calls.setdefault(key, deque())
         longest = max((w.seconds for w in windows), default=0.0)
-        while calls and now - calls[0] > longest:
+        while calls and now - calls[0] >= longest:
             calls.popleft()
         wait = 0.0
         for w in windows:
-            in_window = [t for t in calls if now - t <= w.seconds]
+            in_window = [t for t in calls if now - t < w.seconds]
             if len(in_window) >= w.limit:
+                # Every counted call is younger than w.seconds, so this is > 0:
+                # a full window is never answered with "wait 0".
                 wait = max(wait, w.seconds - (now - in_window[-w.limit]))
         return wait
 
