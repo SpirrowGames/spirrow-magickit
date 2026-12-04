@@ -339,7 +339,20 @@ class Settings(BaseSettings):
     # (YAML の ``stop_ledger.discord_webhook_url`` も読む)。未設定なら watcher は
     # 回るが何も送らない。
     stop_ledger_discord_webhook_url: str | None = Field(default=None)
-    stop_ledger_watch_interval_seconds: int = Field(default=300)
+    # 正の値に限る: 0 以下だと ``watch_forever`` の sleep / wait_for が即座に
+    # 終わり、失敗ログを出し続ける空回りになる。bool も拒否する (lax int だと
+    # ``true`` が 1 秒になる)。Pinned by
+    # ``tests/unit/test_stop_ledger_watch_interval_config.py``.
+    stop_ledger_watch_interval_seconds: int = Field(default=300, gt=0)
+
+    @field_validator("stop_ledger_watch_interval_seconds", mode="before")
+    @classmethod
+    def _watch_interval_is_not_a_bool(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError(
+                "stop_ledger.watch_interval_seconds must be an integer, not a bool."
+            )
+        return value
 
     digest_on_demand_enabled: bool = Field(default=True)
     # The only thing in Magickit that would start consuming the local GPU
