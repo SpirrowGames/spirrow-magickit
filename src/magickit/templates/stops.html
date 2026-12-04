@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+
+{% block title %}停止 - Magickit{% endblock %}
+
+{% block content %}
+<div class="page-header">
+    <h1>停止</h1>
+    <p class="subtitle">ループが止まっている、または止まりかけているもの。{{ stall_minutes }} 分動きがないループもここに出ます。</p>
+</div>
+
+<section id="stops"
+         hx-get="/dashboard/stops/_body"
+         hx-trigger="load, every {{ ui_poll_seconds }}s"
+         hx-target="this"
+         hx-swap="innerHTML">
+    <p class="loading">停止を集めています...</p>
+</section>
+{% endblock %}

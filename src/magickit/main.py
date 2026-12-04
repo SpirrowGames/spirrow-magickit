@@ -50,8 +50,10 @@ from magickit.web import (
     deploys_router,
     escalation_labels_router,
     ops_router,
+    nav_router,
     prs_router,
     stops_router,
+    stops_view_router,
 )
 from magickit.web import router as chatroom_ui_router
 from magickit.web import writes_router as chatroom_writes_router
@@ -256,7 +258,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
     # Initialize templates
     if TEMPLATES_DIR.exists():
-        templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
+        # web/ のページと同じ環境 (フィルタと global を共有する)。別の
+        # 環境を作ると、共通の base.html が使う ``jst`` / ``now_utc`` が
+        # Projects / Tasks ページでだけ無いことになる。
+        from magickit.web.deps import templates as web_templates
+
+        templates = web_templates
 
     logger.info("Magickit initialized successfully")
 
@@ -352,8 +359,12 @@ def create_app() -> FastAPI:
     app.include_router(prs_router)
 
     # 停止一覧の受け口 (`PUT /v1/stops/{host}`): mindwire の stall ledger が
-    # 毎 tick に置く集合。board の「停止（stall ledger）」欄がこれを読む。
+    # 毎 tick に置く集合。停止ページ (`web/stops_view.py`) がこれを読む。
     app.include_router(stops_router)
+    # 停止ページ (`/dashboard/stops`): stall ledger と動きのないループ。
+    app.include_router(stops_view_router)
+    # サイドバーの件数バッジ (全ページ)。
+    app.include_router(nav_router)
 
     # ADR-2026-10-09-23 unit 3: executor reports, turn requests, reservations.
     # INV-0: off (the default) means the router is not included -- every

@@ -1,17 +1,19 @@
-"""The 人待ち section of the やること board.
+"""The parked index (人待ち) as rows of the やること inbox.
 
 Thread T-board-parked-index-intake-and-human-wait-sections (Bohr msg-1820 §2 /
-§3, v2 msg-1822). The section lists what mindwire PUT to
-``/v1/decisions/{project}/parked`` and nothing else; these tests pin the
-claims it makes about that list:
+§3, v2 msg-1822) put what mindwire PUTs to ``/v1/decisions/{project}/parked``
+on the board as a separate list. The 2026-12 redesign folds those rows into the
+inbox, because human tasks (``operator_work``) and merge waits (``merge_wait``)
+only arrive this way. These tests pin what the inbox claims about them:
 
-- M1: a row whose head moved on never carries the old head's material.
-- M2: past ``stale_after_seconds`` the project gets the stale band; a project
-  Conclair knows but that never synced reads 未同期, and an empty set that did
-  arrive reads 人待ち 0 with its sync time (Einstein msg-10171).
-- M3: after a replacement, the vanished thread's row is gone.
-- Lanes go through ``_decision_ask``: protocol_violation and unknown lanes land
-  in 判断待ち, never outside it (D7).
+- One key per thread: a row whose material card is already up is not added
+  again (``decision:{project}:{thread_id}`` is shared).
+- Lanes go through ``_decision_ask``: protocol_violation and unknown lanes stay
+  判断 (D7); ``operator_work`` / ``misroute`` are 人手タスク; ``merge_wait`` is
+  merge 待ち.
+- Only rows known to have moved on are dropped (head moved, thread closed,
+  my own decide at the tail). Not being able to read the thread keeps the row.
+- A sync that stopped (past ``stale_after_seconds``) is named, not hidden.
 """
 
 from __future__ import annotations
@@ -35,6 +37,7 @@ from tests.unit.test_board import (
     _adapter,
     _collect,
     _FrozenClock,
+    _my_decide,
     _no_deploys,
     _put_material,
     _settings,
@@ -78,40 +81,15 @@ async def _sync(db_path, project, rows, *, received: datetime = NOW, stale=STALE
     )
 
 
-def _projects(context) -> dict[str, board.ParkedProject]:
-    return {p.project: p for p in context["parked"]["projects"]}
+def _items(context) -> dict[str, board.Card]:
+    return {c.key: c for c in context["items"]}
 
 
-def _group(project: board.ParkedProject, ask: str) -> board.ParkedGroup:
-    return next(g for g in project.groups if g.ask == ask)
-
-
-def _ids(group: board.ParkedGroup) -> list[str]:
-    return [r.thread_id for r in group.rows]
-
-
-# --- M1: material only on an exact head match ------------------------------
+# --- one key per thread ------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_m1_a_moved_head_does_not_carry_the_old_material(temp_db_path, monkeypatch):
-    _no_deploys(monkeypatch)
-    await _put_material(temp_db_path, thread_id="T-1", head="msg-9")
-    await _sync(temp_db_path, "p", [_row("T-1", head="msg-12")])
-    adapter = _adapter(threads={"p": [_thread("T-1", last_msg_id="msg-12")]})
-
-    context = await _collect(adapter, _settings(temp_db_path))
-
-    (row,) = _group(_projects(context)["p"], "decision").rows
-    assert row.has_material is False
-    assert row.material_href is None
-    assert row.href == "/ui/projects/p/threads/T-1"
-
-
-@pytest.mark.asyncio
-async def test_an_exact_match_links_the_material_and_names_the_card(
-    temp_db_path, monkeypatch
-):
+async def test_a_row_with_a_live_material_card_is_not_added_twice(temp_db_path, monkeypatch):
     _no_deploys(monkeypatch)
     await _put_material(temp_db_path, thread_id="T-1", head="msg-9")
     await _sync(temp_db_path, "p", [_row("T-1", head="msg-9")])
@@ -119,189 +97,156 @@ async def test_an_exact_match_links_the_material_and_names_the_card(
 
     context = await _collect(adapter, _settings(temp_db_path))
 
-    (row,) = _group(_projects(context)["p"], "decision").rows
-    assert row.has_material is True
-    assert row.material_href == "/dashboard/decisions/p/T-1"
-    assert row.has_card is True
-    assert row.title == "title of T-1"  # live.threads, no extra fetch
+    (card,) = context["items"]
+    assert card.key == "decision:p:T-1"
+    assert card.has_material is True
 
 
 @pytest.mark.asyncio
-async def test_material_of_another_project_does_not_match(temp_db_path, monkeypatch):
+async def test_a_row_without_material_is_an_item_that_says_so(temp_db_path, monkeypatch):
     _no_deploys(monkeypatch)
-    await _put_material(temp_db_path, project="other", thread_id="T-1", head="msg-9")
-    await _sync(temp_db_path, "p", [_row("T-1", head="msg-9")])
-
-    context = await _collect(_adapter(), _settings(temp_db_path))
-
-    (row,) = _group(_projects(context)["p"], "decision").rows
-    assert row.has_material is False
-
-
-@pytest.mark.asyncio
-async def test_non_decision_lanes_carry_no_material_marker(temp_db_path, monkeypatch):
-    _no_deploys(monkeypatch)
-    await _put_material(temp_db_path, thread_id="T-1", head="msg-9")
-    await _sync(
-        temp_db_path,
-        "p",
-        [_row("T-1", lane="operator_work"), _row("T-2", lane="misroute")],
-    )
-
-    context = await _collect(_adapter(), _settings(temp_db_path))
-
-    proj = _projects(context)["p"]
-    assert [r.has_material for r in _group(proj, "operator_work").rows] == [None]
-    assert [r.has_material for r in _group(proj, "misroute").rows] == [None]
-
-
-# --- M2: stale band, 未同期, empty set ---------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_m2_stale_band_appears_only_past_stale_after_seconds(
-    temp_db_path, monkeypatch
-):
-    _no_deploys(monkeypatch)
-    await _sync(temp_db_path, "edge", [], received=NOW - timedelta(seconds=STALE))
-    await _sync(temp_db_path, "late", [], received=NOW - timedelta(seconds=STALE + 1))
-    adapter = _adapter(summaries={"items": [_summary("edge"), _summary("late")]})
+    await _sync(temp_db_path, "p", [_row("T-1", head="msg-12")])
+    adapter = _adapter(threads={"p": [_thread("T-1", last_msg_id="msg-12")]})
 
     context = await _collect(adapter, _settings(temp_db_path))
 
-    projects = _projects(context)
-    assert projects["edge"].stale is False  # boundary is strict ">"
-    assert projects["late"].stale is True
+    card = _items(context)["decision:p:T-1"]
+    assert card.has_material is False
+    assert card.head_msg_id == "msg-12"
+    assert card.title == "title of T-1"  # 題名はスレッド一覧から
+    assert card.href == "/dashboard/decisions/p/T-1"
+    assert "判断材料なし" in card.detail
+    # A moved-on material (msg-9) does not lend its question to the msg-12 row.
+    assert card.note == ""
 
 
 @pytest.mark.asyncio
-async def test_m2_a_known_project_that_never_synced_is_unsynced(temp_db_path, monkeypatch):
+async def test_a_moved_head_drops_the_row_only_when_the_thread_says_so(
+    temp_db_path, monkeypatch
+):
     _no_deploys(monkeypatch)
-    adapter = _adapter(summaries={"items": [_summary("never")]})
+    await _sync(temp_db_path, "p", [_row("T-1", head="msg-9"), _row("T-2", head="msg-3")])
+    adapter = _adapter(
+        threads={"p": [_thread("T-1", last_msg_id="msg-10")]}  # T-1 moved; T-2 unread
+    )
 
     context = await _collect(adapter, _settings(temp_db_path))
 
-    proj = _projects(context)["never"]
-    assert proj.synced is False
-    assert proj.groups == []
+    keys = set(_items(context))
+    assert "decision:p:T-1" not in keys  # 進んだと分かる
+    assert "decision:p:T-2" in keys  # 一覧に無い = 確認できないだけ ∴ 残す
 
 
 @pytest.mark.asyncio
-async def test_m2_an_empty_set_clears_unsynced_and_shows_zero(temp_db_path, monkeypatch):
-    _no_deploys(monkeypatch)
-    adapter = _adapter(summaries={"items": [_summary("p")]})
-    before = _projects(await _collect(adapter, _settings(temp_db_path)))["p"]
-    assert before.synced is False
-
-    await _sync(temp_db_path, "p", [], received=NOW - timedelta(minutes=5))
-    adapter = _adapter(summaries={"items": [_summary("p")]})
-    after = _projects(await _collect(adapter, _settings(temp_db_path)))["p"]
-
-    assert after.synced is True
-    assert after.total == 0
-    assert after.received_at == NOW - timedelta(minutes=5)
-    assert after.stale is False
-
-
-# --- M3 ----------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_m3_a_replaced_set_leaves_no_vanished_row(temp_db_path, monkeypatch):
-    _no_deploys(monkeypatch)
-    await _sync(temp_db_path, "p", [_row("T-A"), _row("T-B")])
-    await _sync(temp_db_path, "p", [_row("T-B")])
-
-    context = await _collect(_adapter(), _settings(temp_db_path))
-
-    assert _ids(_group(_projects(context)["p"], "decision")) == ["T-B"]
-
-
-# --- lanes (D7 through _decision_ask) ---------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_lanes_are_split_and_protocol_violation_stays_a_decision(
-    temp_db_path, monkeypatch
-):
-    _no_deploys(monkeypatch)
-    await _sync(
-        temp_db_path,
-        "p",
-        [
-            _row("T-dec"),
-            _row("T-work", lane="operator_work"),
-            _row("T-mis", lane="misroute"),
-            _row("T-pv", lane="operator_work", protocol_violation=True),
-            _row("T-new", lane="brand_new_lane"),
-        ],
-    )
-
-    context = await _collect(_adapter(), _settings(temp_db_path))
-
-    proj = _projects(context)["p"]
-    assert [g.label for g in proj.groups] == ["判断待ち", "人手作業", "宛先要確認"]
-    decision = _group(proj, "decision")
-    assert set(_ids(decision)) == {"T-dec", "T-pv", "T-new"}
-    assert _ids(_group(proj, "operator_work")) == ["T-work"]
-    assert _ids(_group(proj, "misroute")) == ["T-mis"]
-    details = {r.thread_id: r.detail for r in decision.rows}
-    assert details["T-pv"] == board._PROTOCOL_VIOLATION_LABEL
-    assert details["T-new"] == "brand_new_lane"
-    assert proj.total == 5
-
-
-@pytest.mark.asyncio
-async def test_rows_are_listed_oldest_first_and_untimed_last(temp_db_path, monkeypatch):
-    _no_deploys(monkeypatch)
-    await _sync(
-        temp_db_path,
-        "p",
-        [
-            _row("T-none", last_msg_at=None),
-            _row("T-new", last_msg_at="2026-09-02T11:00:00Z"),
-            _row("T-old", last_msg_at="2026-09-01T11:00:00Z"),
-        ],
-    )
-
-    context = await _collect(_adapter(), _settings(temp_db_path))
-
-    assert _ids(_group(_projects(context)["p"], "decision")) == ["T-old", "T-new", "T-none"]
-
-
-# --- unreadable sources --------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_a_received_project_missing_from_conclair_is_shown_and_named(
-    temp_db_path, monkeypatch
-):
-    _no_deploys(monkeypatch)
-    await _sync(temp_db_path, "ghost", [_row("T-1")])
-    adapter = _adapter(summaries={"items": [_summary("p")]})
-
-    context = await _collect(adapter, _settings(temp_db_path))
-
-    projects = _projects(context)
-    assert projects["ghost"].not_in_conclair is True
-    assert projects["p"].not_in_conclair is False
-    assert projects["p"].synced is False
-
-
-@pytest.mark.asyncio
-async def test_conclair_down_still_shows_received_projects_with_a_notice(
-    temp_db_path, monkeypatch
-):
+async def test_a_closed_thread_is_not_an_item(temp_db_path, monkeypatch):
     _no_deploys(monkeypatch)
     await _sync(temp_db_path, "p", [_row("T-1")])
+    adapter = _adapter(threads={"p": [_thread("T-1", status="resolved")]})
+
+    context = await _collect(adapter, _settings(temp_db_path))
+
+    assert context["items"] == []
+
+
+@pytest.mark.asyncio
+async def test_my_own_decide_on_the_material_thread_keeps_the_row_out(
+    temp_db_path, monkeypatch
+):
+    _no_deploys(monkeypatch)
+    await _put_material(temp_db_path, thread_id="T-1", head="msg-9")
+    await _sync(temp_db_path, "p", [_row("T-1", head="msg-9")])
+    adapter = _adapter(
+        threads={"p": [_thread("T-1", last_msg_id="msg-9")]},
+        messages={"T-1": [_my_decide("msg-9")]},
+    )
+
+    context = await _collect(adapter, _settings(temp_db_path))
+
+    assert context["items"] == []
+
+
+# --- lanes -------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_lanes_map_to_the_three_inbox_types(temp_db_path, monkeypatch):
+    _no_deploys(monkeypatch)
+    await _sync(
+        temp_db_path,
+        "p",
+        [
+            _row("T-d"),
+            _row("T-w", lane="operator_work"),
+            _row("T-m", lane="misroute"),
+            _row("T-merge", lane="merge_wait"),
+            _row("T-v", lane="operator_work", protocol_violation=True),
+            _row("T-u", lane="brand_new_lane"),
+        ],
+    )
+    context = await _collect(_adapter(), _settings(temp_db_path))
+
+    types = {c.thread_id: c.inbox_type for c in context["items"]}
+    assert types == {
+        "T-d": "decision",
+        "T-w": "human_task",
+        "T-m": "human_task",
+        "T-merge": "merge_wait",
+        "T-v": "decision",  # D7: protocol violation stays a decision
+        "T-u": "decision",  # unknown lane stays a decision ...
+    }
+    unknown = _items(context)["decision:p:T-u"]
+    assert "brand_new_lane" in unknown.detail  # ... and is shown verbatim
+
+
+@pytest.mark.asyncio
+async def test_threads_of_parked_only_projects_are_read_for_titles(temp_db_path, monkeypatch):
+    _no_deploys(monkeypatch)
+    await _sync(temp_db_path, "q", [_row("T-9", lane="operator_work")])
+    adapter = _adapter(
+        summaries={"items": [_summary("q")]},
+        threads={"q": [_thread("T-9", title="調べてほしいこと")]},
+    )
+
+    context = await _collect(adapter, _settings(temp_db_path))
+
+    (card,) = context["items"]
+    assert card.title == "調べてほしいこと"
+
+
+# --- sync health -------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_stopped_sync_is_named_and_its_rows_are_kept(temp_db_path, monkeypatch):
+    _no_deploys(monkeypatch)
+    await _sync(
+        temp_db_path, "p", [_row("T-1")], received=NOW - timedelta(seconds=STALE + 60)
+    )
+    context = await _collect(_adapter(), _settings(temp_db_path))
+
+    assert [c.thread_id for c in context["items"]] == ["T-1"]
+    assert any("人待ちの一覧の同期が止まっています" in n for n in context["notices"])
+
+
+@pytest.mark.asyncio
+async def test_a_fresh_sync_says_nothing(temp_db_path, monkeypatch):
+    _no_deploys(monkeypatch)
+    await _sync(temp_db_path, "p", [_row("T-1")], received=NOW - timedelta(seconds=60))
+    context = await _collect(_adapter(), _settings(temp_db_path))
+
+    assert not any("同期が止まっています" in n for n in context["notices"])
+
+
+@pytest.mark.asyncio
+async def test_conclair_down_still_lists_the_rows_with_a_notice(temp_db_path, monkeypatch):
+    _no_deploys(monkeypatch)
+    await _sync(temp_db_path, "p", [_row("T-1", lane="merge_wait")])
     adapter = _adapter(summaries=RuntimeError("conclair down"))
 
     context = await _collect(adapter, _settings(temp_db_path))
 
-    projects = _projects(context)
-    assert list(projects) == ["p"]
-    assert projects["p"].not_in_conclair is False  # cannot be judged, not claimed
-    assert any("未同期の project を判定できません" in n for n in context["notices"])
+    assert [c.inbox_type for c in context["items"]] == ["merge_wait"]
+    assert any("conclair が読めない" in n for n in context["notices"])
 
 
 @pytest.mark.asyncio
@@ -314,15 +259,13 @@ async def test_an_unreadable_store_is_not_shown_as_zero(temp_db_path, monkeypatc
     monkeypatch.setattr(ParkedIndexStore, "read_snapshot", _boom)
     context = await _collect(_adapter(), _settings(temp_db_path))
 
-    assert context["parked"]["error"] == "db locked"
-    assert context["parked"]["projects"] == []
     assert any("人待ちの一覧が読めません" in n for n in context["notices"])
 
 
 # --- rendering -------------------------------------------------------------
 
 
-async def _render(temp_db_path, adapter) -> str:
+async def _render(temp_db_path, adapter, query: str = "") -> str:
     settings = _settings(temp_db_path)
     app = create_app()
     with patch.object(board, "get_settings", return_value=settings), \
@@ -330,35 +273,19 @@ async def _render(temp_db_path, adapter) -> str:
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://test"
         ) as client:
-            return (await client.get("/dashboard/decisions/_board")).text
+            return (await client.get("/dashboard/decisions/_board" + query)).text
 
 
 @pytest.mark.asyncio
-async def test_the_fragment_renders_scope_unsynced_stale_and_lanes(
-    temp_db_path, monkeypatch
-):
+async def test_the_list_shows_type_badges_for_parked_rows(temp_db_path, monkeypatch):
     _no_deploys(monkeypatch)
     await _sync(
-        temp_db_path,
-        "stale-p",
-        [_row("T-w", lane="operator_work")],
-        received=NOW - timedelta(seconds=STALE + 60),
+        temp_db_path, "p", [_row("T-w", lane="operator_work"), _row("T-m", lane="merge_wait")]
     )
-    await _sync(temp_db_path, "empty-p", [])
-    adapter = _adapter(
-        summaries={"items": [_summary("stale-p"), _summary("empty-p"), _summary("never-p")]}
-    )
+    html = await _render(temp_db_path, _adapter())
 
-    html = await _render(temp_db_path, adapter)
-
-    assert "人待ち" in html
-    assert board.PARKED_SCOPE_NOTE in html
-    assert board.PARKED_STALE_BAND in html
-    assert html.count(board.PARKED_STALE_BAND) == 1
-    assert "未同期" in html
-    assert "人待ち 0" in html
-    assert "最終同期" in html
-    assert "人手作業" in html and "宛先要確認" in html and "判断待ち" in html
+    assert 'class="type-badge type-human_task">人手タスク<' in html
+    assert 'class="type-badge type-merge_wait">merge 待ち<' in html
 
 
 @pytest.mark.asyncio
@@ -370,7 +297,6 @@ async def test_the_fragment_escapes_thread_ids(temp_db_path, monkeypatch):
 
     assert "<img src=x" not in html
     assert "&lt;img src=x" in html
-
 
 
 # --- links: every id the receiver accepts reaches its destination ----------
@@ -413,9 +339,12 @@ async def test_the_thread_link_reaches_the_stored_thread_through_the_proxy(
     assert resp.status_code == 200, resp.text
 
     context = await _collect(_adapter(), _settings(temp_db_path))
-    (row,) = _group(_projects(context)["p-1"], "decision").rows
-    path = _browser_path(row.href)
-    assert path == row.href  # nothing for a browser to normalise away
+    (card,) = context["items"]
+    with patch.object(board.chatroom_tools, "_adapter", return_value=_adapter()):
+        detail = await board.build_item_detail(card, settings=_settings(temp_db_path))
+    href = detail["thread_ui_url"]
+    path = _browser_path(href)
+    assert path == href  # nothing for a browser to normalise away
 
     upstream = _RecordingUpstream()
     monkeypatch.setattr(chatroom_proxy, "_get_client", lambda: upstream)
@@ -430,7 +359,7 @@ async def test_the_thread_link_reaches_the_stored_thread_through_the_proxy(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("thread_id", _ACCEPTED_IDS)
-async def test_the_material_link_routes_to_the_decision_page_for_that_thread(
+async def test_the_item_link_routes_to_the_decision_page_for_that_thread(
     temp_db_path, monkeypatch, thread_id
 ):
     _no_deploys(monkeypatch)
@@ -439,9 +368,9 @@ async def test_the_material_link_routes_to_the_decision_page_for_that_thread(
     assert resp.status_code == 200, resp.text
 
     context = await _collect(_adapter(), _settings(temp_db_path))
-    (row,) = _group(_projects(context)["p-1"], "decision").rows
-    path = _browser_path(row.material_href)
-    assert path == row.material_href
+    (card,) = context["items"]
+    path = _browser_path(card.href)
+    assert path == card.href
 
     scope = {"type": "http", "method": "GET", "path": unquote(path), "root_path": ""}
     matched = [

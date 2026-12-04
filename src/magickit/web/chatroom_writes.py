@@ -32,7 +32,6 @@ from fastapi.responses import HTMLResponse
 
 from magickit.adapters.chatroom import ChatroomAdapter
 from magickit.mcp.tools import chatroom as chatroom_tools
-from magickit.web.mojibake import first_mojibake
 from magickit.utils.logging import get_logger
 
 # 判断ページ (S5 増分 2) 由来の POST は decision-page 特化の helper に委譲する。
@@ -46,6 +45,7 @@ from magickit.web.decisions import (
     _maybe_append_next,
     no_target_refusal,
 )
+
 # 「聞くべきだったか」ラベル (T-decision-page-escalation-feedback-label)。
 # 判定はすべて escalation_labels 側にあり、ここは呼ぶだけ (上と同じ語彙制約)。
 from magickit.web.escalation_labels import (
@@ -54,6 +54,7 @@ from magickit.web.escalation_labels import (
     label_page_url,
     prepare_decision_label,
 )
+from magickit.web.mojibake import first_mojibake
 
 logger = get_logger(__name__)
 
@@ -306,6 +307,27 @@ async def open_thread(
     )
 
 
+#: ``_return_to`` で戻ってよい先。受信箱のページだけ (query は可)。
+_RETURN_TO_PATH = "/dashboard/decisions"
+
+
+def _safe_return_to(value: str | None) -> str | None:
+    """受信箱の URL ならそのまま、それ以外は ``None``。
+
+    open redirect にしない: 同一オリジンの決まった path だけを通す
+    (``//evil`` や ``https://`` や別 path は落ちる)。
+    """
+    if not value:
+        return None
+    path, _sep, query = value.partition("?")
+    if path != _RETURN_TO_PATH:
+        return None
+    # 制御文字 (改行でヘッダを割る) とバックスラッシュ (ブラウザが / と読む) を拒否。
+    if any(ord(ch) < 0x20 or ch == chr(92) for ch in query):
+        return None
+    return value
+
+
 @router.post("/ui/projects/{project}/threads/{thread_id}/messages")
 async def post_message(
     request: Request,
@@ -367,6 +389,10 @@ async def post_message(
     esc_tags: Annotated[list[str] | None, Form(alias="_esc_tags")] = None,
     esc_note: Annotated[str | None, Form(alias="_esc_note")] = None,
     esc_target: Annotated[str | None, Form(alias="_esc_target")] = None,
+    # 成功後の着地先。やること (受信箱) の詳細ペインから送ったときだけ付く。
+    # 受け付けるのは受信箱の URL だけ (:func:`_safe_return_to`)。それ以外は
+    # 黙って従来どおり /ui のスレッドページへ着地する。
+    return_to: Annotated[str | None, Form(alias="_return_to")] = None,
 ) -> Response:
     """Post a message from the browser, through every gate that applies.
 
@@ -633,7 +659,9 @@ async def post_message(
                 submitted=label_input,
             )
         else:
-            location = _thread_page_url(project, thread_id)
+            location = _safe_return_to(return_to) or _thread_page_url(
+                project, thread_id
+            )
         return Response(
             status_code=303,
             headers={

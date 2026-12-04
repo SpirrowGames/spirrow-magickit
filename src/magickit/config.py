@@ -208,6 +208,14 @@ class Settings(BaseSettings):
     # This is a *suspicion* threshold, not a fact -- see web/ops.py.
     ops_stall_minutes: int = Field(default=30)
 
+    # 停止ページ (`/dashboard/stops`)。「動きなし」の判定そのものは上の
+    # ``ops_stall_minutes`` を使う (全ページで 1 つ)。ここにあるのは表示だけ:
+    # 動きなしがこの時間を超えた行を注意の色にする。
+    stops_long_stall_hours: int = Field(default=24, ge=1)
+    # 送り元 (stall ledger の報告元 host) の役割の表示名。host 名 → 説明。
+    # 無い host は「停止監視の報告元」と出す (推測で埋めない)。
+    stops_source_roles: dict[str, str] = Field(default_factory=dict)
+
     # Board (`/dashboard/decisions`): how far back the 完了 column looks.
     # The column is not a log -- it exists so that acting on a card gives
     # visible feedback that it left the board, and so a card that vanished
@@ -638,6 +646,13 @@ class Settings(BaseSettings):
         # Ops view settings
         if ops := yaml_config.get("ops"):
             flat_config["ops_stall_minutes"] = ops.get("stall_minutes")
+
+        # Stops page settings
+        if stops := yaml_config.get("stops"):
+            if "long_stall_hours" in stops:
+                flat_config["stops_long_stall_hours"] = stops.get("long_stall_hours")
+            if "source_roles" in stops:
+                flat_config["stops_source_roles"] = stops.get("source_roles") or {}
 
         # Board view settings
         #

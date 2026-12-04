@@ -52,7 +52,7 @@ src/magickit/
 │                   lexora, cognilens, prismind, chatroom, unrealwise,
 │                   phanthand (開発PC・独立クラス)
 ├── web/            人間向け HTML。ops(稼働状況) / board(やること) /
-│                   decisions(判断ページ) / chatroom_dashboard /
+│                   stops_view(停止) / nav / decisions(判断ページ) / chatroom_dashboard /
 │                   chatroom_proxy / chatroom_writes / chatroom_digest /
 │                   mojibake / deps
 ├── templates/ static/
@@ -437,88 +437,56 @@ merge はどこからでもできるが、live にできるのは systemd と al
   `start.sh` を ignore している** ∴ pin は blob hash で検出して拒否する
   (`pin.would_silently_overwrite`)。内容同一なら通す
 
-## やること board (`web/board.py`)
+## やること (`web/board.py`) と 停止 (`web/stops_view.py`)
 
-`/dashboard/decisions` = **僕を待って止まっているもの**。稼働状況ページの隣の問いで、
-片方の答えでもう片方を推し量ることはできない —— 全 project が「稼働中」でも判断依頼が
-8 件溜まっていることはあるし、その逆もある。以前ここは `/dashboard` への 302 の置き石
-だった (「増分 3 で本物の一覧に差し替える」)。
+2026-12 の再設計 ① で、板 (kanban) を **受信箱** と **停止ページ** に分けた。
+全ページ共通のサイドバー・見た目の決まりは `base.html` と `dashboard.css` の `:root` 変数にある。
 
-板に載るのは 3 種だけ。**owner=human の thread は載せていない** (実測 29 件、取りこぼしは
-少ないがノイズが多く、板の意味が薄まる):
+### やること = 人を待っているものだけ (`/dashboard/decisions`)
 
-| 種別 | live の定義 | データ源 |
-|---|---|---|
-| 判断待ち | 材料の `head_msg_id` == thread の `last_msg_id` | `decision_materials` × Conclair `list_threads` |
-| 承認待ち | `status == pending_approval` | `deploy/records` (ローカル file store) |
-| 停止ループ | `ops.classify()` が `held` / `stalled` | Conclair summary + `GET /control` |
+左に一覧、右に詳細。種類は 3 つ (`board.inbox_type_of`)。**ループの「動きがない」は載せない**
+(人の判断ではない ∴ 停止ページへ):
 
-**判断は「材料がある」ではなく「材料の head が thread の末尾のまま」で選ぶ。**
-materials table は削除しない (答えた後も行が残る) ので、存在だけで並べると回答済みで
-埋まる —— 実測で 33 行中 live は 8 件。判定規則は判断ページの
-`_classify_judgement_state` と同じで、**片方が読めないときは fresh に倒さない**向きも同じ。
+| 種類 | 何から来るか |
+|---|---|
+| 判断 | 判断材料 (`head_msg_id` == thread の `last_msg_id`) / parked index の `decision` / deploy 承認待ち |
+| 人手タスク | parked index の `operator_work` / `misroute`、Summon |
+| merge 待ち | parked index の `merge_wait`、板の merge lane (`board_merge_lane_enabled`) |
 
-**停止ループの判定は `ops.classify` をそのまま呼ぶ。** 2 箇所で「停止」を定義すると
-2 つのページが違うことを言い始める。event / digest の取得 (ops の N+1 の重い側) はしない
-—— 板は「何を話しているか」ではなく「誰が僕を待っているか」の板。
+- **`HUMAN-TASK:` / `MERGE-WAIT:` を magickit は解析しない。** mindwire が分類して
+  `parked_lane` として PUT してくる (`/v1/decisions/{p}/parked`) ∴ 受信箱はそれを読む。
+  PR ページの「マージ待ち」(org 検索) は重複するので混ぜていない
+- parked 行は材料カードと同じ key (`decision:{p}:{t}`) ∴ 二重に出ない。落とすのは
+  「進んだと分かる」とき (head が動いた / closed / 自分の decide) だけ。読めないだけなら残す
+- **判断は「材料がある」ではなく「材料の head が thread の末尾のまま」で選ぶ**
+  (materials は削除しない ∴ 存在だけで並べると回答済みで埋まる)。判定は判断ページの
+  `_classify_judgement_state` と同じ
+- タブ `未対応 / 対応中 / 保留` は**僕の状態**で magickit が持つ (`core/board_lanes.py`、
+  `new` は行の不在)。`完了` は**世界の状態** (live 集合から落ちた) ∴ 手では移せない
+  (`POST /_lane` が `done` を拒否)。`board_seen` を毎描画 UPSERT するのはそのため
+- 詳細の選択肢・推奨・聞かれていることは**新鮮な材料からだけ**出す。無ければ出さない
+  (推測しない)。「裁定を投稿」は選択肢を選ぶまで disabled (`static/js/inbox.js`)
+- 投稿は判断ページと同じ経路 (`_decision_form=1`)。足したのは `_return_to` だけで、
+  `chatroom_writes._safe_return_to` が `/dashboard/decisions` 以外を拒否する (open redirect 防止)
+- 「人に聞くべき判断だった？」は既存の escalation label (`_esc_label` = should_ask /
+  should_not_ask) にそのまま載せている
+- 一覧は `collect_cached` (15s) — サイドバーの件数 (`/dashboard/_nav_counts`) と共有
 
-### 列は 2 種類の性質を持つ (ここが設計の要)
+**読めないものは空欄にしない。** Conclair が読めなければ「0 件」ではなく判定不能と書く。
 
-`新着 / 対応中 / 保留` は**僕の状態**でどこにも既存の表現が無い ∴ magickit が持つ
-(`core/board_lanes.py`)。Conclair の thread status は「AI 側が誰の番だと思っているか」で、
-僕が着手したかどうかとは別の問い。ドラッグで動く。
+### 停止 = 止まっている / 止まりかけているもの (`/dashboard/stops`)
 
-`完了` は**世界の状態**で、live 集合から落ちたことの言い換えでしかない ∴ **ドラッグでは
-作れない**。`POST /_lane` は `lane=done` を名指しで拒否し、テンプレートの完了列は
-`data-dropzone` を持たない —— 規則とその構造的表現の両方がある。決裁すれば材料が stale に
-なり、承認すれば pending でなくなり、RESUME すれば held でなくなる、そのとき初めて移る。
-**「完了に置いたのに誰も答えていない」が構造的に作れない**のがこの板を信用できる理由で、
-これは見た目の話ではない。
-
-- `new` は**行の不在**で表す。板を見ただけでは 1 行も書かれない
-- 完了列のために `board_seen` に live 項目を毎描画 UPSERT する。**GET で書く**のは承知の上で、
-  消えた後に控えることは原理的にできないため
-- 完了カードの理由は判るときだけ言う。**「あなたが対応しました」とは書かない** —— 別の誰かが
-  答えた可能性が常にある
-- lane 移動時の `fingerprint` (判断なら `head_msg_id`) を控え、次の描画で変わっていたら
-  「置いたときから中身が変わっています」を出す。同じ顔で別の問いに化けたカードに答えさせない
-- ドラッグは上乗せで、**本体はカード下のボタン**。HTML5 の DnD はタッチでもキーボードでも
-  動かないので、ここを飾りにするとスマホから板が触れない。移動の口は 1 本 (`POST /_lane`) で、
-  `board.js` も `htmx.ajax` で同じ口を通る
-- poll (20s) は掴んでいる間だけ止まる (`hx-trigger` の `[!window.__boardDragging]`)。
-  掴んだカードが手の中で消えるのは UI の不具合ではなく操作の喪失
-
-URL の分割は**形**であって登録順ではない: 板は 1 セグメント (`/_board` `/_lane`)、
-判断ページは 2 セグメント (`/{project}/{thread_id}`)。
-
-**読めないものは空欄にしない。** Conclair が読めなければ判断待ちは「0 件」ではなく判定不能で、
-何が読めなかったかを板の上に書く。承認待ちはローカル file store ∴ chatroom が落ちていても出る。
-
-### Stops section 「停止（stall ledger）」 (`web/stops.py`, `core/stop_ledger.py`)
-
-Thread spirrow-mindwire/T-unified-stop-watchdog. mindwire's stall ledger (scheduled task on
-sg-tomtebo-01, every 15 min) is the loop's single stop watchdog and PUTs its whole set of open
-stops every tick:
-
-- `PUT /v1/stops/{host}` — `host` matches `[A-Za-z0-9._-]+`, not `.` / `..`. Body
-  `{schema: 1, generated_at: "…Z", stale_after_seconds: int >= 1,
-  stops: [{unit, since: "…Z", next: str|null, reason: str}],
-  blind: [{source, outcome, since: "…Z"}]}`. Replace-all per host; `stops: []` is valid and
-  clears. Unknown keys are dropped. `unit`'s kind prefix (`thread:` / `pr:` / `quarantine:` /
-  `conductor:`) is **not** validated, so a new kind from the sender cannot blank the watchdog.
-  Any validation error → 400 `InvalidStopsPayload`, nothing stored. Store failure → 503
-  `StopsStoreUnavailable`. Success → 200 `{host, received_at, stop_count, previous_stop_count}`
-  (`received_at` is magickit's clock). No GET.
-- Board: the section sits at the **top of the board fragment, above the kanban columns** (the
-  人待ち section stays at the bottom). Stops are grouped by `reason`; `thread:{p}/{t}` links to the
-  `/ui` thread page, `pr:{owner}/{repo}#{n}` to GitHub, other kinds are plain text. Age is hours
-  below 48h, days from 48h. Blind sources are listed under 「監視の入力を読めていません」. The
-  stops count is also shown in the board meta line (「待ち N 件・停止 M 件」).
-- **The red banner is the point.** The board runs on a different machine, so a whole-host outage
-  of sg-tomtebo-01 (or a dead ledger) is only visible as reports that stopped arriving: when
-  `now - received_at > stale_after_seconds` the host gets 「{host} からの停止監視の報告が {N} 分
-  途絶えています…」 with the last received time. Never reported → 「停止監視の報告をまだ受け取って
-  いません」. Store unreadable → 「停止の一覧を読めません」 plus a notice — never an empty section.
+- **止まっているもの**: mindwire の stall ledger が `PUT /v1/stops/{host}` で送る集合
+  (`core/stop_ledger.py`、Thread spirrow-mindwire/T-unified-stop-watchdog)。replace-all per host、
+  `unit` の kind prefix は検証しない。`thread:` は `/ui` へ、`pr:` は GitHub へリンク
+- **送り元カード**: `now - received_at > stale_after_seconds` (送り元自身が申告) で赤。
+  板は別の機械で動くので、host ごと止まったことはこれでしか見えない。役割名は
+  `stops.source_roles`
+- **動きのないループ**: `ops.classify` が `stalled` / `held` のもの。**しきい値は
+  `ops.stall_seconds(settings)` = `ops.stall_minutes` (既定 30) の 1 か所だけ** ∴ 稼働状況の
+  「停止疑い」と件数が必ず一致する (テストで固定)。`stops.long_stall_hours` (既定 24) 以上は注意色
+- 「確認済み」は lane store の `loop:{project}` に fingerprint (状態+heartbeat) 付きで置く付箋。
+  一度動いてまた止まると fingerprint が変わって外れる。ループは動かさない
 
 ## PR 一覧 (`web/prs.py`)
 
@@ -871,7 +839,7 @@ MAGICKIT_MCP_PORT=8114        # MCP server (Streamable HTTP)
 MAGICKIT_TRANSPORT_MODE=http  # http (default) | sse (legacy)
 MAGICKIT_AUTH_DISABLED=0      # 1 to bypass Google OAuth on the MCP endpoint
 MAGICKIT_OPS_STALL_MINUTES=30 # 稼働状況ページの「停止疑い」しきい値
-MAGICKIT_BOARD_DONE_DAYS=7   # やること board の完了列がさかのぼる日数
+MAGICKIT_BOARD_DONE_DAYS=7   # やることの「完了」タブがさかのぼる日数
 
 MAGICKIT_DIGEST_ON_DEMAND_ENABLED=1    # 「要約生成」ボタン (既定 on)
 MAGICKIT_DIGEST_SWEEPER_ENABLED=0      # 無人の定期生成 (既定 off)

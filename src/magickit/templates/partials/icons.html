@@ -1,0 +1,45 @@
+{#
+  線のインライン SVG アイコン。絵文字は使わない (見た目の決まり)。
+  すべて装飾 (aria-hidden)。意味は隣の文字か、ボタンの aria-label が持つ。
+  使い方: {% from "partials/icons.html" import icon %} {{ icon("inbox") }}
+#}
+{% macro icon(name, size=18) -%}
+<svg class="icon icon-{{ name }}" width="{{ size }}" height="{{ size }}" viewBox="0 0 24 24"
+     fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"
+     stroke-linejoin="round" aria-hidden="true" focusable="false">
+{%- if name == "activity" -%}
+<polyline points="3 12 7 12 10 5 14 19 17 12 21 12"/>
+{%- elif name == "inbox" -%}
+<path d="M3 13h5l2 3h4l2-3h5"/><path d="M5 5h14l2 8v6H3v-6z"/>
+{%- elif name == "pause" -%}
+<circle cx="12" cy="12" r="9"/><line x1="10" y1="9" x2="10" y2="15"/><line x1="14" y1="9" x2="14" y2="15"/>
+{%- elif name == "pr" -%}
+<circle cx="6" cy="6" r="2"/><circle cx="6" cy="18" r="2"/><circle cx="18" cy="18" r="2"/><line x1="6" y1="8" x2="6" y2="16"/><path d="M18 16V9a3 3 0 0 0-3-3h-4"/><polyline points="13 4 11 6 13 8"/>
+{%- elif name == "chat" -%}
+<path d="M4 5h16v11H9l-5 4z"/>
+{%- elif name == "deploy" -%}
+<path d="M12 3v12"/><polyline points="7 8 12 3 17 8"/><path d="M4 15v5h16v-5"/>
+{%- elif name == "folder" -%}
+<path d="M3 6h6l2 2h10v11H3z"/>
+{%- elif name == "list" -%}
+<line x1="9" y1="6" x2="20" y2="6"/><line x1="9" y1="12" x2="20" y2="12"/><line x1="9" y1="18" x2="20" y2="18"/><circle cx="5" cy="6" r="1"/><circle cx="5" cy="12" r="1"/><circle cx="5" cy="18" r="1"/>
+{%- elif name == "search" -%}
+<circle cx="11" cy="11" r="6"/><line x1="16" y1="16" x2="20" y2="20"/>
+{%- elif name == "check" -%}
+<circle cx="12" cy="12" r="9"/><polyline points="8 12.5 11 15 16 9.5"/>
+{%- elif name == "user" -%}
+<circle cx="12" cy="8" r="4"/><path d="M4 20c1.5-4 4.5-6 8-6s6.5 2 8 6"/>
+{%- elif name == "external" -%}
+<path d="M14 4h6v6"/><line x1="20" y1="4" x2="11" y2="13"/><path d="M18 14v6H4V6h6"/>
+{%- elif name == "alert" -%}
+<path d="M12 3l9 17H3z"/><line x1="12" y1="10" x2="12" y2="14"/><line x1="12" y1="17" x2="12" y2="17.01"/>
+{%- endif -%}
+</svg>
+{%- endmacro %}
+
+{#
+  空のときの表示。空欄にせず「いま〜はありません」とチェックの印で出す。
+#}
+{% macro empty(text) -%}
+<p class="empty-ok">{{ icon("check", 20) }}<span>{{ text }}</span></p>
+{%- endmacro %}

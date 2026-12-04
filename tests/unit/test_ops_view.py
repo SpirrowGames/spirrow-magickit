@@ -152,6 +152,9 @@ _REACHES_PRODUCTION_SEAM: frozenset[str] = frozenset(
         "test_control_post_returns_the_whole_table",
         "test_a_rejected_control_write_renders_inside_the_table",
         "test_a_control_write_that_raises_still_answers_with_the_page",
+        # The page shell (base.html) prints 「HH:MM に更新」 from
+        # `deps.now_utc` -- one read, display only, no verdict depends on it.
+        "test_the_page_itself_renders_without_touching_conclair",
         # The sanity test drives the seam on purpose.
         "test_the_recording_clock_reports_the_production_module_as_caller",
     }

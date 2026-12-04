@@ -285,3 +285,20 @@ document.addEventListener('DOMContentLoaded', function() {
     // opens its own connection and knows which project it wants:
     // tasks.html calls connectProjectWebSocket with the filter's value.
 });
+
+/**
+ * 「HH:MM に更新」(右上)。HTMX の差し替えが届くたびに、その時刻 (日本時間)
+ * に書き換える。サーバが描いた初期値はページを開いた時刻。
+ */
+(function () {
+    function jstHHMM(date) {
+        var jst = new Date(date.getTime() + 9 * 60 * 60 * 1000);
+        var h = String(jst.getUTCHours()).padStart(2, "0");
+        var m = String(jst.getUTCMinutes()).padStart(2, "0");
+        return h + ":" + m;
+    }
+    document.addEventListener("htmx:afterSwap", function () {
+        var el = document.getElementById("updated-at");
+        if (el) el.textContent = jstHHMM(new Date());
+    });
+})();
