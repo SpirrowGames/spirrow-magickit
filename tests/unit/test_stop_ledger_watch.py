@@ -286,19 +286,18 @@ async def test_discord_sender_posts_utf8_json_and_retries(monkeypatch: pytest.Mo
         calls.append(request)
         return httpx.Response(500 if len(calls) == 1 else 204)
 
-    real_client = httpx.AsyncClient
-
-    def fake_client(**kw: Any) -> httpx.AsyncClient:
-        return real_client(transport=httpx.MockTransport(handler), **kw)
-
     async def no_sleep(_: float) -> None:
         return None
 
     from magickit.core import stop_ledger_watch as mod
 
-    monkeypatch.setattr(mod.httpx, "AsyncClient", fake_client)
     monkeypatch.setattr(mod.asyncio, "sleep", no_sleep)
-    send = discord_webhook_sender("https://discord.invalid/webhook", timeout=5, max_retries=3)
+    send = discord_webhook_sender(
+        "https://discord.invalid/webhook",
+        timeout=5,
+        max_retries=3,
+        transport=httpx.MockTransport(handler),
+    )
     assert await send("✅ 再開") is True
     assert len(calls) == 2
     assert calls[-1].headers["content-type"] == "application/json"
@@ -309,17 +308,116 @@ async def test_discord_sender_gives_up(monkeypatch: pytest.MonkeyPatch) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(429)
 
-    real_client = httpx.AsyncClient
-
-    def fake_client(**kw: Any) -> httpx.AsyncClient:
-        return real_client(transport=httpx.MockTransport(handler), **kw)
-
     async def no_sleep(_: float) -> None:
         return None
 
     from magickit.core import stop_ledger_watch as mod
 
-    monkeypatch.setattr(mod.httpx, "AsyncClient", fake_client)
     monkeypatch.setattr(mod.asyncio, "sleep", no_sleep)
-    send = discord_webhook_sender("https://discord.invalid/webhook", timeout=5, max_retries=2)
+    send = discord_webhook_sender(
+        "https://discord.invalid/webhook",
+        timeout=5,
+        max_retries=2,
+        transport=httpx.MockTransport(handler),
+    )
     assert await send("x") is False
+
+
+# --- the webhook URL is a credential: it never reaches a log ---------------
+#
+# Thread T-main-stops-and-stop-ledger-watch-defects (Bohr msg-1950 §1 /
+# msg-1952 §1). httpx puts the request URL in the message of
+# ``HTTPStatusError`` and ``InvalidURL``; the sender used to log ``str(e)``.
+
+SECRET = "SECRETTOKEN-xyz"
+SECRET_URL = f"https://discord.com/api/webhooks/123/{SECRET}"
+# The port does not parse, so httpx raises InvalidURL("Invalid port: '<SECRET>'")
+# -- a non-HTTPError whose message carries the token.
+SECRET_PORT_URL = f"https://discord.com:{SECRET}/api/webhooks/123/abc"
+
+
+class _LogRecorder:
+    """Stands in for the module logger: keeps every call, any level."""
+
+    def __init__(self) -> None:
+        self.records: list[tuple[str, str, dict[str, Any]]] = []
+
+    def __getattr__(self, level: str):
+        def log(event: str, *args: Any, **kw: Any) -> None:
+            self.records.append((level, event, {"args": args, **kw}))
+
+        return log
+
+
+def _raise_connect_error(request: httpx.Request) -> httpx.Response:
+    raise httpx.ConnectError(f"cannot reach {request.url}", request=request)
+
+
+@pytest.mark.parametrize(
+    "url,handler,status,error_type",
+    [
+        (SECRET_URL, lambda r: httpx.Response(404, request=r), 404, "HTTPStatusError"),
+        (SECRET_URL, lambda r: httpx.Response(429, request=r), 429, "HTTPStatusError"),
+        (SECRET_URL, lambda r: httpx.Response(500, request=r), 500, "HTTPStatusError"),
+        (SECRET_URL, _raise_connect_error, None, "ConnectError"),
+        (SECRET_PORT_URL, lambda r: httpx.Response(204, request=r), None, "InvalidURL"),
+    ],
+    ids=["404", "429", "500", "connect-error", "invalid-url"],
+)
+async def test_discord_sender_never_logs_the_webhook_url(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    url: str,
+    handler: Any,
+    status: int | None,
+    error_type: str,
+) -> None:
+    from magickit.core import stop_ledger_watch as mod
+    from magickit.utils.logging import quiet_http_client_loggers
+
+    async def no_sleep(_: float) -> None:
+        return None
+
+    recorder = _LogRecorder()
+    monkeypatch.setattr(mod, "logger", recorder)
+    monkeypatch.setattr(mod.asyncio, "sleep", no_sleep)
+    quiet_http_client_loggers()  # as configure_logging does in production (#136)
+    caplog.set_level("DEBUG")
+
+    send = discord_webhook_sender(
+        url, timeout=5, max_retries=2, transport=httpx.MockTransport(handler)
+    )
+    assert await send("⚠️ x") is False
+
+    failures = [r for r in recorder.records if r[1] == "stop ledger stale notice: send failed"]
+    assert len(failures) == 2  # one per attempt
+    for _, _, fields in failures:
+        assert fields["error_type"] == error_type
+        assert fields["status"] == status
+    assert SECRET not in repr(recorder.records)
+    assert SECRET not in caplog.text
+
+
+async def test_discord_sender_lets_cancellation_through(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+
+    from magickit.core import stop_ledger_watch as mod
+
+    recorder = _LogRecorder()
+    monkeypatch.setattr(mod, "logger", recorder)
+    entered = asyncio.Event()
+
+    async def hang(request: httpx.Request) -> httpx.Response:
+        entered.set()
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    send = discord_webhook_sender(
+        SECRET_URL, timeout=5, max_retries=3, transport=httpx.MockTransport(hang)
+    )
+    task = asyncio.ensure_future(send("x"))
+    await asyncio.wait_for(entered.wait(), timeout=5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert recorder.records == []

@@ -11,12 +11,18 @@ tailnet) に載る: 書くのは表示用の一覧だけで、操作を起こさ
 同じで、1 つでも違反があれば 400 で何も保存しない (前の集合が残る)。確認用の
 GET は置かない。
 
+body は handler が自分で読む (:func:`magickit.web.json_body.read_json_object`):
+body が無い / ``null`` / 壊れた JSON / JSON でない Content-Type も 400 で、
+FastAPI の 422 にはしない (T-main-stops-and-stop-ledger-watch-defects)。
+``stale_after_seconds`` の上限は SQLite の INTEGER の最大値で、超えたら 400
+(以前は store の bind で ``OverflowError`` になり 503 だった)。
+
 Contract (schema 1)::
 
     {
       "schema": 1,
       "generated_at": "2026-11-30T07:00:00Z",   # ISO-8601 UTC ending in Z
-      "stale_after_seconds": 2700,               # int >= 1
+      "stale_after_seconds": 2700,               # int, 1..2**63-1 (SQLite INTEGER)
       "stops": [{"unit": "thread:p/T-x",         # non-empty string
                  "since": "...Z",                # last motion
                  "next": "Bohr" | null,
@@ -38,15 +44,21 @@ watchdog が丸ごと見えなくなる (赤帯で気付けはするが、止ま
 from __future__ import annotations
 
 import functools
-from typing import Annotated, Any
+from typing import Any
 
-from fastapi import APIRouter, Body
+from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from magickit.config import get_settings
 from magickit.core.stop_ledger import StopLedgerStore
 from magickit.utils.logging import get_logger
-from magickit.web.decisions import _bad_request, _is_addressable_id, _is_iso_z
+from magickit.web.decisions import _is_addressable_id, _is_iso_z
+from magickit.web.json_body import (
+    SQLITE_INT_MAX,
+    bad_request,
+    is_stale_after_seconds,
+    read_json_object,
+)
 
 logger = get_logger(__name__)
 
@@ -67,7 +79,7 @@ def _get_stop_ledger_store() -> StopLedgerStore:
 
 
 def _stops_bad_request(error: str, **details: Any) -> JSONResponse:
-    return _bad_request("InvalidStopsPayload", error, **details)
+    return bad_request("InvalidStopsPayload", error, **details)
 
 
 def _validate_stop(index: int, row: Any) -> tuple[dict[str, Any] | None, str]:
@@ -131,7 +143,7 @@ def _validate_blind(index: int, row: Any) -> tuple[dict[str, Any] | None, str]:
 @router.put("/v1/stops/{host}")
 async def put_stops(
     host: str,
-    body: Annotated[Any, Body()],
+    request: Request,
 ) -> JSONResponse:
     """``host`` の停止一覧を丸ごと置き換える。
 
@@ -145,8 +157,10 @@ async def put_stops(
         return _stops_bad_request(
             "host must match [A-Za-z0-9._-]+ and not be '.' or '..'", host=host
         )
-    if not isinstance(body, dict):
-        return _stops_bad_request("request body must be a JSON object")
+    body, refused = await read_json_object(request, error_type="InvalidStopsPayload")
+    if body is None:
+        assert refused is not None
+        return refused
     schema = body.get("schema")
     if isinstance(schema, bool) or schema != STOPS_SCHEMA:
         return _stops_bad_request(f"schema must be {STOPS_SCHEMA}", schema=schema)
@@ -157,10 +171,11 @@ async def put_stops(
             generated_at=generated_at,
         )
     stale_after = body.get("stale_after_seconds")
-    if isinstance(stale_after, bool) or not isinstance(stale_after, int) or stale_after < 1:
+    if not is_stale_after_seconds(stale_after):
         return _stops_bad_request(
-            "stale_after_seconds must be an integer >= 1",
+            f"stale_after_seconds must be an integer in 1..{SQLITE_INT_MAX}",
             stale_after_seconds=stale_after,
+            max=SQLITE_INT_MAX,
         )
     raw_stops = body.get("stops")
     if not isinstance(raw_stops, list):

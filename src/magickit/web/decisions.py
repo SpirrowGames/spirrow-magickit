@@ -111,6 +111,8 @@ from magickit.core.parked_index import ParkedIndexStore
 from magickit.mcp.tools import chatroom as chatroom_tools
 from magickit.utils.logging import get_logger
 from magickit.web.deps import templates
+from magickit.web.json_body import SQLITE_INT_MAX, is_stale_after_seconds, read_json_object
+from magickit.web.json_body import bad_request as _bad_request
 
 logger = get_logger(__name__)
 
@@ -1608,23 +1610,6 @@ async def decision_page(
 _COMPOSER_STATUS_OK = "ok"
 
 
-def _bad_request(error_type: str, error: str, **details: Any) -> JSONResponse:
-    """Return a Conclair-style error envelope as JSON (400).
-
-    The judgement page and MCP tools both talk in ``{error_type, error,
-    details}`` envelopes; mindwire's push is a callback from the loop,
-    which reads envelopes in the same shape. Same schema, one renderer.
-    """
-    return JSONResponse(
-        status_code=400,
-        content={
-            "error_type": error_type,
-            "error": error,
-            "details": details,
-        },
-    )
-
-
 @router.put("/v1/decisions/{project}/{thread_id}/material")
 async def put_decision_material(
     project: str,
@@ -1985,7 +1970,7 @@ def _validate_parked_row(index: int, row: Any) -> tuple[dict[str, Any] | None, s
 @router.put("/v1/decisions/{project}/parked")
 async def put_parked_index(
     project: str,
-    body: Annotated[Any, Body()],
+    request: Request,
 ) -> JSONResponse:
     """``project`` の人待ち一覧を丸ごと置き換える。
 
@@ -2003,8 +1988,10 @@ async def put_parked_index(
             "project must match [A-Za-z0-9._-]+ and not be '.' or '..'",
             project=project,
         )
-    if not isinstance(body, dict):
-        return _parked_bad_request("request body must be a JSON object")
+    body, refused = await read_json_object(request, error_type="InvalidParkedIndexPayload")
+    if body is None:
+        assert refused is not None
+        return refused
     schema = body.get("schema")
     if isinstance(schema, bool) or schema != _PARKED_SCHEMA:
         return _parked_bad_request(f"schema must be {_PARKED_SCHEMA}", schema=schema)
@@ -2012,10 +1999,11 @@ async def put_parked_index(
     if scope != _PARKED_SCOPE:
         return _parked_bad_request(f"scope must be {_PARKED_SCOPE!r}", scope=scope)
     stale_after = body.get("stale_after_seconds")
-    if isinstance(stale_after, bool) or not isinstance(stale_after, int) or stale_after < 1:
+    if not is_stale_after_seconds(stale_after):
         return _parked_bad_request(
-            "stale_after_seconds must be an integer >= 1",
+            f"stale_after_seconds must be an integer in 1..{SQLITE_INT_MAX}",
             stale_after_seconds=stale_after,
+            max=SQLITE_INT_MAX,
         )
     generated_at = body.get("generated_at")
     if not _is_iso_z(generated_at):
