@@ -252,8 +252,8 @@ class TestAddTaskRace:
 
     Regression guard for the T173 incident: 21 occurrences of the same
     auto-assigned task_id across four phases when parallel add_task calls
-    all read the same get_progress snapshot. The fix is the per-project
-    asyncio.Lock in add_task_impl serializing get_progress -> add_task.
+    all read the same get_progress snapshot. The fix is the
+    task write lock in add_task_impl serializing get_progress -> add_task.
     """
 
     @pytest.fixture(autouse=True)
@@ -262,8 +262,7 @@ class TestAddTaskRace:
         self.mock_settings.prismind_url = "http://localhost:8112"
         self.mock_settings.prismind_timeout = 30.0
         task._settings = self.mock_settings
-        # Isolate from other tests that may have populated the lock dict.
-        task._project_add_locks.clear()
+        # The task write lock is per event loop; nothing to reset between tests.
 
     @pytest.mark.asyncio
     async def test_concurrent_add_task_no_duplicate_ids(self):
@@ -952,8 +951,9 @@ class TestRegisterTools:
 
         task.register_tools(mock_mcp, mock_settings)
 
-        # Should register 12 tools (5 original + 3 new + 3 shortcuts + detect_task_duplicates)
-        assert mock_mcp.tool.call_count == 12
+        # Should register 14 tools (5 original + 3 new + 3 shortcuts + detect_task_duplicates
+        # + append_task_notes + release_satisfied_dependencies)
+        assert mock_mcp.tool.call_count == 14
 
     def test_lookup_tools_require_phase(self):
         """Lookup tools must declare phase as a required parameter (no default).
