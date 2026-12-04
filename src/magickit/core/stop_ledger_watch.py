@@ -128,33 +128,58 @@ def recovered_message(host: str, *, gap: timedelta | None) -> str:
     return _clip(f"✅ {host} の停止監視の受信が再開しました ({detail})")
 
 
-def discord_webhook_sender(webhook_url: str, *, timeout: float, max_retries: int) -> Sender:
+def discord_webhook_sender(
+    webhook_url: str,
+    *,
+    timeout: float,
+    max_retries: int,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> Sender:
     """Discord webhook に ``content`` だけを投げる送信関数。
 
     ``DiscordAdapter`` (task 通知の embed 用) は使わない: 送る形が embed 固定で、
     素の content を送る口が無い。timeout / retry は同じ設定
     (``webhook_timeout`` / ``webhook_max_retries``) を使う。``json=`` で送る
     ∴ 本文は UTF-8 の JSON になる (日本語がそのまま届く)。
+
+    **webhook URL は credential** (path に token が入る)。httpx の例外の文字列は
+    request URL を含む (``HTTPStatusError``、``InvalidURL`` など) ∴ 失敗のログには
+    ``str(e)`` / ``repr(e)`` を出さず、例外のクラス名と HTTP status だけを出す。
+    ``HTTPError`` 以外の例外も sender の中で捕まえて失敗 (``False``) にする:
+    外に抜けると ``run_cycle`` / ``watch_forever`` が ``str(e)`` でログに出す。
+    ``CancelledError`` は ``Exception`` ではないので捕まえず、そのまま外へ出る。
+    Pinned by ``tests/unit/test_stop_ledger_watch.py``:
+    ``test_discord_sender_never_logs_the_webhook_url`` (404 / 429 / 500 /
+    ``ConnectError`` / ``InvalidURL``) and
+    ``test_discord_sender_lets_cancellation_through``.
+
+    ``transport`` はテスト用 (本番では渡さない)。
     """
     attempts = max(1, max_retries)
 
     async def send(content: str) -> bool:
         payload = {"content": content, "username": "Magickit"}
         for attempt in range(attempts):
+            status: int | None = None
             try:
-                async with httpx.AsyncClient(timeout=timeout) as client:
+                async with httpx.AsyncClient(timeout=timeout, transport=transport) as client:
                     response = await client.post(webhook_url, json=payload)
                     response.raise_for_status()
                 return True
-            except httpx.HTTPError as e:
-                logger.warning(
-                    "stop ledger stale notice: send failed",
-                    attempt=attempt + 1,
-                    max_retries=attempts,
-                    error=str(e),
-                )
-                if attempt + 1 < attempts:
-                    await asyncio.sleep(min(2**attempt, 10))
+            except httpx.HTTPStatusError as e:
+                error_type = type(e).__name__
+                status = e.response.status_code
+            except Exception as e:  # noqa: BLE001 - never let the URL-bearing message escape
+                error_type = type(e).__name__
+            logger.warning(
+                "stop ledger stale notice: send failed",
+                attempt=attempt + 1,
+                max_retries=attempts,
+                error_type=error_type,
+                status=status,
+            )
+            if attempt + 1 < attempts:
+                await asyncio.sleep(min(2**attempt, 10))
         return False
 
     return send
