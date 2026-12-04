@@ -8,6 +8,10 @@ the previous set. Pinned here, for both endpoints:
 - a missing body, a JSON ``null``, broken JSON, and a JSON object sent as
   ``text/plain`` are each 400 with the endpoint's ``error_type`` (no longer
   FastAPI's 422), and the previous set survives;
+- nesting deeper than the decoder's recursion limit, and the non-finite
+  numbers ``NaN`` / ``Infinity`` / ``-Infinity`` / ``1e999``, are 400 too
+  (they were 500: RecursionError, and a non-finite float in the error
+  envelope);
 - ``application/json; charset=utf-8`` and ``application/*+json`` are read;
 - ``stale_after_seconds = 2**63 - 1`` (SQLite INTEGER max) is stored, and the
   board and the stale watcher read it back without raising;
@@ -125,6 +129,8 @@ _BAD_RAW: list[tuple[str, bytes | None, dict[str, str]]] = [
     ("broken-json", b'{"schema": 1,', _JSON),
     ("not-utf8", b"\xff\xfe{", _JSON),
     ("array", b"[1, 2]", _JSON),
+    # Deeper than the decoder's recursion limit: RecursionError, not 500.
+    ("deep-nesting", b'{"a": ' + b"[" * 200_000 + b"]" * 200_000 + b"}", _JSON),
 ]
 
 
@@ -140,6 +146,24 @@ async def test_a_malformed_body_is_400_not_422_and_keeps_the_set(
 
     assert resp.status_code == 400, (name, resp.text)
     assert resp.json()["error_type"] == endpoint.error_type
+    assert await endpoint.snapshot() == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("literal", ["NaN", "Infinity", "-Infinity", "1e999"])
+async def test_nonfinite_numbers_are_400_and_keep_the_set(endpoint: _Endpoint, literal):
+    # An otherwise valid payload whose stale_after_seconds is a non-finite
+    # number: Python's decoder would accept it, and echoing it into the 400
+    # envelope's details made JSONResponse raise (500).
+    assert (await _put(endpoint.path, json_body=endpoint.body())).status_code == 200
+    before = await endpoint.snapshot()
+    raw = json.dumps(endpoint.body(stale="__STALE__")).replace('"__STALE__"', literal)
+
+    resp = await _put(endpoint.path, content=raw.encode(), headers=_JSON)
+
+    assert resp.status_code == 400, (literal, resp.text)
+    assert resp.json()["error_type"] == endpoint.error_type
+    assert resp.json()["error"] == "request body must be valid JSON"
     assert await endpoint.snapshot() == before
 
 

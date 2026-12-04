@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import email.message
 import json
+import math
 from typing import Any
 
 from fastapi import Request
@@ -63,14 +64,43 @@ def _is_json_content_type(value: str | None) -> bool:
     return subtype == "json" or subtype.endswith("+json")
 
 
+def _reject_constant(name: str) -> Any:
+    raise ValueError(f"non-finite JSON constant {name}")
+
+
+def _finite_float(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError("JSON number overflows to a non-finite float")
+    return value
+
+
+def _loads_strict(raw: bytes) -> Any:
+    """``json.loads`` that refuses ``NaN`` / ``Infinity`` / ``-Infinity``.
+
+    Python's decoder accepts those constants (and turns ``1e999`` into
+    ``inf``), but they are not JSON, and a non-finite float echoed into a 400
+    envelope's ``details`` made Starlette's ``JSONResponse`` raise, so the
+    request came back 500 (PR #138 gate). Refused here as undecodable JSON.
+    Pinned by ``tests/unit/test_json_body_intakes.py::
+    test_nonfinite_numbers_are_400_and_keep_the_set``.
+    """
+    return json.loads(raw, parse_constant=_reject_constant, parse_float=_finite_float)
+
+
 async def read_json_object(
     request: Request, *, error_type: str
 ) -> tuple[dict[str, Any] | None, JSONResponse | None]:
     """Read the request body as a JSON object: ``(body, None)`` or ``(None, 400)``.
 
     Checked in this order, each refusal a 400 envelope with ``error_type``:
-    Content-Type, empty body, undecodable JSON (``ValueError`` covers both
-    ``JSONDecodeError`` and ``UnicodeDecodeError``), not an object.
+    Content-Type, empty body, undecodable JSON (``ValueError`` covers
+    ``JSONDecodeError``, ``UnicodeDecodeError`` and the non-finite numbers
+    :func:`_loads_strict` refuses; ``RecursionError`` is nesting deeper than
+    the decoder's recursion limit, pinned by
+    ``tests/unit/test_json_body_intakes.py::
+    test_a_malformed_body_is_400_not_422_and_keeps_the_set[deep-nesting]``),
+    not an object.
     """
     content_type = request.headers.get("content-type")
     if not _is_json_content_type(content_type):
@@ -81,8 +111,8 @@ async def read_json_object(
     if not raw:
         return None, bad_request(error_type, "request body is required")
     try:
-        body = json.loads(raw)
-    except ValueError:
+        body = _loads_strict(raw)
+    except (ValueError, RecursionError):
         return None, bad_request(error_type, "request body must be valid JSON")
     if not isinstance(body, dict):
         return None, bad_request(error_type, "request body must be a JSON object")
