@@ -21,8 +21,14 @@
     {#
       サイドバー。運用 / 開発の流れ / 台帳 の 3 段。件数バッジは
       /dashboard/_nav_counts が hx-swap-oob で 2 か所に入れる
-      (やること = 未対応、停止 = 動きのないループ)。読めなければ空のまま。
+      (やること = 未対応、停止 = 止まっているもの + 動きのないループ)。
+      読めなければ空のまま。
+
+      背景と境界線は外側の .sidebar-rail が持つ。rail はページの高さまで伸び、
+      中の .sidebar は画面の高さで sticky (長ければ中でスクロール)。.sidebar
+      自身に背景を持たせると、画面より長いページで下が灰色に途切れる。
     #}
+    <div class="sidebar-rail">
     <aside class="sidebar" aria-label="サイドバー">
         <a class="sidebar-brand" href="/dashboard">Magickit</a>
 
@@ -43,7 +49,7 @@
             </a>
             <a href="/dashboard/stops" class="sidebar-link{% if active_page == 'stops' %} is-active{% endif %}"{% if active_page == 'stops' %} aria-current="page"{% endif %}>
                 {{ icon("pause") }}<span>停止</span>
-                <span class="sidebar-badge sidebar-badge-warn" id="nav-count-stops" aria-label="動きのないループの件数"></span>
+                <span class="sidebar-badge sidebar-badge-warn" id="nav-count-stops" aria-label="止まっているものと動きのないループの件数"></span>
             </a>
 
             <hr class="sidebar-rule">
@@ -82,6 +88,7 @@
              hx-trigger="load, every 60s"
              hx-swap="none"></div>
     </aside>
+    </div>
 
     <main class="main">
         <div class="main-inner">

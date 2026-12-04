@@ -26,6 +26,7 @@ import pytest
 
 from magickit.core import board_lanes
 from magickit.core.board_lanes import BoardLaneStore
+from magickit.core.stop_ledger import StopLedgerStore
 from magickit.main import create_app
 from magickit.mcp.tools import chatroom as chatroom_tools
 from magickit.web import board, chatroom_writes, decisions, nav, stops_view
@@ -400,34 +401,121 @@ def test_return_to_only_accepts_the_inbox(value, expected):
 # --- the sidebar counts ------------------------------------------------------
 
 
-@pytest.mark.asyncio
-async def test_the_sidebar_counts_unhandled_items_and_stalled_loops(temp_db_path, monkeypatch):
-    _no_deploys(monkeypatch)
-    await _put_material(temp_db_path)
+def _nav_adapter():
+    """p: waiting on a decision. s: stalled (10h). h: held (not counted)."""
     adapter = _adapter(
-        summaries={"items": [_summary("p"), _summary("s", last_activity_at=_ago(600))]},
+        summaries={"items": [
+            _summary("p"),
+            _summary("s", last_activity_at=_ago(600)),
+            _summary("h", last_activity_at=_ago(600)),
+        ]},
         threads={"p": [_thread()]},
     )
 
     async def _control(*, project):
+        if project == "h":
+            return {"desired_state": "hold", "configured": True,
+                    "observed_state": "hold", "observed_at": _ago(600)}
         idle = 600 if project == "s" else 1
         return {"desired_state": "run", "configured": True,
                 "observed_state": "run", "observed_at": _ago(idle)}
 
     adapter.get_loop_control.side_effect = _control
+    return adapter
+
+
+async def _ledger(db_path, units):
+    await StopLedgerStore(db_path, clock=lambda: NOW).replace(
+        "sg-tomtebo-01",
+        {
+            "schema": 1, "generated_at": "2026-09-02T12:00:00Z", "stale_after_seconds": 2700,
+            "stops": [
+                {"unit": u, "since": "2026-09-02T09:00:00Z", "next": None, "reason": "r"}
+                for u in units
+            ],
+            "blind": [],
+        },
+    )
+
+
+async def _nav(temp_db_path, monkeypatch, adapter) -> str:
     settings = _settings(temp_db_path)
     monkeypatch.setattr(stops_view, "datetime", _FrozenClock)
-
     with patch.object(nav, "get_settings", return_value=settings), \
          patch.object(board, "ChatroomAdapter", return_value=adapter), \
          patch.object(stops_view, "ChatroomAdapter", return_value=adapter):
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=create_app()), base_url="http://test"
         ) as client:
-            html = (await client.get("/dashboard/_nav_counts")).text
+            return (await client.get("/dashboard/_nav_counts")).text
+
+
+STOPS_BADGE = 'id="nav-count-stops" aria-label="止まっているものと動きのないループの件数"'
+
+
+@pytest.mark.asyncio
+async def test_the_todo_badge_counts_unhandled_items(temp_db_path, monkeypatch):
+    _no_deploys(monkeypatch)
+    await _put_material(temp_db_path)
+
+    html = await _nav(temp_db_path, monkeypatch, _nav_adapter())
 
     assert 'id="nav-count-todo" aria-label="未対応の件数" hx-swap-oob="true">1<' in html
-    assert 'id="nav-count-stops" aria-label="動きのないループの件数" hx-swap-oob="true">1<' in html
+
+
+@pytest.mark.asyncio
+async def test_the_stops_badge_is_ledger_stops_plus_stalled_loops(temp_db_path, monkeypatch):
+    """停止ページの「停止中」2 + 「動きのないループ」1 = 3。HOLD は数えない。"""
+    _no_deploys(monkeypatch)
+    await _ledger(temp_db_path, ["thread:p/T-1", "pr:o/r#1"])
+
+    html = await _nav(temp_db_path, monkeypatch, _nav_adapter())
+
+    badge = html.split(STOPS_BADGE)[1].split("</span>")[0]
+    assert badge.endswith(">3")
+    assert 'title="止まっているもの 2・動きのないループ 1"' in badge
+
+
+@pytest.mark.asyncio
+async def test_the_stops_badge_matches_the_stops_page_cards(temp_db_path, monkeypatch):
+    _no_deploys(monkeypatch)
+    await _ledger(temp_db_path, ["thread:p/T-1", "pr:o/r#1"])
+    settings = _settings(temp_db_path)
+    monkeypatch.setattr(stops_view, "datetime", _FrozenClock)
+
+    with patch.object(stops_view, "ChatroomAdapter", return_value=_nav_adapter()):
+        page = await stops_view.collect(settings, now=NOW)
+        stops_view._CACHE = None
+        ledger, stalled = await stops_view.badge_counts_cached(settings)
+
+    assert (ledger, stalled) == (page["stops_total"], page["stalled_count"]) == (2, 1)
+
+
+@pytest.mark.asyncio
+async def test_the_stops_badge_says_unknown_when_a_part_is_unreadable(
+    temp_db_path, monkeypatch
+):
+    """読めた側だけの数を出すと少なく見せる ∴ 合計は出さず「?」。"""
+    _no_deploys(monkeypatch)
+
+    async def _boom(self):
+        raise RuntimeError("db locked")
+
+    monkeypatch.setattr(StopLedgerStore, "read_snapshot", _boom)
+    html = await _nav(temp_db_path, monkeypatch, _nav_adapter())
+
+    badge = html.split(STOPS_BADGE)[1].split("</span>")[0]
+    assert badge.endswith(">?")
+    assert "止まっているもの ?・動きのないループ 1" in badge
+
+
+@pytest.mark.asyncio
+async def test_no_stops_and_no_stalled_loops_shows_no_badge(temp_db_path, monkeypatch):
+    _no_deploys(monkeypatch)
+    await _ledger(temp_db_path, [])
+    html = await _nav(temp_db_path, monkeypatch, _adapter(threads={}))
+
+    assert html.split(STOPS_BADGE)[1].split("</span>")[0] == ' hx-swap-oob="true">'
 
 
 # --- the shell on every page -----------------------------------------------------
@@ -463,12 +551,61 @@ async def test_every_page_has_the_sidebar_with_the_current_page_marked(
     assert "に更新" in html
 
 
+def _rule(css: str, selector: str) -> str:
+    return css[css.index(selector + " {"):].split("}")[0]
+
+
 def test_the_narrow_layout_stacks_the_sidebar_and_scrolls_tables():
     css = (STATIC / "css" / "dashboard.css").read_text(encoding="utf-8")
     narrow = css[css.index("サイドバーは上に積む"):]
     assert ".app { grid-template-columns: minmax(0, 1fr); }" in narrow
+    assert "position: static;" in _rule(narrow, "    .sidebar")
     wrap = css[css.index(".table-wrap {"):]
     assert "overflow-x: auto;" in wrap.split("}")[0]
+
+
+def test_the_sidebar_column_runs_the_full_page_and_the_sidebar_sticks():
+    """背景は rail (ページの高さまで伸びる列) が持ち、中身は画面の高さで止まる。"""
+    css = (STATIC / "css" / "dashboard.css").read_text(encoding="utf-8")
+    wide = css[: css.index("サイドバーは上に積む")]
+    rail = _rule(wide, ".sidebar-rail")
+    assert "background: var(--surface);" in rail
+    assert "border-right: 1px solid var(--border);" in rail
+    sidebar = _rule(wide, "\n.sidebar")
+    assert "position: sticky;" in sidebar and "top: 0;" in sidebar
+    assert "height: 100vh;" in sidebar and "overflow-y: auto;" in sidebar
+    assert "background" not in sidebar  # 背景を持つと画面の高さで途切れる
+    base = (STATIC.parent / "templates" / "base.html").read_text(encoding="utf-8")
+    assert base.index('<div class="sidebar-rail">') < base.index('<aside class="sidebar"')
+
+
+@pytest.mark.asyncio
+async def test_the_detail_has_a_back_link_shown_only_when_stacked(
+    temp_db_path, monkeypatch, isolated_material_store
+):
+    _no_deploys(monkeypatch)
+    await _seed(temp_db_path, isolated_material_store, options=OPTIONS)
+
+    html = await _detail(temp_db_path)
+
+    assert html.index('class="detail-back" href="#inbox"') < html.index("detail-title")
+    assert ">一覧に戻る<" in html
+    assert 'id="inbox-detail-title" tabindex="-1"' in html
+    css = (STATIC / "css" / "dashboard.css").read_text(encoding="utf-8")
+    assert ".detail-back { display: none; }" in css
+    stacked = css[css.index(".detail-back { display: none; }"):]
+    assert "display: inline-flex;" in _rule(stacked, "    .detail-back")
+
+
+def test_a_row_click_scrolls_to_the_detail_only_when_stacked():
+    js = (STATIC / "js" / "inbox.js").read_text(encoding="utf-8")
+    assert 'var STACKED = "(max-width: 768px)";' in js
+    assert "scrollToDetail = stacked();" in js  # 行を押したときだけ立てる
+    after = js[js.index('if (target.id === "inbox-detail")'):]
+    assert "if (scrollToDetail)" in after.split("return;")[0]
+    assert "scrollToDetail = false;" in after.split("return;")[0]
+    css = (STATIC / "css" / "dashboard.css").read_text(encoding="utf-8")
+    assert "@media (max-width: 768px) {\n    .inbox {" in css  # JS と同じ幅
 
 
 def test_no_emoji_in_the_new_templates():

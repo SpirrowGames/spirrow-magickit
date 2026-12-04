@@ -3,8 +3,10 @@
 全ページのサイドバーが HTMX で読む。中身はそれぞれのページと**同じ集計**:
 
 - やること — 受信箱の「未対応」の件数 (:func:`magickit.web.board.collect_cached`)
-- 停止 — 動きのないループの件数。稼働状況の「停止疑い」と同じ判定
-  (``ops.classify`` + ``ops.stall_seconds``、:func:`stops_view.stalled_count_cached`)
+- 停止 — 「止まっているもの」(stall ledger) + 「動きのないループ」の合計。
+  どちらも停止ページの件数カードと同じ数で、後者は稼働状況の「停止疑い」と
+  同じ判定 (:func:`stops_view.badge_counts_cached`)。片方でも読めなければ
+  合計は出さず「?」にする (読めた側だけの数は少なく見せることになる)
 
 読めなかったときは数字を出さない (0 と書かない)。バッジは
 ``hx-swap-oob`` で 2 か所に入る ∴ このエンドポイントは 1 回で両方を返す。
@@ -40,21 +42,28 @@ async def _todo_count() -> int | None:
     )
 
 
-async def _stops_count() -> int | None:
+async def _stops_counts() -> tuple[int | None, int | None]:
     try:
-        return await stops_view.stalled_count_cached(get_settings())
+        return await stops_view.badge_counts_cached(get_settings())
     except Exception as e:  # noqa: BLE001
-        logger.warning("nav: stalled count unavailable", error=str(e))
-        return None
+        logger.warning("nav: stop counts unavailable", error=str(e))
+        return None, None
 
 
 @router.get("/dashboard/_nav_counts", response_class=HTMLResponse)
 async def nav_counts(request: Request) -> HTMLResponse:
-    todo, stops = await asyncio.gather(_todo_count(), _stops_count())
+    todo, (ledger, stalled) = await asyncio.gather(_todo_count(), _stops_counts())
+    unreadable = ledger is None or stalled is None
     return templates.TemplateResponse(
         request,
         "partials/nav_counts.html",
-        {"todo": todo, "stops": stops},
+        {
+            "todo": todo,
+            "stops": None if unreadable else ledger + stalled,
+            "stops_unreadable": unreadable,
+            "ledger": ledger,
+            "stalled": stalled,
+        },
         headers={"Cache-Control": "no-store, must-revalidate"},
     )
 

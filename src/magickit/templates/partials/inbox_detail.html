@@ -9,12 +9,19 @@
   すべて向こうで起きる。ここで足したのは `_return_to` (成功後に受信箱へ
   戻る) だけ。失敗したときは判断ページが入力を保ったまま理由を出す。
 #}
+{#
+  「一覧に戻る」は一覧と詳細が縦に積まれる幅 (768px 以下) でだけ見える。
+  JS があれば選んでいた行へ戻る (inbox.js)。無ければ #inbox へのページ内リンク。
+#}
+{% macro back_link() %}<a class="detail-back" href="#inbox">{{ icon("back", 16) }}<span>一覧に戻る</span></a>{% endmacro %}
 {% if not item %}
 <div class="detail-card">
+    {{ back_link() }}
     <p class="muted">この項目はいまの一覧にありません（完了したか、もう待っていません）。</p>
 </div>
 {% else %}
 <article class="detail-card" data-key="{{ item.key }}">
+    {{ back_link() }}
     <div class="detail-meta">
         <span class="type-badge type-{{ item.inbox_type }}">{{ item.inbox_label }}</span>
         {% if item.project %}<span class="detail-project">{{ item.project }}</span>{% endif %}
@@ -25,7 +32,7 @@
         {% endif %}
     </div>
 
-    <h2 class="detail-title">{{ item.title }}</h2>
+    <h2 class="detail-title" id="inbox-detail-title" tabindex="-1">{{ item.title }}</h2>
 
     <dl class="detail-ids">
         {% if item.thread_id %}

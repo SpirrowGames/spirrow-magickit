@@ -476,15 +476,74 @@ merge はどこからでもできるが、live にできるのは systemd と al
 
 ### 停止 = 止まっている / 止まりかけているもの (`/dashboard/stops`)
 
-- **止まっているもの**: mindwire の stall ledger が `PUT /v1/stops/{host}` で送る集合
-  (`core/stop_ledger.py`、Thread spirrow-mindwire/T-unified-stop-watchdog)。replace-all per host、
-  `unit` の kind prefix は検証しない。`thread:` は `/ui` へ、`pr:` は GitHub へリンク
-- **送り元カード**: `now - received_at > stale_after_seconds` (送り元自身が申告) で赤。
-  板は別の機械で動くので、host ごと止まったことはこれでしか見えない。役割名は
-  `stops.source_roles`
+ページは 2 つの一覧を出す。止まっているもの (stall ledger から届いた集合) と、
+動きのないループ (`ops.classify`)。サイドバーの「停止」の件数はこの 2 つの合計
+(`nav.py`)。
+
+#### 受け口 `PUT /v1/stops/{host}` (送り手 = mindwire の stall ledger) — `web/stops.py`, `core/stop_ledger.py`
+
+Thread spirrow-mindwire/T-unified-stop-watchdog。stall ledger (sg-tomtebo-01 の scheduled task、
+15 分ごと) がループの唯一の停止 watchdog で、毎 tick に**今開いている停止の集合を丸ごと** PUT する。
+人待ちの一覧 (`PUT /v1/decisions/{project}/parked`) と同じ形・同じ扉 (無認証の tailnet) で、
+書くのは表示用の一覧だけ (操作は起こさない)。
+
+- **`host`**: `[A-Za-z0-9._-]+` に一致し、`.` / `..` ではないこと
+- **body** (schema 1。JSON object):
+
+  | key | 型 | 約束 |
+  |---|---|---|
+  | `schema` | int | `1` 固定 (`true` は不可) |
+  | `generated_at` | str | ISO-8601 UTC、末尾 `Z` |
+  | `stale_after_seconds` | int | `>= 1` (`true` は不可)。この秒数を超えて次の報告が無ければページが赤くする |
+  | `stops` | list | 各行 `{unit, since, next, reason, next_action?}` |
+  | `stops[].unit` | str | 空でない。kind prefix (`thread:` / `pr:` / `quarantine:` / `conductor:` …) は**検証しない** |
+  | `stops[].since` | str | ISO-8601 UTC、末尾 `Z` (最後に動いた時刻) |
+  | `stops[].next` | str \| null | **key 必須** (無い = 400)。値は null 可 |
+  | `stops[].reason` | str | 必須。空文字可 |
+  | `stops[].next_action` | str | 任意 (#137、「誰が何をすれば解消するか」1 行)。null / 欠落は「無し」、あれば str でなければ 400 |
+  | `blind` | list | 各行 `{source, outcome, since, next_action?}` (監視の入力を読めていないもの) |
+  | `blind[].source` | str | 空でない |
+  | `blind[].outcome` | str | 必須 |
+  | `blind[].since` | str | ISO-8601 UTC、末尾 `Z` |
+  | `blind[].next_action` | str | 任意 (stops と同じ規則) |
+
+- **replace-all per host**。`stops: []` は正しい入力で、その host の集合を空にし受信時刻を更新する
+  (= 「報告は届いている」の印)。`stops` / `blind` の key 自体は必須
+- **知らないキーは捨てる** (トップレベルも行も)。保存するのは上表の key だけ
+- **`unit` の kind を検証しない理由**: 送り手が kind を 1 つ増やした日に tick ごと 400 になると
+  watchdog が丸ごと見えなくなる。知らない kind はページが素の文字列で出す
+- **400 `InvalidStopsPayload`**: 検証違反が 1 つでもあれば何も保存しない (前の集合が残る)。
+  envelope は `{error_type, error, details}` で、`error` は最初の違反 (`stops[3].since must be …` の形)
+- **503 `StopsStoreUnavailable`**: store が書けない (rollback 済み、前の集合が残る)。
+  `details` は `{host}`
+- **200**: `{host, received_at, stop_count, previous_stop_count}`。`received_at` は
+  **magickit の時計** (送り手の `generated_at` ではない。途絶の判定はこちらで行う)。
+  `previous_stop_count` は初回受信なら `null`
+- **GET は無い** (確認用の読み口を置かない。見るのはページ)
+- **既知の逸脱** (2026-12-05 実測): body が JSON として壊れている / 空のときは、受け口に届く前に
+  FastAPI が **422** (`{"detail": [...]}`、envelope ではない) を返す。上の約束 (400
+  `InvalidStopsPayload`) とずれており、spirrow-magickit/T-main-stops-and-stop-ledger-watch-defects
+  で直す予定。JSON の `null` / 配列は約束どおり 400
+
+#### ページ側
+
+- **止まっているもの**: 全 host の行を 1 つの表に出す (対象 / 理由 / 止まってから / 次 / 送り元)。
+  `thread:{p}/{t}` は `/ui` のスレッドへ、`pr:{owner}/{repo}#{n}` は GitHub へリンク、
+  他の kind は素の文字列。経過は 48 時間未満は時間、以上は日。`next_action` があれば「次」の欄に
+  それを出す。blind は host ごとに「監視の入力を読めていません」の下に並べる。0 件なら
+  「いま止まっているものはありません」
+- **送り元カードの赤が要**: ページは別の機械で動くので、sg-tomtebo-01 ごと止まった (または
+  ledger が死んだ) ことは「報告が来なくなった」としてしか見えない。
+  `now - received_at > stale_after_seconds` (送り手自身の申告値。Discord の
+  `stop_ledger_watch.is_stale` と同じ判定) で、カードの点が赤になり、上の件数カードが
+  「N / M 受信中」の N を減らし、「{host} からの停止監視の報告が {N} 分途絶えています…」の帯が
+  最終受信時刻 (JST) 付きで出る。役割名は `stops.source_roles`
+- **一度も受信していない** → 「停止監視の報告をまだ受け取っていません」(件数カードは `—`)。
+  **store が読めない** → 「停止の一覧を読めません（理由）」。どちらも 0 件と見せない
 - **動きのないループ**: `ops.classify` が `stalled` / `held` のもの。**しきい値は
   `ops.stall_seconds(settings)` = `ops.stall_minutes` (既定 30) の 1 か所だけ** ∴ 稼働状況の
-  「停止疑い」と件数が必ず一致する (テストで固定)。`stops.long_stall_hours` (既定 24) 以上は注意色
+  「停止疑い」と件数が必ず一致する (テストで固定)。`stops.long_stall_hours` (既定 24) 以上は注意色。
+  見出しの横に一度だけ「止まったとは限りません。長いターンの途中でも出ます」
 - 「確認済み」は lane store の `loop:{project}` に fingerprint (状態+heartbeat) 付きで置く付箋。
   一度動いてまた止まると fingerprint が変わって外れる。ループは動かさない
 
