@@ -259,12 +259,27 @@ async def collect(settings: Settings, *, now: datetime | None = None) -> dict[st
 
 #: サイドバーの件数用。停止ページの poll と同じ判定を短く使い回す。
 _CACHE_SECONDS = 15.0
-_CACHE: tuple[float, int | None] | None = None
+_CACHE: tuple[float, tuple[int | None, int | None]] | None = None
 _CACHE_LOCK = asyncio.Lock()
 
 
-async def stalled_count_cached(settings: Settings) -> int | None:
-    """「動きのないループ」の件数 (稼働状況の「停止疑い」と同じ数)。"""
+async def _ledger_total(settings: Settings) -> int | None:
+    """stall ledger の件数 (ページの「停止中」と同じ数)。読めなければ ``None``。"""
+    try:
+        snapshot = await StopLedgerStore(db_path=settings.db_path).read_snapshot()
+    except Exception as e:  # noqa: BLE001 - 件数が出ないだけ
+        logger.warning("stops badge: stop ledger unreadable", error=str(e))
+        return None
+    return sum(h.total for h in board._build_stops(snapshot, now=datetime.now(UTC)))
+
+
+async def badge_counts_cached(settings: Settings) -> tuple[int | None, int | None]:
+    """サイドバーの「停止」用: ``(止まっているもの, 動きのないループ)``。
+
+    どちらもページの件数カードと同じ数 (前者は「停止中」、後者は稼働状況の
+    「停止疑い」と同じ ``ops.classify`` + ``ops.stall_seconds``)。HOLD は数えない
+    —— 意図して止めたもので、見に行く理由にならない。読めなかった側は ``None``。
+    """
     global _CACHE
     import time
 
@@ -273,9 +288,10 @@ async def stalled_count_cached(settings: Settings) -> int | None:
         if _CACHE is not None and mono - _CACHE[0] < _CACHE_SECONDS:
             return _CACHE[1]
         rows, _error = await read_loops(settings, now=datetime.now(UTC))
-        count = None if rows is None else sum(1 for r in rows if r.status == "stalled")
-        _CACHE = (time.monotonic(), count)
-        return count
+        stalled = None if rows is None else sum(1 for r in rows if r.status == "stalled")
+        counts = (await _ledger_total(settings), stalled)
+        _CACHE = (time.monotonic(), counts)
+        return counts
 
 
 @router.get("/dashboard/stops", response_class=HTMLResponse)
@@ -337,4 +353,4 @@ async def stops_ack(
     )
 
 
-__all__ = ["router", "collect", "stalled_count_cached", "NOT_A_STOP_NOTE"]
+__all__ = ["router", "collect", "badge_counts_cached", "NOT_A_STOP_NOTE"]

@@ -114,17 +114,24 @@ a { color: var(--accent); }
     min-height: 100vh;
 }
 
+/* 背景と境界線は rail (グリッドの 1 列目。ページの高さまで伸びる) が持ち、
+   中身の .sidebar は画面の高さで止まる。長いページでも列が途切れない。 */
+.sidebar-rail {
+    background: var(--surface);
+    border-right: 1px solid var(--border);
+}
+
 .sidebar {
     position: sticky;
     top: 0;
     height: 100vh;
+    height: 100dvh;
     overflow-y: auto;
+    overscroll-behavior: contain;
     display: flex;
     flex-direction: column;
     gap: 4px;
     padding: 16px 12px;
-    background: var(--surface);
-    border-right: 1px solid var(--border);
 }
 
 .sidebar-brand {
@@ -855,16 +862,19 @@ textarea {
     /* サイドバーは上に積む: ロゴ・検索・リンクを横に流し、リンクは
        横スクロールで 1 行に収める (縦に 9 行積むと本文が画面外に出る)。 */
     .app { grid-template-columns: minmax(0, 1fr); }
+    .sidebar-rail {
+        border-right: 0;
+        border-bottom: 1px solid var(--border);
+    }
     .sidebar {
         position: static;
         height: auto;
+        overflow-y: visible;
         flex-direction: row;
         flex-wrap: wrap;
         align-items: center;
         gap: 8px;
         padding: 10px 12px;
-        border-right: 0;
-        border-bottom: 1px solid var(--border);
     }
     .sidebar-brand { padding: 0 4px; }
     .sidebar-search { margin: 0 0 0 auto; }
@@ -1488,12 +1498,30 @@ textarea {
 }
 .plain-list { list-style: none; display: flex; flex-direction: column; gap: 6px; font-size: 13px; }
 
+/* 「一覧に戻る」は縦に積まれる幅でだけ出す (横並びなら一覧は隣に見えている)。 */
+.detail-back { display: none; }
+.detail-title:focus { outline: none; }
+
 @media (max-width: 768px) {
     .inbox {
         grid-template-columns: minmax(0, 1fr);
         grid-template-areas: "toolbar" "list" "detail";
     }
-    .inbox-detail { position: static; }
+    .inbox-detail { position: static; scroll-margin-top: 12px; }
+    .inbox-row { scroll-margin-top: 12px; }
+    .detail-back {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        min-height: 40px;
+        margin: -8px 0 4px -4px;
+        padding: 0 8px 0 4px;
+        border-radius: var(--radius-sm, 8px);
+        color: var(--accent);
+        font-weight: 600;
+        text-decoration: none;
+    }
+    .detail-back:focus-visible { box-shadow: 0 0 0 3px var(--accent-ring); outline: none; }
     .inbox-filters, .inbox-filters select { width: 100%; }
     .stat-row { grid-template-columns: minmax(0, 1fr); }
     .detail-actions .btn { flex: 1 1 auto; }

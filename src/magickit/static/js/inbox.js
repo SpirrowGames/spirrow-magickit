@@ -13,6 +13,21 @@
 
     window.__inboxBusy = false;
 
+    // 一覧と詳細が縦に積まれる幅 (dashboard.css の inbox の media query と同じ値)。
+    var STACKED = "(max-width: 768px)";
+    // 行を押した直後の詳細の読み込みだけ、詳細の先頭へ送る。poll や
+    // 状態変更の読み直しで勝手に画面が動かないように、押したときだけ立てる。
+    var scrollToDetail = false;
+
+    function stacked() {
+        return !!(window.matchMedia && window.matchMedia(STACKED).matches);
+    }
+
+    function scrollTo(el) {
+        if (!el) return;
+        el.scrollIntoView({ block: "start", behavior: "smooth" });
+    }
+
     function state() { return document.getElementById("inbox-state"); }
 
     function field(name) {
@@ -83,7 +98,18 @@
             set("sel", key);
             markSelected(key);
             remember();
+            scrollToDetail = stacked();
             loadDetail(key);
+            return;
+        }
+        // 「一覧に戻る」: 選んでいた行へ戻る (無ければ一覧の先頭)。
+        var back = e.target.closest ? e.target.closest(".detail-back") : null;
+        if (back) {
+            e.preventDefault();
+            var selected = document.querySelector(".inbox-row.is-selected") ||
+                document.getElementById("inbox");
+            scrollTo(selected);
+            if (selected && selected.focus) selected.focus({ preventScroll: true });
         }
     });
 
@@ -93,6 +119,21 @@
             set(el.getAttribute("data-filter"), el.value);
             remember();
             window.__inboxBusy = false;
+
+    // 一覧と詳細が縦に積まれる幅 (dashboard.css の inbox の media query と同じ値)。
+    var STACKED = "(max-width: 768px)";
+    // 行を押した直後の詳細の読み込みだけ、詳細の先頭へ送る。poll や
+    // 状態変更の読み直しで勝手に画面が動かないように、押したときだけ立てる。
+    var scrollToDetail = false;
+
+    function stacked() {
+        return !!(window.matchMedia && window.matchMedia(STACKED).matches);
+    }
+
+    function scrollTo(el) {
+        if (!el) return;
+        el.scrollIntoView({ block: "start", behavior: "smooth" });
+    }
             refreshList();
         }
         if (el && el.closest && el.closest("#inbox-decide-form")) updateSubmit();
@@ -112,6 +153,21 @@
     document.addEventListener("focusout", function (e) {
         if (e.target && e.target.matches && e.target.matches("select[data-filter]")) {
             window.__inboxBusy = false;
+
+    // 一覧と詳細が縦に積まれる幅 (dashboard.css の inbox の media query と同じ値)。
+    var STACKED = "(max-width: 768px)";
+    // 行を押した直後の詳細の読み込みだけ、詳細の先頭へ送る。poll や
+    // 状態変更の読み直しで勝手に画面が動かないように、押したときだけ立てる。
+    var scrollToDetail = false;
+
+    function stacked() {
+        return !!(window.matchMedia && window.matchMedia(STACKED).matches);
+    }
+
+    function scrollTo(el) {
+        if (!el) return;
+        el.scrollIntoView({ block: "start", behavior: "smooth" });
+    }
         }
     });
 
@@ -148,6 +204,12 @@
         if (!target) return;
         if (target.id === "inbox-detail") {
             updateSubmit();
+            if (scrollToDetail) {
+                scrollToDetail = false;
+                scrollTo(target);
+                var title = document.getElementById("inbox-detail-title");
+                if (title) title.focus({ preventScroll: true });
+            }
             return;
         }
         if (target.id !== "inbox") return;
