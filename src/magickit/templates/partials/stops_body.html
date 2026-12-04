@@ -1,0 +1,144 @@
+{% from "partials/icons.html" import icon, empty %}
+{#
+  停止ページの中身 (poll と「確認済み」の POST の両方がこれを描く)。
+
+  空欄を 0 に見せない: 読めなければ「読めません」、一度も受信していなければ
+  そう書く。報告が途絶えた送り元は赤 ——— 板は別の機械で動いているので、
+  host ごと止まったことはそれでしか見えない。
+#}
+{% if flash_error %}
+<div class="alert alert-error" role="alert">{{ flash_error }}</div>
+{% endif %}
+{% for notice in notices %}
+<div class="alert alert-warn">{{ notice }}</div>
+{% endfor %}
+
+<div class="stat-row">
+    <div class="stat">
+        <p class="stat-label">停止中</p>
+        <p class="stat-value">{% if stops_total is none %}—{% else %}{{ stops_total }}{% endif %}</p>
+        <p class="stat-sub">stall ledger の件数</p>
+    </div>
+    <div class="stat{% if stalled_count %} stat-warn{% endif %}">
+        <p class="stat-label">動きのないループ</p>
+        <p class="stat-value">{% if stalled_count is none %}—{% else %}{{ stalled_count }}{% endif %}</p>
+        <p class="stat-sub">{{ stall_minutes }} 分以上{% if held_count %}・ほかに HOLD {{ held_count }}{% endif %}</p>
+    </div>
+    <div class="stat{% if sources and sources_live < sources | length %} stat-bad{% endif %}">
+        <p class="stat-label">送り元</p>
+        <p class="stat-value">{% if sources %}{{ sources_live }} / {{ sources | length }}{% else %}—{% endif %}</p>
+        <p class="stat-sub">{% if sources %}受信中{% else %}報告をまだ受け取っていません{% endif %}</p>
+    </div>
+</div>
+
+<section class="section">
+    <h2 class="section-title">送り元</h2>
+    {% if stops_error %}
+    <p class="alert alert-warn">停止の一覧を読めません（{{ stops_error }}）</p>
+    {% elif not sources %}
+    <p class="muted">{{ never_reported }}</p>
+    {% else %}
+    <div class="source-grid">
+        {% for s in sources %}
+        <div class="source-card{% if s.stale %} is-stale{% endif %}" data-host="{{ s.host }}">
+            <p class="source-head">
+                <span class="status-dot {% if s.stale %}dot-bad{% else %}dot-ok{% endif %}" aria-hidden="true"></span>
+                <code class="source-name">{{ s.host }}</code>
+                <span class="visually-hidden">{% if s.stale %}報告が途絶えています{% else %}受信中{% endif %}</span>
+            </p>
+            <p class="source-role">{{ s.role }}</p>
+            <p class="source-meta">停止 {{ s.stop_count }} 件・最後の報告 <span title="{{ s.received_at | jst }}">{{ s.last_report }}</span></p>
+        </div>
+        {% endfor %}
+    </div>
+    {% for h in hosts if h.stale %}
+    <div class="alert alert-error" role="alert">{{ icon("alert", 16) }} {{ h.stale_banner }}（最終受信 {{ h.received_at | jst }}）</div>
+    {% endfor %}
+    {% endif %}
+</section>
+
+<section class="section">
+    <h2 class="section-title">止まっているもの <span class="count">{% if stops_total is not none %}{{ stops_total }}{% endif %}</span></h2>
+    {% if stops_error %}
+    <p class="alert alert-warn">停止の一覧を読めません（{{ stops_error }}）</p>
+    {% elif not hosts %}
+    <p class="muted">{{ never_reported }}</p>
+    {% elif not stops_total %}
+    {{ empty("いま止まっているものはありません") }}
+    {% else %}
+    <div class="table-wrap">
+        <table class="table stops-table">
+            <thead>
+                <tr><th scope="col">対象</th><th scope="col">理由</th><th scope="col">止まってから</th><th scope="col">次</th><th scope="col">送り元</th></tr>
+            </thead>
+            <tbody>
+                {% for h in hosts %}{% for g in h.groups %}{% for row in g.rows %}
+                <tr data-unit="{{ row.unit }}">
+                    <td>
+                        {% if row.kind_label %}<span class="badge">{{ row.kind_label }}</span>{% endif %}
+                        {% if row.href %}<a href="{{ row.href }}" title="{{ row.unit }}"{% if row.external %} target="_blank" rel="noopener noreferrer"{% endif %}>{{ row.label }}</a>{% else %}<span title="{{ row.unit }}">{{ row.label }}</span>{% endif %}
+                    </td>
+                    <td>{% if g.reason %}{{ g.reason }}{% else %}<span class="muted">（記載なし）</span>{% endif %}</td>
+                    <td class="nowrap" title="{{ row.since_raw or '' }}">{{ row.age }}</td>
+                    <td>{% if row.next_action %}{{ row.next_action }}{% elif row.next %}{{ row.next }}{% else %}<span class="muted">—</span>{% endif %}</td>
+                    <td><code>{{ h.host }}</code></td>
+                </tr>
+                {% endfor %}{% endfor %}{% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% endif %}
+
+    {% for h in hosts if h.blind %}
+    <h3 class="subsection-title">監視の入力を読めていません（{{ h.host }}）</h3>
+    <ul class="plain-list">
+        {% for b in h.blind %}
+        <li><code>{{ b.source }}</code> <span class="muted">{{ b.outcome }}</span>{% if b.since %} <span class="muted">{{ b.since | ago }}から</span>{% endif %}{% if b.next_action %}<br>次の一手: {{ b.next_action }}{% endif %}</li>
+        {% endfor %}
+    </ul>
+    {% endfor %}
+</section>
+
+<section class="section">
+    <h2 class="section-title">動きのないループ <span class="count">{% if stalled_count is not none %}{{ stalled_count }}{% endif %}</span>
+        <span class="section-note">{{ not_a_stop_note }}</span></h2>
+    {% if loops_error %}
+    <p class="alert alert-warn">ループの状態を読めません（{{ loops_error }}）。動いているとも止まっているとも言えません。</p>
+    {% elif not loops %}
+    {{ empty("いま動きのないループはありません") }}
+    {% else %}
+    <div class="table-wrap">
+        <table class="table loops-table">
+            <thead>
+                <tr><th scope="col">プロジェクト</th><th scope="col">動きなしの時間</th><th scope="col">状態</th><th scope="col">補足</th><th scope="col">操作</th></tr>
+            </thead>
+            <tbody>
+                {% for lp in loops %}
+                <tr class="{% if lp.long %}is-long{% endif %}{% if lp.acked %} is-acked{% endif %}" data-project="{{ lp.project }}">
+                    <td><strong>{{ lp.project }}</strong></td>
+                    <td class="nowrap">{{ lp.idle_text }}{% if lp.long %} <span class="badge badge-warn">{{ long_hours }} 時間以上</span>{% endif %}</td>
+                    <td><span class="badge {% if lp.status == 'stalled' %}badge-warn{% else %}badge-neutral{% endif %}">{{ lp.status_label }}</span></td>
+                    <td>{{ lp.note }}{% if lp.acked %}<span class="acked">確認済み {{ lp.acked_at | jst }}{% if lp.acked_by %}（{{ lp.acked_by }}）{% endif %}</span>{% endif %}</td>
+                    <td class="nowrap">
+                        <a class="btn btn-sm" href="{{ lp.threads_href }}">スレッドを開く</a>
+                        {% if lp.acked %}
+                        <button type="button" class="btn btn-sm"
+                                hx-post="/dashboard/stops/_ack"
+                                hx-vals='{"project": {{ lp.project | tojson }}, "fingerprint": {{ lp.fingerprint | tojson }}, "undo": "1"}'
+                                hx-target="#stops" hx-swap="innerHTML">確認を外す</button>
+                        {% else %}
+                        <button type="button" class="btn btn-sm"
+                                hx-post="/dashboard/stops/_ack"
+                                hx-vals='{"project": {{ lp.project | tojson }}, "fingerprint": {{ lp.fingerprint | tojson }}}'
+                                hx-target="#stops" hx-swap="innerHTML">確認済み</button>
+                        {% endif %}
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% endif %}
+</section>
+
+<p class="muted page-foot">{{ checked_at | jst }} 時点。「確認済み」は自分用の付箋で、ループは動かしません。一度動いてまた止まると外れます。</p>

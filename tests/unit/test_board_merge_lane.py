@@ -162,10 +162,7 @@ async def _collect(adapter, settings):
 
 
 def _merge_cards(context):
-    return [
-        c for column in context["columns"].values()
-        for c in column if c.kind == "merge"
-    ]
+    return [c for c in context["items"] if c.kind == "merge"]
 
 
 # --- state classifier ------------------------------------------------------

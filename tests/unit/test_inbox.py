@@ -1,0 +1,483 @@
+"""The やること inbox (``/dashboard/decisions``) after the 2026-12 redesign.
+
+What the inbox claims, and what is pinned here:
+
+- **Only what waits on a person.** 判断 / 人手タスク / merge 待ち. A loop that
+  stopped moving is not a person's decision and lives on the 停止 page.
+- **Tabs and filters cut one list.** 未対応 / 対応中 / 保留 / 完了 by state,
+  then type and project. Counts are taken after the *other* axis' filter, so a
+  number and the list behind it never disagree.
+- **The detail only shows what the material says.** Options, 推奨 and the
+  question come from a fresh material; nothing is guessed when there is none.
+- **「裁定を投稿」 cannot be pressed before an option is chosen.** The button is
+  rendered disabled; ``inbox.js`` enables it on a checked option (or, for an
+  item with no options, on a non-empty 補足).
+- The post goes through the decision page's own route (``_decision_form=1``)
+  and comes back to the inbox only through ``_return_to`` = the inbox URL.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from unittest.mock import patch
+
+import httpx
+import pytest
+
+from magickit.core import board_lanes
+from magickit.core.board_lanes import BoardLaneStore
+from magickit.main import create_app
+from magickit.mcp.tools import chatroom as chatroom_tools
+from magickit.web import board, chatroom_writes, decisions, nav, stops_view
+from tests.unit.test_board import (
+    NOW,
+    _adapter,
+    _ago,
+    _collect,
+    _FrozenClock,
+    _no_deploys,
+    _put_material,
+    _settings,
+    _summary,
+    _thread,
+)
+
+STATIC = Path(board.__file__).resolve().parent.parent / "static"
+
+
+@pytest.fixture(autouse=True)
+def _one_clock(monkeypatch):
+    monkeypatch.setattr(board, "datetime", _FrozenClock)
+    monkeypatch.setattr(board_lanes, "datetime", _FrozenClock)
+    board._forget_cache()
+    stops_view._CACHE = None
+    yield
+    board._forget_cache()
+
+
+OPTIONS = [
+    {"id": "A", "label": "今のまま進める", "gain": "速い", "loss": "後で直す"},
+    {"id": "B", "label": "設計を見直す", "gain": "きれい", "loss": "2 日遅れる"},
+]
+
+
+async def _seed(temp_db_path, isolated_material_store, **kw):
+    """The board reads the db_path store; the detail reads the decision page's
+    store (patched per test by conftest). Seed both with the same material."""
+    await _put_material(temp_db_path, **kw)
+    store = isolated_material_store()
+    await store.put_material(
+        project=kw.get("project", "p"),
+        thread_id=kw.get("thread_id", "T-1"),
+        head_msg_id=kw.get("head", "msg-9"),
+        signature=None,
+        question=kw.get("question", "どちらにしますか"),
+        stop_reason=None,
+        parked_lane=kw.get("parked_lane"),
+        operator_task=kw.get("operator_task"),
+        protocol_violation=None,
+        options=kw.get("options"),
+        recommendation=kw.get("recommendation"),
+        recommendation_reason=None,
+        unknowns=None,
+    )
+
+
+# --- the list: what is in it ------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_stalled_loop_never_reaches_the_inbox(temp_db_path, monkeypatch):
+    _no_deploys(monkeypatch)
+    await _put_material(temp_db_path)
+    adapter = _adapter(
+        summaries={"items": [_summary("p", last_activity_at=_ago(600))]},
+        threads={"p": [_thread()]},
+        control={
+            "desired_state": "run", "configured": True,
+            "observed_state": "run", "observed_at": _ago(600),
+        },
+    )
+
+    context = await _collect(adapter, _settings(temp_db_path))
+
+    assert [c.inbox_type for c in context["items"]] == ["decision"]
+    assert [r.status for r in context["loop_rows"]] == ["stalled"]
+
+
+def test_every_card_kind_has_a_place_or_is_explicitly_excluded():
+    assert board.inbox_type_of("decision", "decision") == "decision"
+    assert board.inbox_type_of("decision", None) == "decision"
+    assert board.inbox_type_of("deploy", None) == "decision"
+    assert board.inbox_type_of("decision", "operator_work") == "human_task"
+    assert board.inbox_type_of("decision", "misroute") == "human_task"
+    assert board.inbox_type_of("summon", None) == "human_task"
+    assert board.inbox_type_of("decision", "merge_wait") == "merge_wait"
+    assert board.inbox_type_of("merge", None) == "merge_wait"
+    assert board.inbox_type_of("loop", None) is None
+
+
+def test_merge_wait_is_a_known_lane_but_a_violation_still_wins():
+    assert board._decision_ask({"parked_lane": "merge_wait"}) == ("merge_wait", "")
+    assert board._decision_ask(
+        {"parked_lane": "merge_wait", "protocol_violation": True}
+    )[0] == "decision"
+
+
+# --- tabs and filters --------------------------------------------------------
+
+
+def _card(key, *, lane="new", ask=None, kind="decision", project="p"):
+    card = board.Card(key=key, kind=kind, title=key, href="#", ask=ask, project=project)
+    card.lane = lane
+    return card
+
+
+def _done(key, *, kind="decision", project="p"):
+    return board.DoneCard(
+        key=key, kind=kind, title=key, href="#", last_seen_at=None,
+        reason="r", project=project,
+    )
+
+
+CONTEXT = {
+    "items": [
+        _card("d1"),
+        _card("d2", project="q"),
+        _card("w1", ask="operator_work"),
+        _card("m1", ask="merge_wait", lane="doing"),
+        _card("x1", ask="decision", lane="parked", project="q"),
+    ],
+    "done": [_done("old1"), _done("old2", kind="merge", project="q")],
+}
+
+
+def test_the_new_tab_is_the_default_and_counts_every_tab():
+    view = board.inbox_view(CONTEXT)
+
+    assert view["tab"] == "new"
+    assert [r.key for r in view["rows"]] == ["d1", "d2", "w1"]
+    assert view["tab_counts"] == {"new": 3, "doing": 1, "parked": 1, "done": 2}
+
+
+def test_a_type_filter_narrows_the_rows_and_the_tab_counts():
+    view = board.inbox_view(CONTEXT, type_="human_task")
+
+    assert [r.key for r in view["rows"]] == ["w1"]
+    assert view["tab_counts"] == {"new": 1, "doing": 0, "parked": 0, "done": 0}
+    # The type options count the current tab, before the type filter.
+    assert view["type_counts"] == {"decision": 2, "human_task": 1, "merge_wait": 0}
+
+
+def test_a_project_filter_narrows_rows_tabs_and_types():
+    view = board.inbox_view(CONTEXT, project="q")
+
+    assert [r.key for r in view["rows"]] == ["d2"]
+    assert view["tab_counts"] == {"new": 1, "doing": 0, "parked": 1, "done": 1}
+    assert view["projects"] == ["p", "q"]
+
+
+def test_the_done_tab_lists_done_items_by_type():
+    view = board.inbox_view(CONTEXT, tab="done", type_="merge_wait")
+
+    assert [r.key for r in view["rows"]] == ["old2"]
+
+
+def test_unknown_values_fall_back_instead_of_emptying_the_list():
+    view = board.inbox_view(CONTEXT, tab="archive", type_="bogus", project="nope")
+
+    assert (view["tab"], view["type"], view["project"]) == ("new", "", "")
+    assert len(view["rows"]) == 3
+
+
+@pytest.mark.asyncio
+async def test_the_list_route_reads_tab_and_filters_from_the_query(temp_db_path, monkeypatch):
+    _no_deploys(monkeypatch)
+    await _put_material(temp_db_path)
+    await BoardLaneStore(db_path=temp_db_path).set_lane(
+        item_key="decision:p:T-1", lane="parked", fingerprint="msg-9", actor="t"
+    )
+    adapter = _adapter(threads={"p": [_thread()]})
+    settings = _settings(temp_db_path)
+
+    with patch.object(board, "get_settings", return_value=settings), \
+         patch.object(board, "ChatroomAdapter", return_value=adapter):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=create_app()), base_url="http://test"
+        ) as client:
+            new = (await client.get("/dashboard/decisions/_board")).text
+            parked = (await client.get("/dashboard/decisions/_board?tab=parked")).text
+
+    assert "いま未対応のものはありません" in new
+    assert 'class="empty-ok"' in new
+    assert 'data-key="decision:p:T-1"' in parked
+    assert 'class="inbox-tab is-active"' in parked and 'data-tab="parked"' in parked
+
+
+# --- the detail ----------------------------------------------------------------
+
+
+async def _detail(temp_db_path, key="decision:p:T-1", *, adapter=None, messages=None):
+    settings = _settings(temp_db_path)
+    adapter = adapter or _adapter(threads={"p": [_thread()]}, messages=messages)
+    thread_payload = {
+        "thread": _thread(),
+        "messages": messages
+        or [{"msg_id": "msg-9", "author": "Bohr", "type": "report",
+             "content": "どちらにしますか\n\nNEXT: human"}],
+    }
+    detail_adapter = _adapter(threads={"p": [_thread()]})
+    detail_adapter.get_thread.side_effect = None
+    detail_adapter.get_thread.return_value = thread_payload
+
+    async def _found(name, **_):
+        return chatroom_tools._IdentityLookup(
+            unavailable_reason=None, found=True, allowed_roles=()
+        )
+
+    with patch.object(board, "get_settings", return_value=settings), \
+         patch.object(board, "ChatroomAdapter", return_value=adapter), \
+         patch.object(chatroom_tools, "_adapter", return_value=detail_adapter), \
+         patch.object(decisions, "_resolve_identity", side_effect=_found):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=create_app()), base_url="http://test"
+        ) as client:
+            return (await client.get(f"/dashboard/decisions/_item?key={key}")).text
+
+
+@pytest.mark.asyncio
+async def test_the_detail_shows_options_with_the_recommendation_badge(
+    temp_db_path, monkeypatch, isolated_material_store
+):
+    _no_deploys(monkeypatch)
+    await _seed(
+        temp_db_path, isolated_material_store, options=OPTIONS, recommendation="B"
+    )
+
+    html = await _detail(temp_db_path)
+
+    assert "聞かれていること" in html and "どちらにしますか" in html
+    assert html.count('name="content"') == 2
+    assert html.count(">推奨<") == 1
+    assert html.index("設計を見直す") < html.index(">推奨<")  # 推奨は B に付く
+    assert 'value="A: 今のまま進める"' in html
+    # 同じ投稿経路 (判断ページの opt-in) を通る。
+    assert 'action="/ui/projects/p/threads/T-1/messages"' in html
+    assert 'name="_decision_form" value="1"' in html
+    assert 'name="_return_to" value="/dashboard/decisions"' in html
+    assert "<code>T-1</code>" in html and "<code>msg-9</code>" in html
+
+
+@pytest.mark.asyncio
+async def test_the_post_button_starts_disabled_until_an_option_is_chosen(
+    temp_db_path, monkeypatch, isolated_material_store
+):
+    _no_deploys(monkeypatch)
+    await _seed(temp_db_path, isolated_material_store, options=OPTIONS)
+
+    html = await _detail(temp_db_path)
+
+    assert 'id="inbox-submit" disabled>裁定を投稿<' in html
+    assert 'data-has-choices="true"' in html
+    # No option is pre-checked: the person has to choose.
+    assert "checked" not in html.split('class="choice-group"')[1].split("</fieldset>")[0]
+    js = (STATIC / "js" / "inbox.js").read_text(encoding="utf-8")
+    assert "input[name='content']:checked" in js
+    assert "button.disabled = !ok" in js
+
+
+@pytest.mark.asyncio
+async def test_without_options_nothing_is_guessed_and_the_note_is_required(
+    temp_db_path, monkeypatch, isolated_material_store
+):
+    _no_deploys(monkeypatch)
+    await _seed(temp_db_path, isolated_material_store, options=None)
+
+    html = await _detail(temp_db_path)
+
+    assert 'class="choice-group"' not in html
+    assert ">推奨<" not in html
+    assert 'data-has-choices="false"' in html
+    assert f'name="content" value="{decisions._FREEFORM_ONLY_VALUE}"' in html
+    assert "補足を書くと投稿できます" in html
+
+
+@pytest.mark.asyncio
+async def test_a_stale_material_lends_nothing_to_the_detail(
+    temp_db_path, monkeypatch, isolated_material_store
+):
+    """The board card is fresh at msg-9; the detail re-reads and finds msg-12."""
+    _no_deploys(monkeypatch)
+    await _seed(temp_db_path, isolated_material_store, options=OPTIONS, recommendation="A")
+    moved = [
+        {"msg_id": "msg-12", "author": "Bohr", "type": "report", "content": "x\n\nNEXT: human"}
+    ]
+    settings = _settings(temp_db_path)
+    with patch.object(board, "ChatroomAdapter",
+                      return_value=_adapter(threads={"p": [_thread()]})):
+        context = await board.collect(settings, now=NOW)
+    (card,) = context["items"]
+    detail_adapter = _adapter()
+    detail_adapter.get_thread.side_effect = None
+    detail_adapter.get_thread.return_value = {
+        "thread": _thread(last_msg_id="msg-12"), "messages": moved,
+    }
+    with patch.object(chatroom_tools, "_adapter", return_value=detail_adapter), \
+         patch.object(decisions, "_resolve_identity",
+                      side_effect=lambda *a, **k: chatroom_tools._IdentityLookup(
+                          unavailable_reason=None, found=True, allowed_roles=())):
+        d = await board.build_item_detail(card, settings=settings)
+
+    assert d["choices"] == [] and d["question"] == "" and d["recommendation"] is None
+    assert d["msg_id"] == "msg-12"
+
+
+@pytest.mark.asyncio
+async def test_should_it_have_been_asked_uses_the_existing_label_wire(
+    temp_db_path, monkeypatch, isolated_material_store
+):
+    _no_deploys(monkeypatch)
+    await _seed(temp_db_path, isolated_material_store, options=OPTIONS)
+
+    html = await _detail(temp_db_path)
+
+    assert "人に聞くべき判断だった？" in html
+    assert 'name="_esc_target" value="msg-9"' in html
+    assert 'name="_esc_label" value="should_ask"' in html
+    assert 'name="_esc_label" value="should_not_ask"' in html
+
+
+@pytest.mark.asyncio
+async def test_a_done_item_shows_why_it_left(temp_db_path, monkeypatch):
+    _no_deploys(monkeypatch)
+    await BoardLaneStore(db_path=temp_db_path).touch_seen(
+        [board_lanes.SeenItem(
+            item_key="decision:p:T-7", kind="decision", title="終わった件",
+            project="p", thread_id="T-7", href="/dashboard/decisions/p/T-7",
+        )]
+    )
+
+    html = await _detail(temp_db_path, key="decision:p:T-7")
+
+    assert "やることから外れた理由" in html
+    assert "裁定を投稿" not in html
+    assert "hx-post" not in html
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_key_says_it_is_not_in_the_list(temp_db_path, monkeypatch):
+    _no_deploys(monkeypatch)
+    html = await _detail(temp_db_path, key="decision:p:nope")
+
+    assert "いまの一覧にありません" in html
+
+
+# --- return to the inbox after posting -------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        ("/dashboard/decisions", "/dashboard/decisions"),
+        (
+            "/dashboard/decisions?tab=doing&type=decision",
+            "/dashboard/decisions?tab=doing&type=decision",
+        ),
+        ("", None),
+        (None, None),
+        ("https://evil.example/dashboard/decisions", None),
+        ("//evil.example/dashboard/decisions", None),
+        ("/dashboard/decisions/p/T-1", None),
+        ("/ui/projects/p", None),
+        ("/dashboard/decisions?x=\r\nSet-Cookie: a=b", None),
+        ("/dashboard/decisions?x=" + chr(92) + "evil", None),
+    ],
+)
+def test_return_to_only_accepts_the_inbox(value, expected):
+    assert chatroom_writes._safe_return_to(value) == expected
+
+
+# --- the sidebar counts ------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_the_sidebar_counts_unhandled_items_and_stalled_loops(temp_db_path, monkeypatch):
+    _no_deploys(monkeypatch)
+    await _put_material(temp_db_path)
+    adapter = _adapter(
+        summaries={"items": [_summary("p"), _summary("s", last_activity_at=_ago(600))]},
+        threads={"p": [_thread()]},
+    )
+
+    async def _control(*, project):
+        idle = 600 if project == "s" else 1
+        return {"desired_state": "run", "configured": True,
+                "observed_state": "run", "observed_at": _ago(idle)}
+
+    adapter.get_loop_control.side_effect = _control
+    settings = _settings(temp_db_path)
+    monkeypatch.setattr(stops_view, "datetime", _FrozenClock)
+
+    with patch.object(nav, "get_settings", return_value=settings), \
+         patch.object(board, "ChatroomAdapter", return_value=adapter), \
+         patch.object(stops_view, "ChatroomAdapter", return_value=adapter):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=create_app()), base_url="http://test"
+        ) as client:
+            html = (await client.get("/dashboard/_nav_counts")).text
+
+    assert 'id="nav-count-todo" aria-label="未対応の件数" hx-swap-oob="true">1<' in html
+    assert 'id="nav-count-stops" aria-label="動きのないループの件数" hx-swap-oob="true">1<' in html
+
+
+# --- the shell on every page -----------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path, active",
+    [
+        ("/dashboard/decisions", "やること"),
+        ("/dashboard/stops", "停止"),
+        ("/dashboard/prs", "PR"),
+        ("/dashboard", "稼働状況"),
+    ],
+)
+async def test_every_page_has_the_sidebar_with_the_current_page_marked(
+    temp_db_path, monkeypatch, path, active
+):
+    _no_deploys(monkeypatch)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=create_app()), base_url="http://test"
+    ) as client:
+        html = (await client.get(path)).text
+
+    assert 'class="sidebar"' in html
+    assert html.count('aria-current="page"') == 1
+    current = html.split('aria-current="page"')[1].split("</a>")[0]
+    assert f"<span>{active}</span>" in current
+    for label in ("稼働状況", "やること", "停止", "PR", "Chatroom", "Deploys", "Projects", "Tasks"):
+        assert f"<span>{label}</span>" in html
+    assert "検索・移動" in html and "Ctrl K" in html
+    assert 'hx-get="/dashboard/_nav_counts"' in html
+    assert "に更新" in html
+
+
+def test_the_narrow_layout_stacks_the_sidebar_and_scrolls_tables():
+    css = (STATIC / "css" / "dashboard.css").read_text(encoding="utf-8")
+    narrow = css[css.index("サイドバーは上に積む"):]
+    assert ".app { grid-template-columns: minmax(0, 1fr); }" in narrow
+    wrap = css[css.index(".table-wrap {"):]
+    assert "overflow-x: auto;" in wrap.split("}")[0]
+
+
+def test_no_emoji_in_the_new_templates():
+    templates_dir = STATIC.parent / "templates"
+    for name in (
+        "base.html", "board.html", "stops.html",
+        "partials/inbox_list.html", "partials/inbox_detail.html",
+        "partials/stops_body.html", "partials/icons.html", "partials/nav_counts.html",
+    ):
+        text = (templates_dir / name).read_text(encoding="utf-8")
+        assert not any(0x1F300 <= ord(ch) <= 0x1FAFF or 0x2600 <= ord(ch) <= 0x27BF
+                       for ch in text), name

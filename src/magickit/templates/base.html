@@ -1,54 +1,99 @@
-<!DOCTYPE html>
-<html lang="en">
+{% from "partials/icons.html" import icon %}<!DOCTYPE html>
+<html lang="ja">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>{% block title %}Magickit Dashboard{% endblock %}</title>
+    <title>{% block title %}Magickit{% endblock %}</title>
 
     <!-- HTMX for dynamic updates. Self-hosted, not from a CDN: the dashboard
          is read from closed networks whose egress allowlist rejects unpkg,
          and every panel on the page arrives via hx-get -- so a blocked HTMX
-         leaves the page rendered but permanently stuck on "確認中...". -->
+         leaves the page rendered but permanently stuck on "確認中...".
+         Fonts follow the same rule (static/fonts, no Google Fonts link). -->
     <script src="/static/js/htmx.min.js"></script>
 
-    <!-- Custom styles -->
     <link rel="stylesheet" href="/static/css/dashboard.css">
 
     {% block head %}{% endblock %}
 </head>
 <body>
-    <nav class="navbar">
-        <div class="nav-brand">
-            <a href="/dashboard">Magickit</a>
-        </div>
-        <div class="nav-links">
-            <a href="/dashboard" class="{% if active_page == 'ops' %}active{% endif %}">稼働状況</a>
-            <a href="/dashboard/decisions" class="{% if active_page == 'board' %}active{% endif %}">やること</a>
-            <a href="/dashboard/prs" class="{% if active_page == 'prs' %}active{% endif %}">PR</a>
-            <a href="/ui/">Chatroom</a>
-            <a href="/dashboard/projects" class="{% if active_page == 'projects' %}active{% endif %}">Projects</a>
-            <a href="/dashboard/tasks" class="{% if active_page == 'tasks' %}active{% endif %}">Tasks</a>
-            <a href="/dashboard/deploys" class="{% if active_page == 'deploys' %}active{% endif %}">Deploys</a>
-        </div>
-        <div class="nav-user">
+<div class="app">
+    {#
+      サイドバー。運用 / 開発の流れ / 台帳 の 3 段。件数バッジは
+      /dashboard/_nav_counts が hx-swap-oob で 2 か所に入れる
+      (やること = 未対応、停止 = 動きのないループ)。読めなければ空のまま。
+    #}
+    <aside class="sidebar" aria-label="サイドバー">
+        <a class="sidebar-brand" href="/dashboard">Magickit</a>
+
+        <button type="button" class="sidebar-search" aria-label="検索・移動（Ctrl K）" title="準備中">
+            {{ icon("search", 16) }}
+            <span>検索・移動</span>
+            <kbd>Ctrl K</kbd>
+        </button>
+
+        <nav class="sidebar-nav" aria-label="ページ">
+            <p class="sidebar-group">運用</p>
+            <a href="/dashboard" class="sidebar-link{% if active_page == 'ops' %} is-active{% endif %}"{% if active_page == 'ops' %} aria-current="page"{% endif %}>
+                {{ icon("activity") }}<span>稼働状況</span>
+            </a>
+            <a href="/dashboard/decisions" class="sidebar-link{% if active_page == 'board' %} is-active{% endif %}"{% if active_page == 'board' %} aria-current="page"{% endif %}>
+                {{ icon("inbox") }}<span>やること</span>
+                <span class="sidebar-badge" id="nav-count-todo" aria-label="未対応の件数"></span>
+            </a>
+            <a href="/dashboard/stops" class="sidebar-link{% if active_page == 'stops' %} is-active{% endif %}"{% if active_page == 'stops' %} aria-current="page"{% endif %}>
+                {{ icon("pause") }}<span>停止</span>
+                <span class="sidebar-badge sidebar-badge-warn" id="nav-count-stops" aria-label="動きのないループの件数"></span>
+            </a>
+
+            <hr class="sidebar-rule">
+            <p class="sidebar-group">開発の流れ</p>
+            <a href="/dashboard/prs" class="sidebar-link{% if active_page == 'prs' %} is-active{% endif %}"{% if active_page == 'prs' %} aria-current="page"{% endif %}>
+                {{ icon("pr") }}<span>PR</span>
+            </a>
+            <a href="/ui/" class="sidebar-link">
+                {{ icon("chat") }}<span>Chatroom</span>
+            </a>
+            <a href="/dashboard/deploys" class="sidebar-link{% if active_page == 'deploys' %} is-active{% endif %}"{% if active_page == 'deploys' %} aria-current="page"{% endif %}>
+                {{ icon("deploy") }}<span>Deploys</span>
+            </a>
+
+            <hr class="sidebar-rule">
+            <p class="sidebar-group">台帳</p>
+            <a href="/dashboard/projects" class="sidebar-link{% if active_page == 'projects' %} is-active{% endif %}"{% if active_page == 'projects' %} aria-current="page"{% endif %}>
+                {{ icon("folder") }}<span>Projects</span>
+            </a>
+            <a href="/dashboard/tasks" class="sidebar-link{% if active_page == 'tasks' %} is-active{% endif %}"{% if active_page == 'tasks' %} aria-current="page"{% endif %}>
+                {{ icon("list") }}<span>Tasks</span>
+            </a>
+        </nav>
+
+        <div class="sidebar-user">
             {% if user %}
-            <span class="user-name">{{ user.email }}</span>
+            <span class="sidebar-user-name">{{ icon("user", 16) }}<span>{{ user.email }}</span></span>
             <a href="/auth/logout" class="btn btn-sm">Logout</a>
             {% else %}
             <a href="/auth/login" class="btn btn-sm">Login</a>
             {% endif %}
         </div>
-    </nav>
 
-    <main class="container">
-        {% block content %}{% endblock %}
+        <div hidden
+             hx-get="/dashboard/_nav_counts"
+             hx-trigger="load, every 60s"
+             hx-swap="none"></div>
+    </aside>
+
+    <main class="main">
+        <div class="main-inner">
+            <div class="updated" aria-live="off">
+                <span class="updated-dot" aria-hidden="true"></span>
+                <span id="updated-at">{{ now_utc() | hm }}</span> に更新
+            </div>
+            {% block content %}{% endblock %}
+        </div>
     </main>
+</div>
 
-    <footer class="footer">
-        <p>Magickit v0.2.0 - Task Orchestration Platform</p>
-    </footer>
-
-    <!-- Custom scripts -->
     <script src="/static/js/dashboard.js"></script>
     {% block scripts %}{% endblock %}
 </body>

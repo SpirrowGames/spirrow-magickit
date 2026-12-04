@@ -14,9 +14,11 @@ from magickit.web.decision_summary import router as decision_summary_router
 from magickit.web.decisions import router as decisions_router
 from magickit.web.deploys import router as deploys_router
 from magickit.web.escalation_labels import router as escalation_labels_router
+from magickit.web.nav import router as nav_router
 from magickit.web.ops import router as ops_router
 from magickit.web.prs import router as prs_router
 from magickit.web.stops import router as stops_router
+from magickit.web.stops_view import router as stops_view_router
 
 __all__ = [
     "router",
@@ -30,5 +32,7 @@ __all__ = [
     "board_router",
     "prs_router",
     "stops_router",
+    "stops_view_router",
+    "nav_router",
     "close_client",
 ]

@@ -1,0 +1,102 @@
+{% from "partials/icons.html" import icon, empty %}
+{#
+  受信箱の一覧。poll でも、状態を変えた POST でも、この 1 ファイルが描かれる。
+
+  エラーは一覧を置き換えるのではなく一覧の *中* に出す: 失敗の表示で
+  差し替えると poll の trigger と操作がページから消え、やり直す手段が無くなる。
+
+  リンクはすべて実 URL (query) を持つ: JS が無くても、押せば同じ画面が
+  全体の再読み込みで開く。JS があれば inbox.js が横取りして部分更新する。
+#}
+{% set q_type = "&type=" ~ (type | urlencode) if type else "" %}
+{% set q_project = "&project=" ~ (project | urlencode) if project else "" %}
+
+<div class="inbox-toolbar">
+    <nav class="inbox-tabs" aria-label="状態">
+        {% for value, label in tabs %}
+        <a class="inbox-tab{% if value == tab %} is-active{% endif %}"
+           href="/dashboard/decisions?tab={{ value }}{{ q_type }}{{ q_project }}"
+           data-tab="{{ value }}"
+           {% if value == tab %}aria-current="page"{% endif %}>
+            {{ label }}{% if value == "done" %}（{{ done_days }}日）{% endif %}
+            <span class="inbox-tab-count">{{ tab_counts[value] }}</span>
+        </a>
+        {% endfor %}
+    </nav>
+
+    <form class="inbox-filters" method="get" action="/dashboard/decisions">
+        <input type="hidden" name="tab" value="{{ tab }}">
+        <label class="visually-hidden" for="inbox-filter-type">種類</label>
+        <select id="inbox-filter-type" name="type" data-filter="type">
+            <option value=""{% if not type %} selected{% endif %}>すべて（{{ type_total }}）</option>
+            {% for value, label in types %}
+            <option value="{{ value }}"{% if value == type %} selected{% endif %}>{{ label }}（{{ type_counts[value] }}）</option>
+            {% endfor %}
+        </select>
+        <label class="visually-hidden" for="inbox-filter-project">プロジェクト</label>
+        <select id="inbox-filter-project" name="project" data-filter="project">
+            <option value=""{% if not project %} selected{% endif %}>すべてのプロジェクト</option>
+            {% for name in projects %}
+            <option value="{{ name }}"{% if name == project %} selected{% endif %}>{{ name }}</option>
+            {% endfor %}
+        </select>
+        <noscript><button type="submit" class="btn btn-sm">絞り込む</button></noscript>
+    </form>
+</div>
+
+<div class="inbox-list">
+    {% if flash_error %}
+    <div class="alert alert-error" role="alert">{{ flash_error }}</div>
+    {% endif %}
+
+    {% for notice in notices %}
+    {#
+      「読めなかった」は 0 件ではない。判定できなかったものを黙って空で
+      出すと、片付いたのか読めなかったのか区別がつかない。
+    #}
+    <div class="alert alert-warn">{{ notice }}</div>
+    {% endfor %}
+
+    {% if tab == "done" and done_error %}
+    <div class="alert alert-warn">完了を読めませんでした（{{ done_error }}）</div>
+    {% endif %}
+
+    {% if rows %}
+    <ul class="inbox-rows" role="list">
+        {% for row in rows %}
+        <li>
+            <a class="inbox-row{% if row.key == selected %} is-selected{% endif %}"
+               href="/dashboard/decisions?tab={{ tab }}{{ q_type }}{{ q_project }}&sel={{ row.key | urlencode }}"
+               data-key="{{ row.key }}"
+               {% if row.key == selected %}aria-current="true"{% endif %}>
+                <span class="inbox-row-meta">
+                    <span class="type-badge type-{{ row.inbox_type }}">{{ row.inbox_label }}</span>
+                    {% if row.project %}<span class="inbox-row-project">{{ row.project }}</span>{% endif %}
+                    {% set ts = row.last_seen_at if tab == "done" else row.since %}
+                    {% if ts %}<span class="inbox-row-age" title="{{ ts | jst }}">{{ ts | ago }}</span>{% endif %}
+                </span>
+                <span class="inbox-row-title">{{ row.title }}</span>
+                {% if tab == "done" %}
+                <span class="inbox-row-sub">{{ row.reason }}</span>
+                {% elif row.note %}
+                <span class="inbox-row-sub" title="{{ row.note_full }}">{{ row.note }}</span>
+                {% elif row.subline %}
+                <span class="inbox-row-sub">{{ row.subline }}</span>
+                {% endif %}
+                {% if tab != "done" and row.changed %}
+                <span class="inbox-row-changed">置いたときから中身が変わっています</span>
+                {% endif %}
+            </a>
+        </li>
+        {% endfor %}
+    </ul>
+    {% else %}
+        {% if tab == "new" %}{{ empty("いま未対応のものはありません") }}
+        {% elif tab == "doing" %}{{ empty("いま対応中のものはありません") }}
+        {% elif tab == "parked" %}{{ empty("いま保留のものはありません") }}
+        {% else %}{{ empty("直近 " ~ done_days ~ " 日に完了したものはありません") }}
+        {% endif %}
+    {% endif %}
+
+    <p class="inbox-checked muted">{{ checked_at | jst }} 時点</p>
+</div>

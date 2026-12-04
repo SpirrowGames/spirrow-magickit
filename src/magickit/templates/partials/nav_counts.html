@@ -1,0 +1,8 @@
+{#
+  サイドバーの件数バッジ。hx-swap-oob で base.html の 2 つの span を置き換える。
+  読めなかった (None) ときと 0 件のときは何も出さない: バッジは「見に行く
+  ものがある」の合図で、0 を出すと全ページに常に数字が並んで読まれなくなる。
+  読めなかったことは各ページ自身が書く。
+#}
+<span class="sidebar-badge" id="nav-count-todo" aria-label="未対応の件数" hx-swap-oob="true">{% if todo %}{{ todo }}{% endif %}</span>
+<span class="sidebar-badge sidebar-badge-warn" id="nav-count-stops" aria-label="動きのないループの件数" hx-swap-oob="true">{% if stops %}{{ stops }}{% endif %}</span>
