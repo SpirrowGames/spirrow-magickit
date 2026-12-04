@@ -494,7 +494,7 @@ Thread spirrow-mindwire/T-unified-stop-watchdog。stall ledger (sg-tomtebo-01 �
   |---|---|---|
   | `schema` | int | `1` 固定 (`true` は不可) |
   | `generated_at` | str | ISO-8601 UTC、末尾 `Z` |
-  | `stale_after_seconds` | int | `>= 1` (`true` は不可)。この秒数を超えて次の報告が無ければページが赤くする |
+  | `stale_after_seconds` | int | `1..2**63-1` (SQLite INTEGER の上限。`true` は不可)。この秒数を超えて次の報告が無ければページが赤くする |
   | `stops` | list | 各行 `{unit, since, next, reason, next_action?}` |
   | `stops[].unit` | str | 空でない。kind prefix (`thread:` / `pr:` / `quarantine:` / `conductor:` …) は**検証しない** |
   | `stops[].since` | str | ISO-8601 UTC、末尾 `Z` (最後に動いた時刻) |
@@ -520,10 +520,10 @@ Thread spirrow-mindwire/T-unified-stop-watchdog。stall ledger (sg-tomtebo-01 �
   **magickit の時計** (送り手の `generated_at` ではない。途絶の判定はこちらで行う)。
   `previous_stop_count` は初回受信なら `null`
 - **GET は無い** (確認用の読み口を置かない。見るのはページ)
-- **既知の逸脱** (2026-12-05 実測): body が JSON として壊れている / 空のときは、受け口に届く前に
-  FastAPI が **422** (`{"detail": [...]}`、envelope ではない) を返す。上の約束 (400
-  `InvalidStopsPayload`) とずれており、spirrow-magickit/T-main-stops-and-stop-ledger-watch-defects
-  で直す予定。JSON の `null` / 配列は約束どおり 400
+- **body の読み方** (#138, `web/json_body.py`): handler が自分で読む ∴ body が無い / JSON の
+  `null` / 壊れた JSON (`NaN` 等の非 JSON 定数を含む) / JSON でない Content-Type も、すべて
+  400 `InvalidStopsPayload` (FastAPI の 422 は返さない)。JSON として読む Content-Type は
+  「ヘッダ無し」か `application/json` / `application/*+json`。人待ちの一覧の PUT も同じ
 
 #### ページ側
 
