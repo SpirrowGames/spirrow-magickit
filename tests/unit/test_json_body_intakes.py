@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 from typing import Any
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -35,6 +36,7 @@ from magickit.main import create_app
 from magickit.mcp.tools import chatroom as chatroom_tools
 from magickit.web import decisions as decisions_module
 from magickit.web import stops as stops_module
+from magickit.web import stops_view
 from magickit.web.json_body import SQLITE_INT_MAX
 from tests.unit.test_board import _adapter, _collect, _no_deploys, _settings
 
@@ -249,11 +251,17 @@ async def test_sqlite_max_flows_through_the_board_and_the_watcher(
         await _put(f"/v1/decisions/{PROJECT}/parked", json_body=_parked_body(SQLITE_INT_MAX))
     ).status_code == 200
 
-    context = await _collect(_adapter(), _settings(temp_db_path))
-    host = next(h for h in context["stops"]["hosts"] if h.host == HOST)
+    # 停止ページ (stall ledger の読み手) と受信箱 (parked index の読み手)。
+    # #139 で板の停止欄・人待ち欄はこの 2 つに移った。
+    settings = _settings(temp_db_path)
+    with patch.object(stops_view, "ChatroomAdapter", return_value=_adapter()):
+        page = await stops_view.collect(settings)
+    host = next(h for h in page["hosts"] if h.host == HOST)
     assert host.stale is False
-    project = next(p for p in context["parked"]["projects"] if p.project == PROJECT)
-    assert project.stale is False
+    assert [s.stale for s in page["sources"]] == [False]
+
+    context = await _collect(_adapter(), settings)
+    assert not any("同期が止まっています" in n for n in context["notices"])
 
     sent: list[str] = []
 
