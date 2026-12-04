@@ -98,6 +98,7 @@ import functools
 import math
 import re
 import time
+from datetime import datetime
 from typing import Annotated, Any, Literal
 from urllib.parse import quote
 
@@ -106,9 +107,12 @@ from fastapi.responses import HTMLResponse, JSONResponse
 
 from magickit.config import get_settings
 from magickit.core.decision_materials import DecisionMaterialStore
+from magickit.core.parked_index import ParkedIndexStore
 from magickit.mcp.tools import chatroom as chatroom_tools
 from magickit.utils.logging import get_logger
 from magickit.web.deps import templates
+from magickit.web.json_body import SQLITE_INT_MAX, is_stale_after_seconds, read_json_object
+from magickit.web.json_body import bad_request as _bad_request
 
 logger = get_logger(__name__)
 
@@ -1606,23 +1610,6 @@ async def decision_page(
 _COMPOSER_STATUS_OK = "ok"
 
 
-def _bad_request(error_type: str, error: str, **details: Any) -> JSONResponse:
-    """Return a Conclair-style error envelope as JSON (400).
-
-    The judgement page and MCP tools both talk in ``{error_type, error,
-    details}`` envelopes; mindwire's push is a callback from the loop,
-    which reads envelopes in the same shape. Same schema, one renderer.
-    """
-    return JSONResponse(
-        status_code=400,
-        content={
-            "error_type": error_type,
-            "error": error,
-            "details": details,
-        },
-    )
-
-
 @router.put("/v1/decisions/{project}/{thread_id}/material")
 async def put_decision_material(
     project: str,
@@ -1882,6 +1869,193 @@ async def get_decision_material(project: str, thread_id: str) -> JSONResponse:
     return JSONResponse(status_code=200, content=material)
 
 
+# --- 人待ち一覧 (parked index) の受け口 -------------------------------------
+#
+# T-board-parked-index-intake-and-human-wait-sections (Bohr msg-1820 / v2
+# msg-1822)。契約は spirrow-mindwire 側 T-human-parked-threads-do-not-reach-
+# the-todo-board の Bohr msg-10170 r2、送り手は spirrow-mindwire PR #617
+# (``deploy/lib/BoardParkedSync.ps1``、PUT 先は材料 PUT と同じ
+# ``$DecisionDashboardBaseUrl``)。
+#
+# 材料 PUT と同じ扉 (無認証の tailnet、spec §9 / P-10) に載り、能力は材料
+# PUT より小さい: 書くのは表示用の一覧だけで、自由記述を持たず、操作を
+# 起こさない。確認専用の GET は置かない (Einstein msg-1821 obj 2)。
+
+#: 受け付ける ``schema`` と ``scope``。契約の固定値。
+_PARKED_SCHEMA = 1
+_PARKED_SCOPE = "sweep-candidates"
+
+#: project と thread_id に許す文字 (PR #129 gate round 2)。board はこの 2 つで
+#: ``/ui/projects/{p}/threads/{t}`` と ``/dashboard/decisions/{p}/{t}`` を組む。
+#: その行き先が表せない id は、受け取った時点で拒否する:
+#:
+#: - ``.`` / ``..`` はブラウザが dot segment として畳む (別のページに飛ぶ)。
+#: - ``/`` は ``%2F`` にしても ASGI が path を decode してから route するので、
+#:   区切りに化ける。
+#: - ``#`` / ``?`` / ``%`` は ``/ui/{path:path}`` の proxy が decode 済みの path を
+#:   ``f"/ui/{path}"`` のまま httpx に渡すので、上流では fragment / query /
+#:   escape に化ける。
+#:
+#: Conclair の id (``T-...`` / ``spirrow-mindwire`` など) はこの範囲に収まる。
+#: 外れる id を黙って捨てると集合が欠けたまま「最新」に見えるので、行単位では
+#: 落とさず body ごと 400 にする (送り手の ⚠ 行と、board の stale 帯で見える)。
+_PARKED_ID_RE = re.compile(r"[A-Za-z0-9._-]+")
+_DOT_SEGMENTS = frozenset({".", ".."})
+
+
+def _is_addressable_id(value: str) -> bool:
+    return bool(_PARKED_ID_RE.fullmatch(value)) and value not in _DOT_SEGMENTS
+
+
+@functools.lru_cache(maxsize=1)
+def _get_parked_index_store() -> ParkedIndexStore:
+    """Process-singleton ``ParkedIndexStore`` on the configured db.
+
+    Same shape and reasons as :func:`_get_material_store` (no arguments, so
+    FastAPI never reads one as a query parameter; tests patch it whole).
+    """
+    return ParkedIndexStore(db_path=get_settings().db_path)
+
+
+def _parked_bad_request(error: str, **details: Any) -> JSONResponse:
+    return _bad_request("InvalidParkedIndexPayload", error, **details)
+
+
+def _is_iso_z(value: Any) -> bool:
+    if not isinstance(value, str) or not value.endswith("Z"):
+        return False
+    try:
+        datetime.fromisoformat(value[:-1] + "+00:00")
+    except ValueError:
+        return False
+    return True
+
+
+def _validate_parked_row(index: int, row: Any) -> tuple[dict[str, Any] | None, str]:
+    """1 行を検証し、契約の 5 key だけを抜き出す。``(row, "")`` か ``(None, 理由)``。
+
+    知らない key (``operator_task`` / 本文など) はここで落とす (D2'):
+    store に列が無いので、届いても保存のしようがない形にしておく。
+    """
+    where = f"rows[{index}]"
+    if not isinstance(row, dict):
+        return None, f"{where} must be an object"
+    for key in ("thread_id", "head_msg_id"):
+        value = row.get(key)
+        if not isinstance(value, str) or not value:
+            return None, f"{where}.{key} is required and must be a non-empty string"
+    if not _is_addressable_id(row["thread_id"]):
+        return None, (
+            f"{where}.thread_id must match [A-Za-z0-9._-]+ and not be '.' or '..'"
+        )
+    if not isinstance(row.get("lane"), str):
+        return None, f"{where}.lane is required and must be a string"
+    if "last_msg_at" not in row:
+        return None, f"{where}.last_msg_at is required (string or null)"
+    last_msg_at = row["last_msg_at"]
+    if last_msg_at is not None and not isinstance(last_msg_at, str):
+        return None, f"{where}.last_msg_at must be a string or null"
+    # Strict JSON boolean, as on the material PUT: "true" / 1 are refused.
+    if not isinstance(row.get("protocol_violation"), bool):
+        return None, f"{where}.protocol_violation is required and must be a JSON boolean"
+    return {
+        "thread_id": row["thread_id"],
+        "head_msg_id": row["head_msg_id"],
+        "lane": row["lane"],
+        "last_msg_at": last_msg_at,
+        "protocol_violation": row["protocol_violation"],
+    }, ""
+
+
+@router.put("/v1/decisions/{project}/parked")
+async def put_parked_index(
+    project: str,
+    request: Request,
+) -> JSONResponse:
+    """``project`` の人待ち一覧を丸ごと置き換える。
+
+    検証に 1 つでも違反があれば 400 で、何も保存しない (前の集合が残る)。
+    ``rows: []`` は正しい入力で、その project の集合を空にし、最終同期時刻を
+    更新する。成功は 200 ``{project, received_at, row_count,
+    previous_row_count}``。store が書けなければ 503
+    ``ParkedIndexStoreUnavailable`` (rollback 済み、前の集合が残る)。
+
+    ``thread_id`` と ``{project}`` が path の 2 セグメントなので、材料の
+    ``/{project}/{thread_id}/material`` (3 セグメント) とは衝突しない。
+    """
+    if not _is_addressable_id(project):
+        return _parked_bad_request(
+            "project must match [A-Za-z0-9._-]+ and not be '.' or '..'",
+            project=project,
+        )
+    body, refused = await read_json_object(request, error_type="InvalidParkedIndexPayload")
+    if body is None:
+        assert refused is not None
+        return refused
+    schema = body.get("schema")
+    if isinstance(schema, bool) or schema != _PARKED_SCHEMA:
+        return _parked_bad_request(f"schema must be {_PARKED_SCHEMA}", schema=schema)
+    scope = body.get("scope")
+    if scope != _PARKED_SCOPE:
+        return _parked_bad_request(f"scope must be {_PARKED_SCOPE!r}", scope=scope)
+    stale_after = body.get("stale_after_seconds")
+    if not is_stale_after_seconds(stale_after):
+        return _parked_bad_request(
+            f"stale_after_seconds must be an integer in 1..{SQLITE_INT_MAX}",
+            stale_after_seconds=stale_after,
+            max=SQLITE_INT_MAX,
+        )
+    generated_at = body.get("generated_at")
+    if not _is_iso_z(generated_at):
+        return _parked_bad_request(
+            "generated_at must be an ISO-8601 UTC string ending in 'Z'",
+            generated_at=generated_at,
+        )
+    raw_rows = body.get("rows")
+    if not isinstance(raw_rows, list):
+        return _parked_bad_request("rows must be a list")
+
+    rows: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for index, raw in enumerate(raw_rows):
+        row, error = _validate_parked_row(index, raw)
+        if row is None:
+            return _parked_bad_request(error)
+        if row["thread_id"] in seen:
+            return _parked_bad_request(
+                f"rows[{index}].thread_id is duplicated", thread_id=row["thread_id"]
+            )
+        seen.add(row["thread_id"])
+        rows.append(row)
+
+    try:
+        # Acquisition is inside the guard: constructing the store creates the
+        # db directory, and a failure there is the same outage as a failed
+        # write (503), not an unhandled 500.
+        store = _get_parked_index_store()
+        result = await store.replace(
+            project,
+            {
+                "schema": schema,
+                "scope": scope,
+                "generated_at": generated_at,
+                "stale_after_seconds": stale_after,
+                "rows": rows,
+            },
+        )
+    except Exception as e:  # noqa: BLE001 - report the store outage instead of 500
+        logger.error("parked index PUT: store raised", project=project, error=str(e))
+        return JSONResponse(
+            status_code=503,
+            content={
+                "error_type": "ParkedIndexStoreUnavailable",
+                "error": str(e),
+                "details": {"project": project},
+            },
+        )
+    return JSONResponse(status_code=200, content=result)
+
+
 __all__ = [
     "router",
     "_is_parked_to_human",
@@ -1895,6 +2069,7 @@ __all__ = [
     "_classify_judgement_state",
     "_choice_options_from_material",
     "_get_material_store",
+    "_get_parked_index_store",
     "_COMPOSER_STATUS_OK",
     # I-19 / D-36 / D-37 / D-38 (msg-146 §3): registered-target filtering
     "_candidate_authors",

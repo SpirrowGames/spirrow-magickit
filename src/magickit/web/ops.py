@@ -46,7 +46,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Form, Request
@@ -252,6 +252,55 @@ def classify(row: ProjectOps, *, stall_seconds: float, now: datetime) -> None:
         row.status = "running"
 
 
+def stall_seconds(settings: Settings) -> float:
+    """「動きなし」と判定する時間 (秒)。**全ページがこの 1 つを使う。**
+
+    設定は ``ops.stall_minutes`` (YAML) / ``MAGICKIT_OPS_STALL_MINUTES`` (env)、
+    既定 30 分。稼働状況・停止ページ・サイドバーの件数がここを通るので、
+    ページ間で「動きなし」の件数が食い違わない。
+    """
+    return settings.ops_stall_minutes * 60
+
+
+def row_from_summary(entry: dict[str, Any]) -> ProjectOps:
+    """``GET /v1/projects`` の 1 件 → 行。classify が読む field はここで揃う。"""
+    by_status = entry.get("threads_by_status") or {}
+    return ProjectOps(
+        project=str(entry.get("project", "")),
+        thread_count=int(entry.get("thread_count", 0) or 0),
+        message_count=int(entry.get("message_count", 0) or 0),
+        open_threads=_open_count(by_status),
+        awaiting=int(by_status.get("awaiting_reply", 0) or 0),
+        gated=int(entry.get("gated_thread_count", 0) or 0),
+        last_activity_at=parse_ts(entry.get("last_activity_at")),
+    )
+
+
+def apply_control(row: ProjectOps, control: Any) -> bool:
+    """``GET /control`` の結果を行に写す。読めたら ``True``。
+
+    読めなかったものは ``control_error`` に理由を置く (classify が
+    ``unknown`` にする)。既定値で埋めない。
+    """
+    if isinstance(control, BaseException) or _is_error(control):
+        row.control_error = (
+            str(control)
+            if isinstance(control, BaseException)
+            else str(control.get("error", "control read failed"))
+        )
+        return False
+    if isinstance(control, dict) and "desired_state" in control:
+        row.desired = control.get("desired_state")
+        row.desired_actor = control.get("desired_actor")
+        row.configured = bool(control.get("configured"))
+        row.observed = control.get("observed_state")
+        row.observed_actor = control.get("observed_actor")
+        row.observed_at = parse_ts(control.get("observed_at"))
+        return True
+    row.control_error = "conclair が control を返しませんでした"
+    return False
+
+
 def _sort_key(row: ProjectOps) -> tuple[int, float]:
     """Worst first; within a state, the most recently touched first.
 
@@ -359,8 +408,8 @@ async def _row_digest(adapter: ChatroomAdapter, row: ProjectOps) -> None:
 
 async def collect(settings: Settings, *, now: datetime | None = None) -> dict[str, Any]:
     """Build the whole view. Returns the template context."""
-    now = now or datetime.now(timezone.utc)
-    stall_seconds = settings.ops_stall_minutes * 60
+    now = now or datetime.now(UTC)
+    threshold = stall_seconds(settings)
 
     adapter = ChatroomAdapter(
         base_url=settings.conclair_url, timeout=settings.conclair_timeout
@@ -409,7 +458,7 @@ async def collect(settings: Settings, *, now: datetime | None = None) -> dict[st
         await adapter.close()
 
     for row in rows:
-        classify(row, stall_seconds=stall_seconds, now=now)
+        classify(row, stall_seconds=threshold, now=now)
 
     rows.sort(key=_sort_key)
     shown = rows[:MAX_ROWS]

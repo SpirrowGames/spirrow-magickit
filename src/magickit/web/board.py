@@ -112,8 +112,9 @@ import asyncio
 import hashlib
 import time
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
+from urllib.parse import quote
 
 from fastapi import APIRouter, Form, Request
 from fastapi.responses import HTMLResponse
@@ -124,7 +125,9 @@ from magickit.core import pr_watch
 from magickit.core.active_summon import parse_active_summon
 from magickit.core.board_lanes import DEFAULT_LANE, LANES, BoardLaneStore, SeenItem
 from magickit.core.decision_materials import DecisionMaterialStore
+from magickit.core.parked_index import ParkedIndexStore
 from magickit.core.pr_watch import PrSnapshot
+from magickit.core.stop_ledger_watch import is_stale
 from magickit.deploy import records
 from magickit.mcp.disposition import KIND_BLOCKED_ON, KIND_DONE
 from magickit.mcp.pr_gate_ledger import (
@@ -132,9 +135,10 @@ from magickit.mcp.pr_gate_ledger import (
     PR_GATE_THREAD_TAG,
     parse_pr_ref,
 )
+from magickit.mcp.tools import chatroom as chatroom_tools
 from magickit.utils.logging import get_logger
 from magickit.web import decisions, identity, ops
-from magickit.web.deps import parse_ts, templates
+from magickit.web.deps import JST, parse_ts, templates
 
 logger = get_logger(__name__)
 
@@ -142,13 +146,6 @@ router = APIRouter(tags=["board"])
 
 #: 判断ページと同じ (302 の永久キャッシュを防ぐ趣旨をそのまま引き継ぐ)。
 _NO_STORE = "no-store, must-revalidate"
-
-#: 動かせる列 (id, 見出し, 見出しの下の 1 行)。順序がそのまま板の左右。
-LANE_COLUMNS = (
-    ("new", "新着", "まだ手を付けていないもの"),
-    ("doing", "対応中", "自分で「今やっている」と置いたもの"),
-    ("parked", "保留", "見たうえで後回しにしたもの"),
-)
 
 #: 完了列。lane 値ではない — live 集合から落ちたことの言い換え。
 DONE_COLUMN = ("done", "完了", "board から落ちたもの（理由は各カードに）")
@@ -177,12 +174,17 @@ _KIND_ORDER = {"summon": -1, "deploy": 0, "decision": 1, "merge": 2, "loop": 3}
 ASK_DECISION = "decision"
 ASK_OPERATOR_WORK = "operator_work"
 ASK_MISROUTE = "misroute"
+#: ``MERGE-WAIT:`` 行で駐機したもの (mindwire の ``parked_lane``)。Tier-C の
+#: 判断依頼ではなく「merge のクリック待ち」。``protocol_violation`` は従来どおり
+#: これより強い (:func:`_decision_ask`)。
+ASK_MERGE_WAIT = "merge_wait"
 
 #: ``ask`` ごとのバッジ。``decision`` は ``KIND_LABELS["decision"]`` と同じ語。
 ASK_LABELS = {
     ASK_DECISION: KIND_LABELS["decision"],
     ASK_OPERATOR_WORK: "作業",
     ASK_MISROUTE: "宛先誤り",
+    ASK_MERGE_WAIT: "merge 待ち",
 }
 
 #: 並び順。判断は現行のまま (deploy の次)、operator 作業はマージの下、
@@ -191,8 +193,53 @@ ASK_LABELS = {
 _ASK_ORDER = {
     ASK_DECISION: float(_KIND_ORDER["decision"]),
     ASK_OPERATOR_WORK: 2.5,
+    ASK_MERGE_WAIT: float(_KIND_ORDER["merge"]),
     ASK_MISROUTE: 4.0,
 }
+
+# --- やること (受信箱) の種類 ------------------------------------------------
+#
+# 受信箱は「人の判断か作業を待っているもの」だけを 3 種類に分けて出す。
+# カードの ``kind`` / ``ask`` はそのまま (key・lane 行・完了の理由づけを
+# 共有する) で、ここは表示の分け方だけ。ループ (``loop``) は人の判断待ち
+# ではない ∴ 受信箱には入らず、停止ページ (``/dashboard/stops``) に出る。
+
+INBOX_DECISION = "decision"
+INBOX_HUMAN_TASK = "human_task"
+INBOX_MERGE_WAIT = "merge_wait"
+
+#: (値, 表示名)。並びがそのまま絞り込みの並び。
+INBOX_TYPES = (
+    (INBOX_DECISION, "判断"),
+    (INBOX_HUMAN_TASK, "人手タスク"),
+    (INBOX_MERGE_WAIT, "merge 待ち"),
+)
+INBOX_TYPE_LABELS = dict(INBOX_TYPES)
+
+
+def inbox_type_of(kind: str, ask: str | None) -> str | None:
+    """カードの (kind, ask) → 受信箱の種類。受信箱に載らないものは ``None``。
+
+    - 判断 (Tier-C / ASK) と deploy 承認 → 判断。承認も人の判断で、
+      押せるのは人だけ。
+    - operator 作業・宛先誤り・Summon → 人手タスク。どれも「人が手を
+      動かすまで進まない」もので、選択肢を選ぶ判断ではない。
+    - merge 待ち (lane ``merge_wait`` / 旧マージ lane) → merge 待ち。
+    - ループ → ``None`` (停止ページの担当)。
+    """
+    if kind == "loop":
+        return None
+    if kind == "merge":
+        return INBOX_MERGE_WAIT
+    if kind == "summon":
+        return INBOX_HUMAN_TASK
+    if kind == "deploy":
+        return INBOX_DECISION
+    if ask in (ASK_OPERATOR_WORK, ASK_MISROUTE):
+        return INBOX_HUMAN_TASK
+    if ask == ASK_MERGE_WAIT:
+        return INBOX_MERGE_WAIT
+    return INBOX_DECISION
 
 #: protocol 違反で判断に戻したカードの副題。
 _PROTOCOL_VIOLATION_LABEL = "protocol 違反：Tier-C を operator に渡そうとした"
@@ -248,7 +295,8 @@ def _decision_ask(material: dict[str, Any]) -> tuple[str, str]:
     1. ``protocol_violation is True`` → **判断**。``parked_lane`` が何で
        あっても。Tier-C を ``NEXT: operator`` に渡そうとした駐機は、宛先が
        operator と書いてあっても判断を待っている。
-    2. ``parked_lane`` が ``operator_work`` / ``misroute`` → その ask。
+    2. ``parked_lane`` が ``operator_work`` / ``misroute`` / ``merge_wait``
+       → その ask。
     3. それ以外 (``decision`` / NULL / **知らない値**) → **判断**。知らない
        値は副題に token をそのまま出す (``_stop_reason_label`` と同じ作法:
        mindwire が lane を足した日に、黙って判断に吸収しない)。
@@ -260,7 +308,7 @@ def _decision_ask(material: dict[str, Any]) -> tuple[str, str]:
     if material.get("protocol_violation") is True:
         return ASK_DECISION, _PROTOCOL_VIOLATION_LABEL
     token = str(material.get("parked_lane") or "").strip()
-    if token in (ASK_OPERATOR_WORK, ASK_MISROUTE):
+    if token in (ASK_OPERATOR_WORK, ASK_MISROUTE, ASK_MERGE_WAIT):
         return token, ""
     if token and token != ASK_DECISION:
         return ASK_DECISION, token
@@ -280,10 +328,6 @@ def _actor(request: Request) -> str | None:
     return identity.tailnet_name(request)
 
 
-#: ループ状態のうち「僕が動かさないと進まない」もの。``unmanaged`` は
-#: 板に出さない: conductor が居ないプロジェクト (古い scratch 等) が
-#: 恒久的にカードとして居座り、板の意味を薄める。
-_LOOP_ON_BOARD = ("held", "stalled")
 
 
 #: GitHub の PR ページ。``parse_pr_ref`` が返した参照からだけ作る。
@@ -327,6 +371,11 @@ class Card:
     #: 判断カードだけが持つ「何を頼まれているか」(``ASK_*``)。他の種別は
     #: ``None``。バッジと並び順だけを変え、``key`` / ``kind`` は変えない。
     ask: str | None = None
+    #: 駐機 msg の id (判断・人手タスク・merge 待ち)。詳細の「msg ID」に出す。
+    head_msg_id: str | None = None
+    #: 判断材料が付いているか。parked index から来た行は ``False``
+    #: (材料が無い ∴ 選択肢も「聞かれていること」も出さない)。
+    has_material: bool | None = None
 
     #: 移動時点の同一性。次の描画で変わっていたら「更新あり」。
     fingerprint: str = ""
@@ -342,6 +391,14 @@ class Card:
         if self.ask is not None:
             return ASK_LABELS.get(self.ask, KIND_LABELS.get(self.kind, self.kind))
         return KIND_LABELS.get(self.kind, self.kind)
+
+    @property
+    def inbox_type(self) -> str | None:
+        return inbox_type_of(self.kind, self.ask)
+
+    @property
+    def inbox_label(self) -> str:
+        return INBOX_TYPE_LABELS.get(self.inbox_type or "", self.kind_label)
 
     @property
     def subline(self) -> str:
@@ -365,10 +422,22 @@ class DoneCard:
     href: str
     last_seen_at: datetime | None
     reason: str
+    project: str | None = None
+    thread_id: str | None = None
 
     @property
     def kind_label(self) -> str:
         return KIND_LABELS.get(self.kind, self.kind)
+
+    @property
+    def inbox_type(self) -> str | None:
+        # 既見記録は ask を持たない ∴ kind だけで分ける (operator 作業の
+        # 完了は「判断」に入る。完了タブの絞り込みに限った粗さ)。
+        return inbox_type_of(self.kind, None)
+
+    @property
+    def inbox_label(self) -> str:
+        return INBOX_TYPE_LABELS.get(self.inbox_type or "", self.kind_label)
 
 
 @dataclass
@@ -386,6 +455,9 @@ class _Live:
     #: 理由づけがこれを見ないと「スレッドが進みました」と嘘をつく
     #: ——— 進んでいない。僕が答えたまま止まっているだけ。
     already_answered: set[str] = field(default_factory=set)
+    #: ループの行 (``ops.classify`` 済み)。受信箱には載せず、停止ページと
+    #: サイドバーの件数が読む。``None`` は Conclair が読めなかった。
+    loop_rows: list[ops.ProjectOps] | None = None
 
 
 def _pr_link(*texts: str) -> CardLink | None:
@@ -537,6 +609,8 @@ async def _collect_decisions(
                         p for p in (_stop_reason_label(material), ask_detail) if p
                     ),
                     fingerprint=str(head),
+                    head_msg_id=str(head),
+                    has_material=True,
                 )
             )
 
@@ -649,93 +723,50 @@ async def _collect_loops(
     settings: Settings,
     now: datetime,
 ) -> None:
-    """HOLD / 停止疑いのプロジェクトを 1 枚ずつ。
+    """プロジェクトごとのループ状態を読み、Summon のカードを作る。
 
-    判定は稼働状況ページの ``ops.classify`` をそのまま呼ぶ。あちらが
-    読む field (``observed_at`` / ``last_activity_at`` / ``desired`` /
-    ``configured`` / ``control_error``) は summary + control で全部
-    揃うので、event と digest の取得 (あちらの N+1 の重い側) は要らない
-    ——— 板は「何を話しているか」ではなく「誰が僕を待っているか」の板。
+    判定は稼働状況ページの ``ops.classify`` をそのまま呼ぶ (しきい値も
+    ``ops.stall_seconds`` の 1 つ)。あちらが読む field (``observed_at`` /
+    ``last_activity_at`` / ``desired`` / ``configured`` / ``control_error``)
+    は summary + control で全部揃うので、event と digest の取得 (あちらの
+    N+1 の重い側) は要らない。
+
+    **ループ自体はカードにしない** (2026-12 の再設計)。「動きがない」は
+    人の判断待ちではない ∴ 受信箱から外し、停止ページが ``live.loop_rows``
+    を読んで表にする。
     """
-    rows: list[ops.ProjectOps] = []
-    for entry in summaries:
-        by_status = entry.get("threads_by_status") or {}
-        rows.append(
-            ops.ProjectOps(
-                project=str(entry.get("project", "")),
-                open_threads=ops._open_count(by_status),
-                awaiting=int(by_status.get("awaiting_reply", 0) or 0),
-                gated=int(entry.get("gated_thread_count", 0) or 0),
-                last_activity_at=parse_ts(entry.get("last_activity_at")),
-            )
-        )
+    rows = await read_loop_rows(adapter, summaries, settings=settings, now=now)
+    live.loop_rows = [row for row, _control in rows]
+    summon_controls = [
+        (row.project, control) for row, control in rows if control is not None
+    ]
+    await _collect_summons(adapter, summon_controls, live, now=now)
 
+
+async def read_loop_rows(
+    adapter: ChatroomAdapter,
+    summaries: list[dict[str, Any]],
+    *,
+    settings: Settings,
+    now: datetime,
+) -> list[tuple[ops.ProjectOps, dict[str, Any] | None]]:
+    """summary → 分類済みの行と、読めた control (読めなければ ``None``)。
+
+    停止ページとサイドバーの件数もこれを通る ∴ 稼働状況ページと同じ
+    ``ops.classify`` ・同じしきい値で数える。
+    """
+    rows = [ops.row_from_summary(entry) for entry in summaries]
     controls = await asyncio.gather(
         *(adapter.get_loop_control(project=row.project) for row in rows),
         return_exceptions=True,
     )
-    #: 読めた control だけ。読めなかった project は Summon の有無も判らない
-    #: ∴ カードを作らない (ループのほうのカードが「読めない」を言う)。
-    summon_controls: list[tuple[str, dict[str, Any]]] = []
+    out: list[tuple[ops.ProjectOps, dict[str, Any] | None]] = []
+    threshold = ops.stall_seconds(settings)
     for row, control in zip(rows, controls):
-        if isinstance(control, BaseException) or ops._is_error(control):
-            row.control_error = (
-                str(control)
-                if isinstance(control, BaseException)
-                else str(control.get("error", "control read failed"))
-            )
-        elif isinstance(control, dict) and "desired_state" in control:
-            row.desired = control.get("desired_state")
-            row.desired_actor = control.get("desired_actor")
-            row.configured = bool(control.get("configured"))
-            row.observed = control.get("observed_state")
-            row.observed_at = parse_ts(control.get("observed_at"))
-            summon_controls.append((row.project, control))
-        else:
-            row.control_error = "conclair が control を返しませんでした"
-
-    await _collect_summons(adapter, summon_controls, live, now=now)
-
-    stall_seconds = settings.ops_stall_minutes * 60
-    for row in rows:
-        ops.classify(row, stall_seconds=stall_seconds, now=now)
-        if row.status not in _LOOP_ON_BOARD:
-            continue
-        if row.status == "held":
-            note = "HOLD で止めてあります。RESUME しない限り進みません。"
-            detail = f"設定 {row.desired_actor or '不明'}"
-        else:
-            note = (
-                f"{settings.ops_stall_minutes} 分以上動きがありません。"
-                "長いターンの途中でも同じに見えます。"
-            )
-            detail = row.blocked_note or ""
-        # 状態は副題に置き、title は project 名だけにする。両方に入れると
-        # カード 1 枚で同じ語を 2 回読ませることになり、板の走査が遅くなる。
-        detail = f"{row.status_label}{' · ' + detail if detail else ''}"
-        live.cards.append(
-            Card(
-                key=f"loop:{row.project}",
-                kind="loop",
-                title=row.project,
-                href="/dashboard",
-                since=row.heartbeat_at,
-                note=note,
-                note_full=note,
-                project=row.project,
-                detail=detail,
-                # 題名は /dashboard (RESUME の場所)。何を言ったきり止まって
-                # いるのかは chatroom にしかないので、そこへも 1 本。
-                links=[
-                    CardLink(
-                        href=f"/ui/projects/{row.project}/threads",
-                        label="チャットルーム",
-                        title=f"{row.project} のスレッド一覧",
-                    )
-                ],
-                fingerprint=f"{row.status}:{row.desired or ''}",
-            )
-        )
+        ok = ops.apply_control(row, control)
+        ops.classify(row, stall_seconds=threshold, now=now)
+        out.append((row, control if ok else None))
+    return out
 
 
 # --- Summon 中 -------------------------------------------------------------
@@ -1559,6 +1590,341 @@ def _gone_reason(row: dict[str, Any], live: _Live) -> str:
     return "板から外れました（理由は確認できていません）"
 
 
+# --- 人待ち (parked index) → 受信箱 -----------------------------------------
+#
+# 中身は mindwire が ``PUT /v1/decisions/{project}/parked`` で置いた集合
+# そのもの (sweep の対象範囲)。magickit は ``NEXT:`` を読み直さず、lane の
+# 振り分けは :func:`_decision_ask` を呼ぶ (D7 の不変条件を 2 箇所で実装しない)。
+#
+# **2026-12 の再設計で一覧欄から受信箱の行に変えた。** 以前は「カードに
+# すると lane-store / 完了列に数十行が流れ込み、材料のある 1 本は判断カード
+# と二重になる」として別欄にしていた (Bohr msg-1820)。受信箱は種類と状態の
+# 絞り込みを持つので行数は読み手の負担にならず、二重は key
+# (``decision:{project}:{thread_id}``) が材料カードと同じなので起きない
+# (材料カードが先に立っていれば parked 行は足さない)。
+# 人手タスク (``operator_work``) と merge 待ち (``merge_wait``) はここからしか
+# 来ない ∴ 受信箱がそれらを集める経路はこれ。
+
+PARKED_STALE_NOTICE = (
+    "{project}: 人待ちの一覧の同期が止まっています"
+    "（最終 {received}）。一覧は古い可能性があります"
+)
+
+
+async def _list_parked_threads(
+    adapter: ChatroomAdapter, projects: list[str], live: _Live
+) -> None:
+    """parked 行の題名と鮮度を見るために、まだ読んでいない project のスレッドを読む。
+
+    材料のある project は ``_collect_decisions`` が読み済み。ここは parked
+    行だけを持つ project の分 (実測で数本)。読めなかった project の行は
+    題名が thread_id のまま出る (鮮度の照合ができないだけで、行は消さない
+    ——— 人待ちを黙って落とす向きの取りこぼしにしない)。
+    """
+    if not projects:
+        return
+    results = await asyncio.gather(
+        *(adapter.list_threads(project=p, limit=500) for p in projects),
+        return_exceptions=True,
+    )
+    for project, result in zip(projects, results):
+        if isinstance(result, BaseException) or ops._is_error(result):
+            continue
+        live.decided_projects.add(project)
+        for thread in result.get("items") or []:
+            if isinstance(thread, dict):
+                live.threads[(project, str(thread.get("thread_id")))] = thread
+
+
+def _cards_from_parked(
+    snapshot: dict[str, dict[str, Any]], live: _Live, *, now: datetime
+) -> None:
+    """parked index の行のうち、まだカードの無いものを受信箱の行にする。
+
+    落とすのは「進んだと分かるもの」だけ:
+
+    - 同じ key の材料カードがある → 足さない (二重にしない)
+    - 末尾が自分の決裁だった (``already_answered``) → 足さない
+    - スレッドが読めていて、``last_msg_id`` が行の ``head_msg_id`` と違う
+      → 足さない (sweep の後に動いた)
+    - スレッドが閉じている → 足さない
+
+    スレッドが読めていないときは**残す**。確認できないことと、進んだこと
+    は別 (``_drop_the_ones_i_already_answered`` と同じ向き)。
+    """
+    card_keys = {card.key for card in live.cards}
+    for project in sorted(snapshot):
+        entry = snapshot[project] or {}
+        received_at = parse_ts(entry.get("received_at"))
+        if is_stale(received_at, entry.get("stale_after_seconds"), now):
+            live.notices.append(
+                PARKED_STALE_NOTICE.format(
+                    project=project,
+                    received=_jst_text(received_at) if received_at else "不明",
+                )
+            )
+        for raw in entry.get("rows") or []:
+            if not isinstance(raw, dict):
+                continue
+            thread_id = str(raw.get("thread_id") or "")
+            if not thread_id:
+                continue
+            key = f"decision:{project}:{thread_id}"
+            if key in card_keys or key in live.already_answered:
+                continue
+            head = str(raw.get("head_msg_id") or "")
+            thread = live.threads.get((project, thread_id))
+            if thread is not None:
+                if head and str(thread.get("last_msg_id") or "") != head:
+                    continue
+                if decisions._thread_write_state(thread) == "closed":
+                    continue
+            ask, ask_detail = _decision_ask(
+                {
+                    "parked_lane": raw.get("lane"),
+                    "protocol_violation": raw.get("protocol_violation"),
+                }
+            )
+            title = str((thread or {}).get("title") or thread_id)
+            p_seg, t_seg = quote(project, safe=""), quote(thread_id, safe="")
+            links: list[CardLink] = []
+            pr = _pr_link(title)
+            if pr:
+                links.append(pr)
+            live.cards.append(
+                Card(
+                    key=key,
+                    kind="decision",
+                    ask=ask,
+                    title=title,
+                    href=f"/dashboard/decisions/{p_seg}/{t_seg}",
+                    since=parse_ts(raw.get("last_msg_at")),
+                    project=project,
+                    thread_id=thread_id,
+                    detail=" · ".join(p for p in ("判断材料なし", ask_detail) if p),
+                    links=links,
+                    fingerprint=head,
+                    head_msg_id=head or None,
+                    has_material=False,
+                )
+            )
+            card_keys.add(key)
+
+
+async def _collect_parked_cards(
+    settings: Settings, adapter: ChatroomAdapter | None, live: _Live, *, now: datetime
+) -> None:
+    """parked index を読んで受信箱の行を足す。読めなければ「読めません」を出す。"""
+    try:
+        snapshot = await ParkedIndexStore(db_path=settings.db_path).read_snapshot()
+    except Exception as e:  # noqa: BLE001 - 受信箱の残りは出す
+        logger.warning("board: parked index unreadable", error=str(e))
+        live.notices.append(f"人待ちの一覧が読めません ({e})")
+        return
+    snapshot = snapshot or {}
+    if adapter is not None:
+        unread = sorted(
+            project
+            for project, entry in snapshot.items()
+            if (entry or {}).get("rows") and project not in live.decided_projects
+        )
+        await _list_parked_threads(adapter, unread, live)
+    _cards_from_parked(snapshot, live, now=now)
+
+
+def _jst_text(value: datetime) -> str:
+    return value.astimezone(JST).strftime("%Y-%m-%d %H:%M")
+
+
+# --- 停止 (stall ledger) ---------------------------------------------------
+#
+# spirrow-mindwire/T-unified-stop-watchdog。中身は mindwire の stall ledger が
+# ``PUT /v1/stops/{host}`` で置いた集合そのもの (:mod:`magickit.web.stops`)。
+# 板が分類し直すことはしない: 理由 (``reason``) で束ねて並べるだけ。
+#
+# **この欄の本題は赤帯のほう**: 板は sg-tomtebo-01 とは別の機械で動いている
+# ∴ host ごと止まった (あるいは ledger が死んだ) ことは、報告が来なくなった
+# ことでしか分からない。受信が ``stale_after_seconds`` より古い host には
+# 一覧の上に赤帯を出す。一覧そのものは最後に届いたもの (古い可能性がある)。
+
+STOPS_NEVER_REPORTED = "停止監視の報告をまだ受け取っていません"
+STOPS_STALE_BANNER = (
+    "{host} からの停止監視の報告が {minutes} 分途絶えています。"
+    "ホストが止まっているか、stall-ledger が動いていません。"
+)
+
+#: ``unit`` の kind → 表示名。知らない kind は素の文字列で出す。
+_STOP_UNIT_KINDS = {
+    "thread": "スレッド",
+    "pr": "PR",
+    "quarantine": "隔離",
+    "conductor": "conductor",
+    "clone": "clone",
+    "hold": "hold",
+}
+
+
+@dataclass
+class StopRow:
+    """停止欄の 1 行。"""
+
+    unit: str
+    label: str
+    href: str | None
+    external: bool
+    kind_label: str
+    next: str | None
+    since: datetime | None
+    since_raw: str | None
+    age: str
+    #: 次の一手 (誰が何をすれば解消するか)。古い送り手の行には無い。
+    next_action: str | None = None
+
+
+@dataclass
+class StopGroup:
+    reason: str
+    rows: list[StopRow] = field(default_factory=list)
+
+
+@dataclass
+class BlindSource:
+    source: str
+    outcome: str
+    since: datetime | None
+    since_raw: str | None
+    next_action: str | None = None
+
+
+@dataclass
+class StopHost:
+    host: str
+    received_at: datetime | None
+    received_at_raw: str | None
+    stale: bool
+    stale_banner: str | None
+    total: int
+    groups: list[StopGroup] = field(default_factory=list)
+    blind: list[BlindSource] = field(default_factory=list)
+
+
+def stop_age(since: datetime | None, now: datetime) -> str:
+    """``since`` からの経過。48 時間未満は時間、以上は日 (どちらも切り捨て)。"""
+    if since is None:
+        return "経過不明"
+    seconds = (now - since).total_seconds()
+    if seconds < 3600:
+        return "1時間未満"
+    hours = int(seconds // 3600)
+    if hours < 48:
+        return f"{hours}時間"
+    return f"{hours // 24}日"
+
+
+def _stop_unit_link(unit: str) -> tuple[str, str | None, bool, str]:
+    """``unit`` → ``(表示, href, 外向きか, kind 表示)``。
+
+    - ``thread:{project}/{thread_id}`` → スレッドページ (人待ち欄と同じ
+      ``decisions._thread_page_url``)。どちらかの id が受け口の許す字種
+      (``decisions._is_addressable_id``) を外れるなら、行き先が表せないので
+      リンクにしない。
+    - ``pr:{owner}/{repo}#{n}`` → GitHub の PR。参照の切り出しは
+      ``parse_pr_ref`` (PR の指し方を 2 箇所で定義しない)。
+    - その他 (``quarantine:`` / ``conductor:`` / 知らない kind) は素の文字列。
+    """
+    kind, sep, rest = unit.partition(":")
+    kind_label = _STOP_UNIT_KINDS.get(kind, kind) if sep else ""
+    if not sep:
+        return unit, None, False, kind_label
+    if kind == "thread":
+        project, slash, thread_id = rest.partition("/")
+        if (
+            slash
+            and decisions._is_addressable_id(project)
+            and decisions._is_addressable_id(thread_id)
+        ):
+            return rest, decisions._thread_page_url(project, thread_id), False, kind_label
+        return rest, None, False, kind_label
+    if kind == "pr":
+        ref = parse_pr_ref(rest)
+        if ref is not None:
+            href = _PR_URL.format(owner=ref.owner, repo=ref.repo, number=ref.number)
+            return rest, href, True, kind_label
+        return rest, None, False, kind_label
+    return rest, None, False, kind_label
+
+
+def _build_stops(snapshot: dict[str, dict[str, Any]], *, now: datetime) -> list[StopHost]:
+    """snapshot → host ごとの欄。理由で束ね、束も行も古いものが上。"""
+    out: list[StopHost] = []
+    for host in sorted(snapshot):
+        entry = snapshot[host]
+        received_at = parse_ts(entry.get("received_at"))
+        stale_after = entry.get("stale_after_seconds")
+        silent = (now - received_at).total_seconds() if received_at else None
+        # 判定は途絶通知の watcher と同じ関数 (赤帯と Discord 通知を食い違わせない)。
+        stale = is_stale(received_at, stale_after, now)
+        groups: dict[str, StopGroup] = {}
+        for raw in entry.get("stops") or []:
+            unit = str(raw.get("unit") or "")
+            label, href, external, kind_label = _stop_unit_link(unit)
+            since = parse_ts(raw.get("since"))
+            reason = str(raw.get("reason") or "")
+            next_ = raw.get("next")
+            groups.setdefault(reason, StopGroup(reason=reason)).rows.append(
+                StopRow(
+                    unit=unit,
+                    label=label,
+                    href=href,
+                    external=external,
+                    kind_label=kind_label,
+                    next=str(next_) if next_ else None,
+                    since=since,
+                    since_raw=raw.get("since"),
+                    age=stop_age(since, now),
+                    next_action=str(raw["next_action"]) if raw.get("next_action") else None,
+                )
+            )
+
+        def _row_key(row: StopRow) -> tuple[float, str]:
+            # 古いものが上、時刻の読めないものは末尾 (_sort_key と同じ考え)。
+            return (row.since.timestamp() if row.since else float("inf"), row.unit)
+
+        for group in groups.values():
+            group.rows.sort(key=_row_key)
+        ordered = sorted(
+            groups.values(),
+            key=lambda g: (_row_key(g.rows[0])[0], g.reason),
+        )
+        blind = [
+            BlindSource(
+                source=str(b.get("source") or ""),
+                outcome=str(b.get("outcome") or ""),
+                since=parse_ts(b.get("since")),
+                since_raw=b.get("since"),
+                next_action=str(b["next_action"]) if b.get("next_action") else None,
+            )
+            for b in entry.get("blind") or []
+        ]
+        out.append(
+            StopHost(
+                host=host,
+                received_at=received_at,
+                received_at_raw=entry.get("received_at"),
+                stale=stale,
+                stale_banner=(
+                    STOPS_STALE_BANNER.format(host=host, minutes=int((silent or 0) // 60))
+                    if stale
+                    else None
+                ),
+                total=sum(len(g.rows) for g in ordered),
+                groups=ordered,
+                blind=blind,
+            )
+        )
+    return out
+
+
 # --- 収集 ------------------------------------------------------------------
 
 
@@ -1584,15 +1950,15 @@ def _sort_key(card: Card) -> tuple[float, float]:
 async def collect(
     settings: Settings, *, now: datetime | None = None
 ) -> dict[str, Any]:
-    """板 1 枚ぶんの context を作る。
+    """受信箱 1 枚ぶんの context を作る。
 
-    **GET なのに書く**: live なカードは毎回 ``touch_seen`` される。完了列
-    は「消えた項目」の列で、消えた後に控えることは原理的にできない
+    **GET なのに書く**: live なカードは毎回 ``touch_seen`` される。完了
+    タブは「消えた項目」の一覧で、消えた後に控えることは原理的にできない
     (:mod:`magickit.core.board_lanes` の docstring)。書き込みは冪等な
-    UPSERT で、失敗しても板は描く ——— 完了列が欠けるのは、板全体が
+    UPSERT で、失敗しても受信箱は描く ——— 完了が欠けるのは、全体が
     出ないことより遥かに軽い。
     """
-    now = now or datetime.now(timezone.utc)
+    now = now or datetime.now(UTC)
     live = _Live()
 
     material_store = DecisionMaterialStore(db_path=settings.db_path)
@@ -1605,7 +1971,7 @@ async def collect(
         materials = []
         live.notices.append(f"判断材料が読めません ({e})")
 
-    # Conclair に依存しない列を先に。chatroom が落ちていても承認待ちは出る。
+    # Conclair に依存しないものを先に。chatroom が落ちていても承認待ちは出る。
     _collect_deploys(live)
 
     adapter = ChatroomAdapter(
@@ -1617,14 +1983,15 @@ async def collect(
         except Exception as e:  # noqa: BLE001
             summaries = {"error_type": "Unreachable", "error": str(e)}
 
-        if ops._is_error(summaries) or "items" not in summaries:
+        conclair_ok = not ops._is_error(summaries) and "items" in summaries
+        if not conclair_ok:
             detail = (
                 summaries.get("error", "")
                 if isinstance(summaries, dict)
                 else ""
             )
             live.notices.append(
-                "conclair が読めないため、判断待ちと停止ループを判定できません"
+                "conclair が読めないため、判断待ちを判定できません"
                 + (f" ({detail})" if detail else "")
             )
         else:
@@ -1634,17 +2001,19 @@ async def collect(
                     adapter, summaries["items"], live, settings=settings, now=now
                 ),
             )
-        # マージ lane runs after decisions so it can reuse the ledger
-        # threads decisions already listed (avoids re-fetching per project).
-        # A separate try/except so a GitHub outage does not blank the
-        # decision / loop lanes that had already succeeded.
-        # Off by default: the PR list carries merge waits (``board_merge_lane_enabled``).
+        # merge lane (既定 off: merge 待ちは parked index の ``merge_wait``
+        # 行が運ぶ)。GitHub が落ちても判断の行は消さない。
         try:
             if settings.board_merge_lane_enabled:
                 await _collect_merges(adapter, live, settings=settings, now=now)
         except Exception as e:  # noqa: BLE001 - lane を落とすだけ
             logger.warning("board: merge lane failed", error=str(e))
             live.notices.append(f"マージ待ち PR が読めません ({e})")
+
+        # 材料カードが出揃ってから (同じ key の parked 行を足さないため)。
+        await _collect_parked_cards(
+            settings, adapter if conclair_ok else None, live, now=now
+        )
     finally:
         await adapter.close()
 
@@ -1653,10 +2022,10 @@ async def collect(
     # lane を貼る。行が無いカードは new のまま (既定は行の不在で表す)。
     try:
         lanes = await lane_store.read_lanes()
-    except Exception as e:  # noqa: BLE001 - lane が読めなくても板は出す
+    except Exception as e:  # noqa: BLE001 - lane が読めなくても受信箱は出す
         logger.warning("board: lane store unreadable", error=str(e))
         lanes = {}
-        live.notices.append(f"列の記録が読めません。全部を新着として表示します ({e})")
+        live.notices.append(f"状態の記録が読めません。全部を未対応として表示します ({e})")
 
     for card in live.cards:
         row = lanes.get(card.key)
@@ -1670,10 +2039,6 @@ async def collect(
         # 別の問いに化けていることがあるので、黙って同じ顔をさせない。
         stored = row.get("fingerprint")
         card.changed = bool(stored and card.fingerprint and stored != card.fingerprint)
-
-    columns = {lane: [] for lane, _, _ in LANE_COLUMNS}
-    for card in live.cards:
-        columns[card.lane].append(card)
 
     live_keys = {card.key for card in live.cards}
 
@@ -1694,7 +2059,7 @@ async def collect(
             since=now - timedelta(days=settings.board_done_days),
         )
         done_error: str | None = None
-    except Exception as e:  # noqa: BLE001 - 完了列だけ諦める
+    except Exception as e:  # noqa: BLE001 - 完了だけ諦める
         logger.warning("board: seen store unusable", error=str(e))
         gone, done_error = [], str(e)
 
@@ -1706,36 +2071,159 @@ async def collect(
             href=str(row.get("href") or "#"),
             last_seen_at=parse_ts(row.get("last_seen_at")),
             reason=_gone_reason(row, live),
+            project=row.get("project"),
+            thread_id=row.get("thread_id"),
         )
         for row in gone
+        # ループは受信箱の項目ではない (停止ページの担当)。以前の板が
+        # 控えた loop: 行が完了に混ざらないように。
+        if str(row.get("kind") or "") != "loop"
     ]
 
     return {
-        "columns": columns,
-        "lane_columns": LANE_COLUMNS,
-        "done_column": DONE_COLUMN,
+        "items": live.cards,
         "done": done,
         "done_error": done_error,
         "done_days": settings.board_done_days,
         "notices": live.notices,
+        "loop_rows": live.loop_rows,
         "total": len(live.cards),
         "checked_at": now,
-        "stall_minutes": settings.ops_stall_minutes,
         "flash_error": None,
     }
+
+
+#: 状態のタブ (値, 表示名)。lane の値 + 完了。完了だけは lane ではない
+#: (live 集合から落ちたことの言い換え)。
+INBOX_TABS = (
+    ("new", "未対応"),
+    ("doing", "対応中"),
+    ("parked", "保留"),
+    ("done", "完了"),
+)
+_TAB_VALUES = {value for value, _ in INBOX_TABS}
+_TYPE_VALUES = {value for value, _ in INBOX_TYPES}
+
+
+def inbox_view(
+    context: dict[str, Any],
+    *,
+    tab: str = "new",
+    type_: str = "",
+    project: str = "",
+    selected: str = "",
+) -> dict[str, Any]:
+    """``collect`` の結果を、タブと絞り込みで切った一覧にする。
+
+    件数はタブも種類も**絞り込みの前**ではなく「もう一方の軸で絞った後」に
+    数える: プロジェクトを選んだら、各タブの数字もそのプロジェクトの数に
+    なる (数字とクリック後の一覧が食い違わない)。知らない値は既定に倒す。
+    """
+    tab = tab if tab in _TAB_VALUES else "new"
+    type_ = type_ if type_ in _TYPE_VALUES else ""
+    items: list[Card] = list(context.get("items") or [])
+    done: list[DoneCard] = list(context.get("done") or [])
+
+    projects = sorted(
+        {c.project for c in items if c.project} | {d.project for d in done if d.project}
+    )
+    if project and project not in projects:
+        project = ""
+
+    def keep(entry: Any, *, by_type: bool = True) -> bool:
+        if project and entry.project != project:
+            return False
+        if by_type and type_ and entry.inbox_type != type_:
+            return False
+        return entry.inbox_type is not None
+
+    tab_counts = {
+        "new": sum(1 for c in items if c.lane == "new" and keep(c)),
+        "doing": sum(1 for c in items if c.lane == "doing" and keep(c)),
+        "parked": sum(1 for c in items if c.lane == "parked" and keep(c)),
+        "done": sum(1 for d in done if keep(d)),
+    }
+    pool: list[Any] = done if tab == "done" else [c for c in items if c.lane == tab]
+    type_counts = {
+        value: sum(1 for e in pool if keep(e, by_type=False) and e.inbox_type == value)
+        for value, _ in INBOX_TYPES
+    }
+    rows = [e for e in pool if keep(e)]
+    return {
+        **context,
+        "tabs": INBOX_TABS,
+        "tab": tab,
+        "tab_counts": tab_counts,
+        "types": INBOX_TYPES,
+        "type": type_,
+        "type_counts": type_counts,
+        "type_total": sum(type_counts.values()),
+        "projects": projects,
+        "project": project,
+        "rows": rows,
+        "selected": selected,
+    }
+
+
+def find_item(context: dict[str, Any], key: str) -> Card | DoneCard | None:
+    """key → 受信箱の項目 (live を先に、無ければ完了)。"""
+    for card in context.get("items") or []:
+        if card.key == key:
+            return card
+    for card in context.get("done") or []:
+        if card.key == key:
+            return card
+    return None
+
+
+#: 受信箱の集計を使い回す時間 (秒)。サイドバーの件数と詳細ペインは、
+#: 一覧の poll が直前に作ったものを読む ——— 1 画面を開くたびに Conclair へ
+#: N+1 を 3 回撃たないため。一覧そのもの (poll) は毎回作り直す。
+_CACHE_SECONDS = 15.0
+_CACHE: tuple[float, dict[str, Any]] | None = None
+_CACHE_LOCK = asyncio.Lock()
+
+
+async def collect_cached(settings: Settings, *, fresh: bool = False) -> dict[str, Any]:
+    """``collect`` を ``_CACHE_SECONDS`` だけ使い回す。``fresh`` で必ず作り直す。"""
+    global _CACHE
+    async with _CACHE_LOCK:
+        now = time.monotonic()
+        if not fresh and _CACHE is not None and now - _CACHE[0] < _CACHE_SECONDS:
+            return _CACHE[1]
+        context = await collect(settings)
+        _CACHE = (time.monotonic(), context)
+        return context
+
+
+def _forget_cache() -> None:
+    global _CACHE
+    _CACHE = None
 
 
 # --- routes ----------------------------------------------------------------
 
 
+def _state(request: Request) -> dict[str, str]:
+    """URL のタブ・絞り込み・選択。知らない値は ``inbox_view`` が既定に倒す。"""
+    q = request.query_params
+    return {
+        "tab": q.get("tab", "new"),
+        "type_": q.get("type", ""),
+        "project": q.get("project", ""),
+        "selected": q.get("sel", ""),
+    }
+
+
 @router.get("/dashboard/decisions", response_class=HTMLResponse)
 async def board_page(request: Request) -> HTMLResponse:
-    """板そのもの。中身は下の fragment が運ぶ。
+    """受信箱そのもの。一覧と詳細は下の fragment が運ぶ。
 
-    URL は据え置き。ここは 302 の置き石だった (「増分 3 で本物の一覧に
-    差し替える」) ので、判断待ちを見に来た人の着地点がそのまま板になる。
+    URL は据え置き (Discord 通知や既存のリンクが指している)。タブ・
+    絞り込み・選択は query に載る ∴ リンクを貼れば同じ画面が開く。
     """
     settings = get_settings()
+    state = _state(request)
     return templates.TemplateResponse(
         request,
         "board.html",
@@ -1743,24 +2231,181 @@ async def board_page(request: Request) -> HTMLResponse:
             "active_page": "board",
             "done_days": settings.board_done_days,
             "ui_poll_seconds": settings.board_ui_poll_seconds,
+            "state": state,
         },
+        headers={"Cache-Control": _NO_STORE},
+    )
+
+
+async def _render_list(
+    request: Request,
+    settings: Settings,
+    *,
+    state: dict[str, str],
+    flash_error: str | None = None,
+) -> HTMLResponse:
+    context = await collect_cached(settings, fresh=True)
+    view = inbox_view(context, **state)
+    view["flash_error"] = flash_error
+    return templates.TemplateResponse(
+        request, "partials/inbox_list.html", view,
         headers={"Cache-Control": _NO_STORE},
     )
 
 
 @router.get("/dashboard/decisions/_board", response_class=HTMLResponse)
 async def board_fragment(request: Request) -> HTMLResponse:
-    """列 4 本 (HTMX の poll 先)。
+    """一覧 (HTMX の poll 先)。タブと絞り込みは query で受ける。
 
     ``_board`` は 1 セグメント ∴ 判断ページの
     ``/dashboard/decisions/{project}/{thread_id}`` (2 セグメント) とは
     衝突しない。
     """
-    context = await collect(get_settings())
+    return await _render_list(request, get_settings(), state=_state(request))
+
+
+@router.get("/dashboard/decisions/_item", response_class=HTMLResponse)
+async def board_item(request: Request, key: str = "") -> HTMLResponse:
+    """詳細ペイン 1 件。**poll しない** ——— 書きかけの補足が消えるため。"""
+    settings = get_settings()
+    context = await collect_cached(settings)
+    item = find_item(context, key) if key else None
+    detail = await build_item_detail(item, settings=settings) if item else None
     return templates.TemplateResponse(
-        request, "partials/board_columns.html", context,
+        request,
+        "partials/inbox_detail.html",
+        {
+            "item": item,
+            "requested_key": key,
+            "d": detail,
+            "lane_choices": INBOX_TABS[:3],
+        },
         headers={"Cache-Control": _NO_STORE},
     )
+
+
+async def build_item_detail(
+    item: Card | DoneCard, *, settings: Settings
+) -> dict[str, Any]:
+    """詳細ペインの中身。判断の材料と投稿フォームはここで組む。
+
+    **判断ページ (``decisions``) の関数を呼ぶ** ——— 「人の番か」「材料は
+    新鮮か」「選択肢は何か」「宛先の候補」「聞くべきだったかの対象」を
+    2 つ目の実装で答えない。取れないものは出さない (推測で埋めない):
+
+    - 材料が新鮮でない・無い → 選択肢・推奨・「聞かれていること」を出さない
+    - スレッドが読めない → フォームを出さず、判断ページと chatroom へ案内
+    """
+    out: dict[str, Any] = {
+        "done": isinstance(item, DoneCard),
+        "thread_ui_url": None,
+        "msg_id": getattr(item, "head_msg_id", None),
+        "question": "",
+        "question_heading": "聞かれていること",
+        "choices": [],
+        "recommendation": None,
+        "recommendation_reason": "",
+        "form": False,
+        "form_note": "",
+        "fetch_error": "",
+        "participant_choices": [],
+        "default_target": decisions.NO_TARGET_VALUE,
+        "no_target_value": decisions.NO_TARGET_VALUE,
+        "no_target_label": decisions.NO_TARGET_LABEL,
+        "freeform_only_value": decisions._FREEFORM_ONLY_VALUE,
+        "esc": None,
+        "esc_yes": None,
+        "esc_no": None,
+        "verification_unavailable": False,
+    }
+    project, thread_id = item.project, item.thread_id
+    if project and thread_id and decisions._is_addressable_id(str(project)) and (
+        decisions._is_addressable_id(str(thread_id))
+    ):
+        out["thread_ui_url"] = decisions._thread_page_url(str(project), str(thread_id))
+    if isinstance(item, DoneCard):
+        out["question_heading"] = "やることから外れた理由"
+        out["question"] = item.reason
+        return out
+    if item.kind != "decision" or not out["thread_ui_url"]:
+        # deploy 承認・Summon・PR の merge は、操作の場所が別にある
+        # (題名のリンク)。ここで判断フォームを出すと、押しても効かない。
+        out["form_note"] = "この項目の操作はリンク先で行います。"
+        return out
+
+    adapter = chatroom_tools._adapter()
+    try:
+        try:
+            result = await adapter.get_thread(
+                project=str(project), thread_id=str(thread_id), mode="full"
+            )
+        except Exception as e:  # noqa: BLE001
+            result = {"error_type": "Unreachable", "error": str(e)}
+    finally:
+        await adapter.close()
+    if decisions._is_error(result):
+        out["fetch_error"] = (
+            f"スレッドを読めませんでした（{result.get('error_type', '?')}: "
+            f"{result.get('error', '')}）。判断ページか chatroom で開いてください。"
+        )
+        return out
+
+    messages = result.get("messages") or []
+    thread_meta = result.get("thread") or {}
+    head = decisions._head_msg_id_from_thread(thread_meta)
+    out["msg_id"] = head or out["msg_id"]
+    material, _ok = await decisions._load_material(str(project), str(thread_id))
+    fresh = decisions._classify_judgement_state(material, head) == "fresh"
+    if fresh and material:
+        if item.ask == ASK_OPERATOR_WORK and material.get("operator_task"):
+            out["question"] = str(material.get("operator_task") or "")
+        else:
+            out["question"] = str(material.get("question") or "")
+        out["choices"] = decisions._choice_options_from_material(material)
+        out["recommendation"] = material.get("recommendation") or None
+        out["recommendation_reason"] = str(material.get("recommendation_reason") or "")
+
+    write_state = decisions._thread_write_state(thread_meta)
+    if not messages or write_state != "open":
+        out["form_note"] = (
+            "このスレッドは閉じています。" if write_state == "closed"
+            else "このスレッドの状態を判定できないため、投稿フォームを出していません。"
+        )
+        return out
+    if not await decisions._is_waiting_on_the_human(
+        str(project), str(thread_id), messages, thread_meta
+    ):
+        out["form_note"] = (
+            "いまは人の番ではないようです（判断ページで経緯を確認できます）。"
+        )
+        return out
+
+    parked_author = decisions._parked_author(messages[-1])
+    choices, _unknown, unavailable = await decisions._participant_choices_registered(
+        messages, parked_author
+    )
+    out["participant_choices"] = choices
+    out["default_target"] = decisions._resolve_default_target(parked_author, choices)
+    out["verification_unavailable"] = unavailable
+    out["form"] = True
+
+    # 「人に聞くべき判断だった？」は既存のラベル口 (``_esc_label``) に載せる。
+    # 対象が決まらなければ出さない (判断ページと同じ規則)。
+    from magickit.web import escalation_labels as el
+
+    esc = await el.build_judgement_label_fields(
+        project=str(project),
+        thread_id=str(thread_id),
+        messages=messages,
+        thread_meta=thread_meta,
+        material=material,
+        submitted=None,
+    )
+    if esc:
+        out["esc"] = esc
+        out["esc_yes"] = el.LABEL_SHOULD_ASK
+        out["esc_no"] = el.LABEL_SHOULD_NOT_ASK
+    return out
 
 
 @router.post("/dashboard/decisions/_lane", response_class=HTMLResponse)
@@ -1769,21 +2414,21 @@ async def board_set_lane(
     item_key: str = Form(...),
     lane: str = Form(...),
     fingerprint: str = Form(""),
+    tab: str = Form("new"),
+    type: str = Form(""),  # noqa: A002 - ワイヤ名
+    project: str = Form(""),
+    sel: str = Form(""),
 ) -> HTMLResponse:
-    """カードを列に置いて、板を描き直す。
+    """項目の状態 (未対応 / 対応中 / 保留) を変えて、一覧を描き直す。
 
     **完了 (``done``) は受け付けない。** 受け付ければ「実際には誰も
-    答えていないのに完了列にあるカード」が作れてしまい、この板が信用
+    答えていないのに完了にある項目」が作れてしまい、この受信箱が信用
     できるという性質がそこで終わる。完了は live 集合から落ちたことの
     言い換えでしかない (module docstring)。
 
-    描き直す対象は 1 枚ではなく板全体: 移動はカードを別の列へ動かす操作
-    なので、その場で差し替えると次の poll まで元の列に残る。
-
     ``actor`` は tailnet の identity を **記録として** 残すだけで、認可
-    ではない。lane は僕用の付箋で、書けても壊れるものが無い ∴ deploy
-    承認のような allowlist は置かない。CSRF だけは既存の判定を使う ———
-    他所のページから飛んでくる POST に意味は無いので、通す理由が無い。
+    ではない。状態は僕用の付箋で、書けても壊れるものが無い。CSRF だけは
+    既存の判定を使う。
     """
     settings = get_settings()
     error: str | None = None
@@ -1793,10 +2438,10 @@ async def board_set_lane(
     elif lane not in LANES:
         # done はここに来る。名指しで理由を返す (黙って弾かない)。
         error = (
-            "完了列にはドラッグで置けません。"
-            "決裁・承認・RESUME が実際に起きたときだけ移ります。"
+            "完了には手で移せません。"
+            "決裁・承認が実際に起きたときだけ移ります。"
             if lane == DONE_COLUMN[0]
-            else f"知らない列です: {lane!r}"
+            else f"知らない状態です: {lane!r}"
         )
     else:
         store = BoardLaneStore(db_path=settings.db_path)
@@ -1807,26 +2452,30 @@ async def board_set_lane(
                 fingerprint=fingerprint or None,
                 actor=_actor(request),
             )
-        except Exception as e:  # noqa: BLE001 - 板は描いたまま失敗を見せる
+        except Exception as e:  # noqa: BLE001 - 一覧は描いたまま失敗を見せる
             logger.warning(
                 "board: lane write failed", item_key=item_key, lane=lane, error=str(e)
             )
-            error = f"列を保存できませんでした ({e})"
+            error = f"状態を保存できませんでした ({e})"
 
-    context = await collect(settings)
-    context["flash_error"] = error
-    return templates.TemplateResponse(
-        request, "partials/board_columns.html", context,
-        headers={"Cache-Control": _NO_STORE},
-    )
+    state = {"tab": tab, "type_": type, "project": project, "selected": sel}
+    response = await _render_list(request, settings, state=state, flash_error=error)
+    if error is None:
+        # 詳細ペインは poll しない ∴ 状態の表示を描き直す合図だけ送る。
+        response.headers["HX-Trigger"] = "inbox-detail-refresh"
+    return response
 
 
 __all__ = [
     "router",
     "collect",
+    "collect_cached",
+    "inbox_view",
+    "read_loop_rows",
     "Card",
     "CardLink",
     "DoneCard",
-    "LANE_COLUMNS",
+    "INBOX_TABS",
+    "INBOX_TYPES",
     "DONE_COLUMN",
 ]

@@ -14,6 +14,7 @@ from magickit.config import get_settings
 
 # Import tool modules (will be registered via decorators)
 from magickit.mcp.tools import (
+    agent_session,
     chatroom,
     deploy,
     document,
@@ -158,6 +159,7 @@ rather than calling individual services separately.""",
     chatroom.register_tools(mcp, settings)
     loop_control.register_tools(mcp, settings)
     summon.register_tools(mcp, settings)
+    agent_session.register_tools(mcp, settings)
 
     # R-3: filing a deploy request is available everywhere; approving one
     # -- which is what actually restarts a service and applies migrations

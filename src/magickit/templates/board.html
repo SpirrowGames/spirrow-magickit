@@ -5,34 +5,56 @@
 {% block content %}
 <div class="page-header">
     <h1>やること</h1>
-    <p class="subtitle">
-        僕を待って止まっているもの。
-        <span class="muted">列はドラッグ、またはカード下のボタンで動かせます。</span>
-    </p>
+    <p class="subtitle">人の判断か作業を待っているもの。ループの「動きがない」は<a href="/dashboard/stops">停止</a>にあります。</p>
 </div>
 
 {#
-  板は board_ui_poll_seconds (既定 20) 秒ごとに描き直る。ドラッグ中に描き直すとカードが手から消える
-  ので、HTMX の trigger filter で掴んでいる間だけ poll を止める
-  (`board.js` が window.__boardDragging を立てる)。ボタン経由の移動は
-  この fragment 自身を swap するので、次の tick を待たずに反映される。
+  タブ・絞り込み・選択の今の値。一覧の poll (hx-include) と JS が読む。
+  一覧の fragment の外に置く: poll のたびに差し替わる場所に置くと、
+  押した直後の値が次の poll で古い値に戻る。
 #}
-<section id="board"
+<form id="inbox-state" hidden>
+    <input type="hidden" name="tab" value="{{ state.tab }}">
+    <input type="hidden" name="type" value="{{ state.type_ }}">
+    <input type="hidden" name="project" value="{{ state.project }}">
+    <input type="hidden" name="sel" value="{{ state.selected }}">
+</form>
+
+<div class="inbox">
+    {#
+      一覧 (タブ・絞り込み・行)。board_ui_poll_seconds ごとに描き直る。
+      絞り込みの select を開いている間は止める (inbox.js が
+      window.__inboxBusy を立てる) ——— 開いた select が手の中で閉じるため。
+    #}
+    <div id="inbox" class="inbox-listwrap"
          hx-get="/dashboard/decisions/_board"
-         hx-trigger="load, every {{ ui_poll_seconds }}s[!window.__boardDragging]"
+         hx-include="#inbox-state"
+         hx-trigger="load, every {{ ui_poll_seconds }}s[!window.__inboxBusy], inbox-refresh"
          hx-target="this"
          hx-swap="innerHTML">
-    <p class="loading">やることを集めています...</p>
-</section>
+        <p class="loading">やることを集めています...</p>
+    </div>
 
-<p class="board-trust muted">
-    <strong>完了列はドラッグでは作れません。</strong>
-    決裁・deploy 承認・RESUME が実際に起きて、板から落ちたカードだけが入ります
-    （直近 {{ done_days }} 日）。
-    列（新着 / 対応中 / 保留）は僕用の付箋で、AI 側の状態は動かしません。
+    {#
+      詳細。**poll しない** (書きかけの補足が消える)。行を選んだとき、
+      状態を変えたときだけ読み直す。
+    #}
+    <section id="inbox-detail" class="inbox-detail" aria-label="詳細" aria-live="polite"
+             {% if state.selected %}
+             hx-get="/dashboard/decisions/_item?key={{ state.selected | urlencode }}"
+             hx-trigger="load"
+             hx-swap="innerHTML"
+             {% endif %}>
+        <p class="inbox-detail-empty muted">左の一覧から選ぶと、ここに詳細が出ます。</p>
+    </section>
+</div>
+
+<p class="inbox-trust muted">
+    完了は手では移せません。決裁・承認が実際に起きて一覧から外れたものだけが入ります（直近 {{ done_days }} 日）。
+    未対応 / 対応中 / 保留 は自分用の付箋で、AI 側の状態は動かしません。
 </p>
 {% endblock %}
 
 {% block scripts %}
-<script src="/static/js/board.js"></script>
+<script src="/static/js/inbox.js"></script>
 {% endblock %}

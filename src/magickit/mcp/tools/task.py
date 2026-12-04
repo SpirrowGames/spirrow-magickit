@@ -16,6 +16,7 @@ import asyncio
 import hashlib
 import json
 import re
+import weakref
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
@@ -193,17 +194,66 @@ def _parse_json_result(result: Any) -> dict[str, Any]:
 # Module-level settings reference
 _settings: Settings | None = None
 
-# Per-project locks serialize the get_progress -> generate_id -> add_task
-# critical section so concurrent add_task calls cannot all read the same
-# max(task_id) snapshot and emit duplicate ids. dict.setdefault on a Lock
-# instance is safe under asyncio (no awaits in the path), so we don't need
-# a meta-lock to gate creation.
-_project_add_locks: dict[str, asyncio.Lock] = {}
+# One lock serializes every task write that goes through this process:
+# add / start / complete / block / delete / update (and the shortcuts and
+# the new append / release operations, which all go through update). It
+# replaced the per-project add_task locks: a lock keyed by the ``project``
+# string let ``project=""`` and an explicit id for the same project race
+# each other (thread T-magickit-conditional-task-update-atomic-append-
+# blocked-by-release, Obj-2-1). Pinned by
+# tests/unit/test_task_write_lock.py::test_every_task_write_waits_for_the_lock.
+#
+# What it does NOT cover: writers outside this process (another magickit
+# instance, Prismind called directly). Read at spirrow-prismind main
+# f55fe0b on 2026-11-30 (P-0): Prismind's update_task reads the row and
+# rewrites all of A:J with no revision and no expected-value check, so
+# anything re-read here afterwards is only what was visible at that moment.
+#
+# The lock is kept per running event loop. Production runs one loop, so
+# this is one lock for the process; the per-loop key only stops a lock
+# bound to an earlier test's loop from raising in the next one.
+_task_write_locks: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = (
+    weakref.WeakKeyDictionary()
+)
 
 
-def _get_project_add_lock(project: str) -> asyncio.Lock:
-    """Return the asyncio.Lock that serializes add_task for `project`."""
-    return _project_add_locks.setdefault(project, asyncio.Lock())
+def _get_task_write_lock() -> asyncio.Lock:
+    """Return the lock that serializes every task write in this process."""
+    loop = asyncio.get_running_loop()
+    lock = _task_write_locks.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _task_write_locks[loop] = lock
+    return lock
+
+
+def _notes_sha256(notes: str | None) -> str:
+    """SHA-256 (hex) of ``notes`` encoded as UTF-8; a missing value is ""."""
+    return hashlib.sha256((notes or "").encode("utf-8")).hexdigest()
+
+
+def _find_unique_task(
+    all_tasks: list[dict[str, Any]],
+    task_id: str,
+    phase: str,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Locate ``task_id`` (filtered by ``phase`` when given).
+
+    Returns ``(task, None)`` on a unique match, else ``(None, error)``.
+    """
+    matching = [
+        t for t in all_tasks
+        if t.get("task_id") == task_id and (not phase or t.get("phase") == phase)
+    ]
+    if not matching:
+        return None, f"Task {task_id} not found" + (f" in phase {phase}" if phase else "")
+    if len(matching) > 1:
+        phases = [t.get("phase") for t in matching]
+        return None, (
+            f"Task {task_id} is ambiguous (exists in phases: {phases}). "
+            "Specify phase parameter."
+        )
+    return matching[0], None
 
 
 def _extract_tasks_from_progress(progress: dict[str, Any]) -> list[dict[str, Any]]:
@@ -570,13 +620,12 @@ async def add_task_impl(
     warnings: list[str] = []
     progress: dict[str, Any] = {}
 
-    # Steps 1 + 5 (read-then-write) must be serialized per project, otherwise
-    # parallel add_task calls all see the same max(task_id) snapshot and emit
-    # the same id. Hold the lock from get_progress through Prismind.add_task,
+    # Steps 1 + 5 (read-then-write) must be serialized, otherwise parallel
+    # add_task calls all see the same max(task_id) snapshot and emit the same
+    # id. Hold the task write lock from get_progress through Prismind.add_task,
     # then release it before the slower follow-up steps (file attach, knowledge
     # save) which don't affect uniqueness.
-    add_lock = _get_project_add_lock(project)
-    async with add_lock:
+    async with _get_task_write_lock():
         # Step 1: Get current progress for task_id generation and phase detection
         try:
             progress = await prismind.get_progress(project=project, user=effective_user)
@@ -1158,76 +1207,79 @@ async def start_task_impl(
         timeout=settings.prismind_timeout,
     )
 
-    # Get current progress
-    try:
-        progress = await prismind.get_progress(project=project, user=effective_user)
-        all_tasks = _extract_tasks_from_progress(progress)
-    except Exception as e:
-        logger.error("Failed to get progress", error=str(e))
-        return {
-            "success": False,
-            "error": f"Failed to get task info: {e}",
-        }
+    # The read -> start_task section holds the task write lock; the slower
+    # context / attachment steps after it do not.
+    async with _get_task_write_lock():
+        # Get current progress
+        try:
+            progress = await prismind.get_progress(project=project, user=effective_user)
+            all_tasks = _extract_tasks_from_progress(progress)
+        except Exception as e:
+            logger.error("Failed to get progress", error=str(e))
+            return {
+                "success": False,
+                "error": f"Failed to get task info: {e}",
+            }
 
-    # Find target task (consider phase if specified)
-    target_task = None
-    matching_tasks = []
-    for task in all_tasks:
-        if task.get("task_id") == task_id:
-            if phase and task.get("phase") != phase:
-                continue
-            matching_tasks.append(task)
+        # Find target task (consider phase if specified)
+        target_task = None
+        matching_tasks = []
+        for task in all_tasks:
+            if task.get("task_id") == task_id:
+                if phase and task.get("phase") != phase:
+                    continue
+                matching_tasks.append(task)
 
-    if not matching_tasks:
-        return {
-            "success": False,
-            "error": f"Task {task_id} not found" + (f" in phase {phase}" if phase else ""),
-        }
+        if not matching_tasks:
+            return {
+                "success": False,
+                "error": f"Task {task_id} not found" + (f" in phase {phase}" if phase else ""),
+            }
 
-    if len(matching_tasks) > 1:
-        phases = [t.get("phase") for t in matching_tasks]
-        return {
-            "success": False,
-            "error": f"Task {task_id} is ambiguous (exists in phases: {phases}). Specify phase parameter.",
-        }
+        if len(matching_tasks) > 1:
+            phases = [t.get("phase") for t in matching_tasks]
+            return {
+                "success": False,
+                "error": f"Task {task_id} is ambiguous (exists in phases: {phases}). Specify phase parameter.",
+            }
 
-    target_task = matching_tasks[0]
+        target_task = matching_tasks[0]
 
-    # Check dependencies
-    warnings: list[str] = []
-    blocked_by = target_task.get("blocked_by", [])
-    if blocked_by:
-        completed_ids = {
-            t.get("task_id")
-            for t in all_tasks
-            if t.get("status") == "completed"
-        }
-        incomplete_deps = [dep for dep in blocked_by if dep not in completed_ids]
-        if incomplete_deps:
-            if not force:
-                return {
-                    "success": False,
-                    "error": f"Dependencies not completed: {incomplete_deps}",
-                    "incomplete_dependencies": incomplete_deps,
-                    "hint": "Use force=True to start anyway",
-                }
-            warnings.append(f"Starting with incomplete dependencies: {incomplete_deps}")
+        # Check dependencies
+        warnings: list[str] = []
+        blocked_by = target_task.get("blocked_by", [])
+        if blocked_by:
+            completed_ids = {
+                t.get("task_id")
+                for t in all_tasks
+                if t.get("status") == "completed"
+            }
+            incomplete_deps = [dep for dep in blocked_by if dep not in completed_ids]
+            if incomplete_deps:
+                if not force:
+                    return {
+                        "success": False,
+                        "error": f"Dependencies not completed: {incomplete_deps}",
+                        "incomplete_dependencies": incomplete_deps,
+                        "hint": "Use force=True to start anyway",
+                    }
+                warnings.append(f"Starting with incomplete dependencies: {incomplete_deps}")
 
-    # Start the task (pass phase to avoid ambiguity)
-    task_phase = target_task.get("phase", "")
-    try:
-        result = await prismind.start_task(
-            task_id=task_id,
-            phase=task_phase,
-            project=project,
-            user=effective_user,
-        )
-    except Exception as e:
-        logger.error("Failed to start task", error=str(e))
-        return {
-            "success": False,
-            "error": f"Failed to start task: {e}",
-        }
+        # Start the task (pass phase to avoid ambiguity)
+        task_phase = target_task.get("phase", "")
+        try:
+            result = await prismind.start_task(
+                task_id=task_id,
+                phase=task_phase,
+                project=project,
+                user=effective_user,
+            )
+        except Exception as e:
+            logger.error("Failed to start task", error=str(e))
+            return {
+                "success": False,
+                "error": f"Failed to start task: {e}",
+            }
 
     # Get related context
     context: dict[str, Any] = {}
@@ -1322,7 +1374,7 @@ async def start_task_impl(
     }
 
 
-async def complete_task_impl(
+async def _complete_task_unlocked(
     settings: Settings,
     task_id: str,
     phase: str = "",
@@ -1466,6 +1518,28 @@ async def complete_task_impl(
 
 
 async def block_task_impl(
+    settings: Settings,
+    task_id: str,
+    reason: str,
+    phase: str = "",
+    blocked_by: list[str] | None = None,
+    project: str = "",
+    user: str = "",
+) -> dict[str, Any]:
+    """Block task under the task write lock; see ``_block_task_unlocked``."""
+    async with _get_task_write_lock():
+        return await _block_task_unlocked(
+            settings=settings,
+            task_id=task_id,
+            reason=reason,
+            phase=phase,
+            blocked_by=blocked_by,
+            project=project,
+            user=user,
+        )
+
+
+async def _block_task_unlocked(
     settings: Settings,
     task_id: str,
     reason: str,
@@ -1744,6 +1818,28 @@ async def delete_task_impl(
     cascade_unblock: bool = True,
     user: str = "",
 ) -> dict[str, Any]:
+    """Delete task under the task write lock; see ``_delete_task_unlocked``."""
+    async with _get_task_write_lock():
+        return await _delete_task_unlocked(
+            settings=settings,
+            task_id=task_id,
+            phase=phase,
+            project=project,
+            check_dependencies=check_dependencies,
+            cascade_unblock=cascade_unblock,
+            user=user,
+        )
+
+
+async def _delete_task_unlocked(
+    settings: Settings,
+    task_id: str,
+    phase: str = "",
+    project: str = "",
+    check_dependencies: bool = True,
+    cascade_unblock: bool = True,
+    user: str = "",
+) -> dict[str, Any]:
     """Delete a task with dependency impact analysis.
 
     Args:
@@ -1809,7 +1905,7 @@ async def delete_task_impl(
     }
 
 
-async def update_task_impl(
+async def _update_task_unlocked(
     settings: Settings,
     task_id: str,
     phase: str = "",
@@ -1913,6 +2009,410 @@ async def update_task_impl(
         "message": result.get("message"),
         "error": result.get("error"),
     }
+
+
+async def complete_task_impl(
+    settings: Settings,
+    task_id: str,
+    phase: str = "",
+    notes: str = "",
+    learnings: str = "",
+    project: str = "",
+    user: str = "",
+    auto_unblock: bool = False,
+) -> dict[str, Any]:
+    """Complete a task under the task write lock; optionally release dependents.
+
+    With ``auto_unblock=True`` and an explicit ``project``, the completed
+    task's id is removed from the ``blocked_by`` of the tasks that list it,
+    inside the same lock (P-4). status is never changed. The completion
+    result and the release result are reported separately: a release that
+    fails does not turn a successful completion into a failure, and
+    ``release_satisfied_dependencies`` is the retry entry point.
+
+    ``auto_unblock=True`` with ``project=""`` completes the task and skips
+    the release, reporting ``unblock_skipped`` (Obj-3-1).
+    """
+    async with _get_task_write_lock():
+        result = await _complete_task_unlocked(
+            settings=settings,
+            task_id=task_id,
+            phase=phase,
+            notes=notes,
+            learnings=learnings,
+            project=project,
+            user=user,
+        )
+        if not auto_unblock or not result.get("success"):
+            return result
+        if not project:
+            result["unblock_skipped"] = "project is required for auto_unblock"
+            return result
+
+        effective_user = user or get_current_user()
+        prismind = PrismindAdapter(
+            sse_url=settings.prismind_url,
+            timeout=settings.prismind_timeout,
+        )
+        try:
+            progress = await prismind.get_progress(project=project, user=effective_user)
+            all_tasks = _extract_tasks_from_progress(progress)
+        except Exception as e:
+            result["unblock"] = {
+                "success": False,
+                "error": f"Failed to re-read progress for release: {e}",
+                "released": [],
+                "failed": [],
+                "dependencies_satisfied_but_blocked": [],
+            }
+            return result
+        result["unblock"] = await _release_satisfied_dependencies_locked(
+            settings=settings,
+            all_tasks=all_tasks,
+            project=project,
+            user=effective_user,
+            scope_task_id=task_id,
+        )
+        return result
+
+
+async def update_task_impl(
+    settings: Settings,
+    task_id: str,
+    phase: str = "",
+    name: str | None = None,
+    description: str | None = None,
+    status: str | None = None,
+    priority: str | None = None,
+    category: str | None = None,
+    blocked_by: list[str] | None = None,
+    blockers: list[str] | None = None,
+    new_phase: str | None = None,
+    project: str = "",
+    user: str = "",
+    expected_status: str | None = None,
+    expected_notes_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Update a task under the task write lock, optionally conditionally (P-1).
+
+    With neither ``expected_*`` given, this is the unconditional update it
+    always was (``project=""`` still means the current project).
+
+    With either given, ``project`` must be explicit; the task is read with
+    that project id, compared, and written with the same id. A mismatch
+    writes nothing and returns ``conflict: true`` with the current values.
+    ``expected_notes_sha256`` is the hex SHA-256 of the notes as UTF-8
+    (see ``_notes_sha256``).
+    """
+    async with _get_task_write_lock():
+        conditional = expected_status is not None or expected_notes_sha256 is not None
+        if conditional:
+            if not project:
+                return {
+                    "success": False,
+                    "error": "project is required for conditional update",
+                }
+            effective_user = user or get_current_user()
+            prismind = PrismindAdapter(
+                sse_url=settings.prismind_url,
+                timeout=settings.prismind_timeout,
+            )
+            try:
+                progress = await prismind.get_progress(project=project, user=effective_user)
+                all_tasks = _extract_tasks_from_progress(progress)
+            except Exception as e:
+                return {
+                    "success": False,
+                    "error": f"Failed to read task for conditional update: {e}",
+                }
+            current_task, error = _find_unique_task(all_tasks, task_id, phase)
+            if current_task is None:
+                return {"success": False, "error": error}
+            current = {
+                "status": current_task.get("status", ""),
+                "notes_sha256": _notes_sha256(current_task.get("notes")),
+            }
+            if (
+                (expected_status is not None and current["status"] != expected_status)
+                or (
+                    expected_notes_sha256 is not None
+                    and current["notes_sha256"] != expected_notes_sha256
+                )
+            ):
+                return {
+                    "success": False,
+                    "conflict": True,
+                    "task_id": task_id,
+                    "project": project,
+                    "current": current,
+                    "error": "task changed since the expected values were read",
+                }
+            phase = current_task.get("phase", phase)
+
+        return await _update_task_unlocked(
+            settings=settings,
+            task_id=task_id,
+            phase=phase,
+            name=name,
+            description=description,
+            status=status,
+            priority=priority,
+            category=category,
+            blocked_by=blocked_by,
+            blockers=blockers,
+            new_phase=new_phase,
+            project=project,
+            user=user,
+        )
+
+
+async def append_task_notes_impl(
+    settings: Settings,
+    task_id: str,
+    text: str,
+    project: str,
+    phase: str = "",
+    separator: str = "\n",
+    expected_status: str | None = None,
+    user: str = "",
+) -> dict[str, Any]:
+    """Append ``text`` to a task's notes in one locked read-join-write (P-2).
+
+    Inside the task write lock: read the notes as ``old``, write
+    ``expected = old + separator + text`` (just ``text`` when ``old`` is
+    empty), re-read, and report ``success: true`` only when the re-read
+    notes equal ``expected`` in full. ``notes_sha256`` is the SHA-256 of
+    ``expected`` as UTF-8. ``project`` must be explicit and the same id is
+    used for the read, the write and the re-read (Obj-3-1).
+
+    Guarantee: the re-read is what was visible at that moment. A writer
+    outside this process that overwrites the notes afterwards is not
+    detected (P-3).
+    """
+    if not project:
+        return {"success": False, "error": "project is required for append_task_notes"}
+    if not text:
+        return {"success": False, "error": "text must not be empty"}
+
+    effective_user = user or get_current_user()
+    prismind = PrismindAdapter(
+        sse_url=settings.prismind_url,
+        timeout=settings.prismind_timeout,
+    )
+    async with _get_task_write_lock():
+        try:
+            progress = await prismind.get_progress(project=project, user=effective_user)
+            all_tasks = _extract_tasks_from_progress(progress)
+        except Exception as e:
+            return {"success": False, "error": f"Failed to read task notes: {e}"}
+        current_task, error = _find_unique_task(all_tasks, task_id, phase)
+        if current_task is None:
+            return {"success": False, "error": error}
+        if expected_status is not None and current_task.get("status", "") != expected_status:
+            return {
+                "success": False,
+                "conflict": True,
+                "task_id": task_id,
+                "project": project,
+                "current": {
+                    "status": current_task.get("status", ""),
+                    "notes_sha256": _notes_sha256(current_task.get("notes")),
+                },
+                "error": "task status differs from expected_status",
+            }
+
+        task_phase = current_task.get("phase", "")
+        old = current_task.get("notes") or ""
+        expected = f"{old}{separator}{text}" if old else text
+
+        write = await _update_task_unlocked(
+            settings=settings,
+            task_id=task_id,
+            phase=task_phase,
+            description=expected,
+            project=project,
+            user=effective_user,
+        )
+        if not write.get("success"):
+            return {
+                "success": False,
+                "task_id": task_id,
+                "project": project,
+                "error": write.get("error") or write.get("message") or "update_task failed",
+            }
+
+        try:
+            verify = await prismind.get_progress(project=project, user=effective_user)
+            verify_task, verify_error = _find_unique_task(
+                _extract_tasks_from_progress(verify), task_id, task_phase
+            )
+        except Exception as e:
+            verify_task, verify_error = None, f"Failed to re-read task notes: {e}"
+        if verify_task is None:
+            return {
+                "success": False,
+                "task_id": task_id,
+                "project": project,
+                "error": f"write not confirmed: {verify_error}",
+            }
+        observed = verify_task.get("notes") or ""
+        if observed != expected:
+            return {
+                "success": False,
+                "task_id": task_id,
+                "project": project,
+                "error": "write not confirmed: re-read notes differ from the value written",
+                "observed_notes_sha256": _notes_sha256(observed),
+                "expected_notes_sha256": _notes_sha256(expected),
+            }
+        return {
+            "success": True,
+            "task_id": task_id,
+            "phase": task_phase,
+            "project": project,
+            "notes_sha256": _notes_sha256(expected),
+        }
+
+
+async def _release_satisfied_dependencies_locked(
+    settings: Settings,
+    all_tasks: list[dict[str, Any]],
+    project: str,
+    user: str,
+    scope_task_id: str | None = None,
+) -> dict[str, Any]:
+    """Remove completed ids from ``blocked_by``. Caller MUST hold the task write lock.
+
+    Takes no lock itself, so ``complete_task_impl`` can call it from inside
+    the lock it already holds (Obj-2-2); ``release_satisfied_dependencies_impl``
+    is the public entry point that takes the lock.
+
+    For every task whose ``blocked_by`` lists a completed task (only the
+    ``scope_task_id`` when given), write ``blocked_by`` without the
+    completed ids. status is never changed (Obj-1-5): tasks touched here
+    whose ``blocked_by`` is now empty but whose status is ``blocked`` are
+    listed in ``dependencies_satisfied_but_blocked``. A task with nothing
+    to remove is not written, so calling this again is safe.
+
+    A dependency id is released only when it names exactly one task in the
+    project and that task is completed. An id that occurs in more than one
+    phase cannot be resolved from ``blocked_by`` (which carries no phase),
+    so it is kept and reported in ``ambiguous_dependencies`` instead of
+    removed — removal would destroy dependency information that no later
+    check could recover. Pinned by
+    tests/unit/test_task_write_lock.py::test_release_keeps_ambiguous_duplicate_id
+    and ::test_complete_auto_unblock_keeps_ambiguous_duplicate_id.
+    """
+    occurrences: dict[str, int] = {}
+    for t in all_tasks:
+        tid_ = t.get("task_id")
+        if tid_:
+            occurrences[tid_] = occurrences.get(tid_, 0) + 1
+    ambiguous_ids = {i for i, n in occurrences.items() if n > 1}
+    completed_ids = {
+        t.get("task_id")
+        for t in all_tasks
+        if t.get("status") == "completed" and t.get("task_id") not in ambiguous_ids
+    }
+    if scope_task_id is not None:
+        removable = {scope_task_id} & completed_ids
+    else:
+        removable = completed_ids
+
+    released: list[dict[str, Any]] = []
+    failed: list[dict[str, Any]] = []
+    satisfied_but_blocked: list[str] = []
+    ambiguous: list[dict[str, Any]] = []
+    for t in all_tasks:
+        blocked_by = [d for d in (t.get("blocked_by") or []) if d]
+        amb = [
+            d for d in blocked_by
+            if d in ambiguous_ids and (scope_task_id is None or d == scope_task_id)
+        ]
+        if amb:
+            ambiguous.append({
+                "task_id": t.get("task_id", ""),
+                "phase": t.get("phase", ""),
+                "dependencies": amb,
+            })
+        removed = [d for d in blocked_by if d in removable]
+        if not removed:
+            continue
+        remaining = [d for d in blocked_by if d not in removable]
+        tid = t.get("task_id", "")
+        try:
+            write = await _update_task_unlocked(
+                settings=settings,
+                task_id=tid,
+                phase=t.get("phase", ""),
+                blocked_by=remaining,
+                project=project,
+                user=user,
+            )
+        except Exception as e:  # defensive: the unlocked update already catches
+            write = {"success": False, "error": str(e)}
+        if not write.get("success"):
+            failed.append({
+                "task_id": tid,
+                "phase": t.get("phase", ""),
+                "error": write.get("error") or write.get("message") or "update_task failed",
+            })
+            continue
+        released.append({
+            "task_id": tid,
+            "phase": t.get("phase", ""),
+            "removed": removed,
+            "remaining": remaining,
+        })
+        if not remaining and t.get("status") == "blocked":
+            satisfied_but_blocked.append(tid)
+
+    return {
+        "success": not failed,
+        "released": released,
+        "failed": failed,
+        "dependencies_satisfied_but_blocked": satisfied_but_blocked,
+        "ambiguous_dependencies": ambiguous,
+    }
+
+
+async def release_satisfied_dependencies_impl(
+    settings: Settings,
+    project: str,
+    task_id: str | None = None,
+    user: str = "",
+) -> dict[str, Any]:
+    """Public, repeatable release of satisfied dependencies (P-4 retry entry).
+
+    Takes the task write lock, reads the project with the explicit
+    ``project`` id, and removes completed ids from ``blocked_by`` (only
+    ``task_id`` when given). status is never changed.
+    """
+    if not project:
+        return {
+            "success": False,
+            "error": "project is required for release_satisfied_dependencies",
+        }
+    effective_user = user or get_current_user()
+    prismind = PrismindAdapter(
+        sse_url=settings.prismind_url,
+        timeout=settings.prismind_timeout,
+    )
+    async with _get_task_write_lock():
+        try:
+            progress = await prismind.get_progress(project=project, user=effective_user)
+            all_tasks = _extract_tasks_from_progress(progress)
+        except Exception as e:
+            return {"success": False, "error": f"Failed to get progress: {e}"}
+        result = await _release_satisfied_dependencies_locked(
+            settings=settings,
+            all_tasks=all_tasks,
+            project=project,
+            user=effective_user,
+            scope_task_id=task_id or None,
+        )
+    result["project"] = project
+    return result
 
 
 # === Shortcut/Convenience Functions ===
@@ -2293,6 +2793,7 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
         learnings: str = "",
         project: str = "",
         user: str = "",
+        auto_unblock: bool = False,
     ) -> dict[str, Any]:
         """Complete a task with knowledge recording.
 
@@ -2308,8 +2809,11 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
             phase: Phase name (required; pass empty string to auto-resolve when task_id is unique across all phases)
             notes: Completion notes
             learnings: Key learnings to record as knowledge
-            project: Project ID (empty for current)
+            project: Project ID (empty for current; auto_unblock needs it explicit)
             user: User identifier for multi-user support (auto-detected if empty)
+            auto_unblock: Also remove this task's id from dependents' blocked_by
+                (status is not changed). Default False. With project="" the
+                release is skipped and reported as unblock_skipped.
 
         Returns:
             Dict with completion status, unblocked tasks, and next recommendation
@@ -2325,6 +2829,7 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
             learnings=learnings,
             project=project,
             user=user,
+            auto_unblock=auto_unblock,
         )
 
     @mcp.tool()
@@ -2467,6 +2972,8 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
         new_phase: str | None = None,
         project: str = "",
         user: str = "",
+        expected_status: str | None = None,
+        expected_notes_sha256: str | None = None,
     ) -> dict[str, Any]:
         """Update a task with any combination of fields.
 
@@ -2487,8 +2994,18 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
             blocked_by: New blocked_by list (task dependencies)
             blockers: New blockers list (obstacles)
             new_phase: Target phase for moving the task
-            project: Project ID (empty for current)
+            project: Project ID (empty for current; required when expected_* is set)
             user: User identifier for multi-user support (auto-detected if empty)
+            expected_status: Write only if the current status equals this
+            expected_notes_sha256: Write only if SHA-256 (hex, UTF-8) of the
+                current notes equals this. On mismatch nothing is written and
+                the result carries conflict=true and the current values.
+
+        CONCURRENCY LIMIT: the expected_* check and the write are serialized
+        only against other task writes made through this magickit server
+        process. Prismind has no atomic compare-and-save, so a writer in
+        another process (another magickit instance, or Prismind directly)
+        can still write between the check and the write.
 
         Returns:
             Dict with updated fields and phase move info
@@ -2509,6 +3026,89 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
             blockers=blockers,
             new_phase=new_phase,
             project=project,
+            user=user,
+            expected_status=expected_status,
+            expected_notes_sha256=expected_notes_sha256,
+        )
+
+    @mcp.tool()
+    async def append_task_notes(
+        task_id: str,
+        text: str,
+        project: str,
+        phase: str = "",
+        separator: str = "\n",
+        expected_status: str | None = None,
+        user: str = "",
+    ) -> dict[str, Any]:
+        """Append text to a task's notes in one serialized read-join-write.
+
+        USE THIS WHEN: Adding to a task's notes without losing a concurrent
+        append made through this same magickit server process
+        (update_task's description overwrites the notes).
+
+        CONCURRENCY LIMIT: appends are serialized only within this server
+        process. Two processes (another magickit instance, or a direct
+        Prismind writer) can read the same notes and overwrite each other's
+        append; each may still report success, because the re-read only
+        shows the notes at the moment it ran.
+
+        Args:
+            task_id: Task ID (required)
+            text: Text to append (must not be empty)
+            project: Project ID (required; empty is refused)
+            phase: Phase name (empty to auto-resolve a unique task_id)
+            separator: Inserted between the existing notes and text
+            expected_status: Append only if the current status equals this
+            user: User identifier (auto-detected if empty)
+
+        Returns:
+            Dict with success and notes_sha256 (SHA-256 of the notes written).
+            success is true only when the re-read notes equal the value written.
+        """
+        if _settings is None:
+            raise RuntimeError("Settings not initialized")
+
+        return await append_task_notes_impl(
+            settings=_settings,
+            task_id=task_id,
+            text=text,
+            project=project,
+            phase=phase,
+            separator=separator,
+            expected_status=expected_status,
+            user=user,
+        )
+
+    @mcp.tool()
+    async def release_satisfied_dependencies(
+        project: str,
+        task_id: str = "",
+        user: str = "",
+    ) -> dict[str, Any]:
+        """Remove completed task ids from blocked_by; safe to call repeatedly.
+
+        USE THIS WHEN: Retrying a failed auto_unblock, or clearing stale
+        dependencies across a project. status is never changed; tasks left
+        blocked with no remaining dependencies are listed for a person.
+
+        Args:
+            project: Project ID (required; empty is refused)
+            task_id: Only release dependencies on this completed task (empty for all)
+            user: User identifier (auto-detected if empty)
+
+        Returns:
+            Dict with released, failed, dependencies_satisfied_but_blocked,
+            and ambiguous_dependencies (ids that occur in more than one phase
+            are kept in blocked_by and listed here, never removed).
+        """
+        if _settings is None:
+            raise RuntimeError("Settings not initialized")
+
+        return await release_satisfied_dependencies_impl(
+            settings=_settings,
+            project=project,
+            task_id=task_id or None,
             user=user,
         )
 

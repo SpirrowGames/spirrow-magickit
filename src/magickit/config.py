@@ -208,6 +208,14 @@ class Settings(BaseSettings):
     # This is a *suspicion* threshold, not a fact -- see web/ops.py.
     ops_stall_minutes: int = Field(default=30)
 
+    # 停止ページ (`/dashboard/stops`)。「動きなし」の判定そのものは上の
+    # ``ops_stall_minutes`` を使う (全ページで 1 つ)。ここにあるのは表示だけ:
+    # 動きなしがこの時間を超えた行を注意の色にする。
+    stops_long_stall_hours: int = Field(default=24, ge=1)
+    # 送り元 (stall ledger の報告元 host) の役割の表示名。host 名 → 説明。
+    # 無い host は「停止監視の報告元」と出す (推測で埋めない)。
+    stops_source_roles: dict[str, str] = Field(default_factory=dict)
+
     # Board (`/dashboard/decisions`): how far back the 完了 column looks.
     # The column is not a log -- it exists so that acting on a card gives
     # visible feedback that it left the board, and so a card that vanished
@@ -332,6 +340,27 @@ class Settings(BaseSettings):
     # config/github/executor-tags-create.ruleset.json, or GitHub refuses
     # the ref. Read only when executor_pool_enabled is true.
     executor_tag_pat_env: str = Field(default="GITHUB_MCP_PAT_IMPLEMENTER")
+
+    # 停止監視 (stall ledger) の途絶を Discord に知らせる watcher
+    # (core/stop_ledger_watch.py)。URL は秘密なので YAML (repo に入る) ではなく
+    # env ``MAGICKIT_STOP_LEDGER_DISCORD_WEBHOOK_URL`` で渡すのが本筋
+    # (YAML の ``stop_ledger.discord_webhook_url`` も読む)。未設定なら watcher は
+    # 回るが何も送らない。
+    stop_ledger_discord_webhook_url: str | None = Field(default=None)
+    # 正の値に限る: 0 以下だと ``watch_forever`` の sleep / wait_for が即座に
+    # 終わり、失敗ログを出し続ける空回りになる。bool も拒否する (lax int だと
+    # ``true`` が 1 秒になる)。Pinned by
+    # ``tests/unit/test_stop_ledger_watch_interval_config.py``.
+    stop_ledger_watch_interval_seconds: int = Field(default=300, gt=0)
+
+    @field_validator("stop_ledger_watch_interval_seconds", mode="before")
+    @classmethod
+    def _watch_interval_is_not_a_bool(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError(
+                "stop_ledger.watch_interval_seconds must be an integer, not a bool."
+            )
+        return value
 
     digest_on_demand_enabled: bool = Field(default=True)
     # The only thing in Magickit that would start consuming the local GPU
@@ -631,6 +660,13 @@ class Settings(BaseSettings):
         if ops := yaml_config.get("ops"):
             flat_config["ops_stall_minutes"] = ops.get("stall_minutes")
 
+        # Stops page settings
+        if stops := yaml_config.get("stops"):
+            if "long_stall_hours" in stops:
+                flat_config["stops_long_stall_hours"] = stops.get("long_stall_hours")
+            if "source_roles" in stops:
+                flat_config["stops_source_roles"] = stops.get("source_roles") or {}
+
         # Board view settings
         #
         # ``if board:`` (not ``is not None``) guards this block so that
@@ -690,6 +726,15 @@ class Settings(BaseSettings):
                 flat_config["deploy_approver_logins"] = list(
                     deploy.get("approver_logins") or []
                 )
+
+        # Stall-ledger stale notice. Each key only when present, so an env
+        # var still wins when the YAML leaves it out.
+        if stop_ledger := yaml_config.get("stop_ledger"):
+            for yaml_key, field in (
+                ("discord_webhook_url", "stop_ledger_discord_webhook_url"),
+                ("watch_interval_seconds", "stop_ledger_watch_interval_seconds"),
+            ):
+                flat_config[field] = stop_ledger.get(yaml_key)
 
         # Chatroom thread digests. `False` survives the None-strip below, so
         # `sweeper_enabled: false` in YAML does take effect.

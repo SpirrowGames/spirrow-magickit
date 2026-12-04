@@ -51,7 +51,17 @@ ops:
   # 「停止疑い」と表示する。1 ターン (実装なら数分) をまたげる長さで、
   # かつ「夜中に落ちていた」を翌朝まで気づかない長さにはしない。
   # これは推測であって観測ではない (web/ops.py を参照)。
+  # **「動きなし」の唯一の定義。** 稼働状況・停止ページ・サイドバーの件数が
+  # すべてこの値を使う (web/ops.py の stall_seconds)。
   stall_minutes: 30
+
+# 停止ページ (/dashboard/stops)
+stops:
+  # 動きなしがこの時間 (時間) を超えたループの行を注意の色にする。判定ではなく表示。
+  long_stall_hours: 24
+  # 送り元 (stall ledger の報告元 host) の役割の表示名。無い host は
+  # 「停止監視の報告元」と出る。
+  source_roles: {}
 
 # PR 一覧 (/dashboard/prs)
 # org の open PR 全部から「マージ待ち（次: merge クリック）」と「停滞」を出す。

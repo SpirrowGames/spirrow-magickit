@@ -16,6 +16,7 @@ This package contains tool implementations for the Magickit MCP server:
 - progress: Progress tracking, burndown charts, and velocity
 - quality: Quality gate definitions and checking
 - reporting: Status reports, release notes, and performance analysis
+- agent_session: session_declare, the writer of Conclair's agent_sessions (T45)
 """
 
 from magickit.mcp.tools import (

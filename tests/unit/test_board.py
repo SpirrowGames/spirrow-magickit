@@ -16,7 +16,7 @@ Two properties carry the whole design:
 from __future__ import annotations
 
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -31,7 +31,7 @@ from magickit.main import create_app
 from magickit.web import board
 from tests.route_table import route_table, sole_handler
 
-NOW = datetime(2026, 9, 2, 12, 0, 0, tzinfo=timezone.utc)
+NOW = datetime(2026, 9, 2, 12, 0, 0, tzinfo=UTC)
 
 
 def _ago(minutes: float) -> str:
@@ -210,7 +210,11 @@ async def _collect(adapter, settings, *, now=NOW):
 
 
 def _cards(context):
-    return [c for column in context["columns"].values() for c in column]
+    return list(context["items"])
+
+
+def _lane(context, lane):
+    return [c for c in context["items"] if c.lane == lane]
 
 
 def _no_deploys(monkeypatch):
@@ -356,7 +360,7 @@ async def test_deploy_approvals_survive_a_conclair_outage(
 
 
 @pytest.mark.asyncio
-async def test_only_held_and_stalled_loops_get_a_card(temp_db_path, monkeypatch):
+async def test_loops_are_classified_but_never_inbox_items(temp_db_path, monkeypatch):
     """`running` needs nothing from me; `unmanaged` never will.
 
     An old scratch project with no conductor would otherwise sit on the
@@ -396,8 +400,16 @@ async def test_only_held_and_stalled_loops_get_a_card(temp_db_path, monkeypatch)
 
     context = await _collect(adapter, _settings(temp_db_path))
 
-    loops = sorted(c.project for c in _cards(context) if c.kind == "loop")
-    assert loops == ["held-one", "stalled-one"]
+    # ループはもう受信箱の項目ではない (人の判断待ちではない ∴ 停止ページ)。
+    assert [c for c in _cards(context) if c.kind == "loop"] == []
+    # 判定そのものは残っていて、停止ページとサイドバーが読む。
+    statuses = {r.project: r.status for r in context["loop_rows"]}
+    assert statuses == {
+        "running-one": "running",
+        "held-one": "held",
+        "stalled-one": "stalled",
+        "never-managed": "unmanaged",
+    }
 
 
 # --- lanes ----------------------------------------------------------------
@@ -414,7 +426,7 @@ async def test_untouched_cards_are_new_without_writing_a_row(
 
     context = await _collect(adapter, _settings(temp_db_path))
 
-    assert len(context["columns"]["new"]) == 1
+    assert len(_lane(context, "new")) == 1
     assert await BoardLaneStore(db_path=temp_db_path).read_lanes() == {}
 
 
@@ -449,7 +461,7 @@ async def test_a_card_that_changed_under_you_says_so(temp_db_path, monkeypatch):
 
     context = await _collect(adapter, _settings(temp_db_path))
 
-    card = context["columns"]["doing"][0]
+    card = _lane(context, "doing")[0]
     assert card.changed is True
     assert card.moved_by == "t"
 
@@ -467,7 +479,7 @@ async def test_an_unmoved_card_is_not_flagged_as_changed(
 
     context = await _collect(adapter, _settings(temp_db_path))
 
-    assert context["columns"]["doing"][0].changed is False
+    assert _lane(context, "doing")[0].changed is False
 
 
 # --- 完了列 ---------------------------------------------------------------
@@ -591,7 +603,7 @@ async def test_done_is_refused_by_the_lane_endpoint(temp_db_path, monkeypatch):
             )
 
     assert response.status_code == 200
-    assert "完了列にはドラッグで置けません" in response.text
+    assert "完了には手で移せません" in response.text
     assert await BoardLaneStore(db_path=temp_db_path).read_lanes() == {}
 
 
@@ -612,7 +624,7 @@ async def test_an_unknown_lane_is_refused(temp_db_path, monkeypatch):
                 data={"item_key": "k", "lane": "archive", "fingerprint": ""},
             )
 
-    assert "知らない列です" in response.text
+    assert "知らない状態です" in response.text
     assert await BoardLaneStore(db_path=temp_db_path).read_lanes() == {}
 
 
@@ -665,11 +677,14 @@ async def test_a_lane_move_lands_and_the_whole_board_comes_back(
 
     lanes = await BoardLaneStore(db_path=temp_db_path).read_lanes()
     assert lanes["decision:p:T-1"]["lane"] == "doing"
-    # The response is the board, not one card: a move changes which column
-    # the card is in, so a single-card swap would leave it under the wrong
-    # heading until the next poll.
-    assert 'data-dropzone="new"' in response.text
-    assert 'data-dropzone="parked"' in response.text
+    # The response is the whole list (tabs + rows), not one card: a move
+    # changes which tab the item is under, so the counts must redraw too.
+    assert 'data-tab="new"' in response.text
+    assert 'data-tab="parked"' in response.text
+    # The item left 未対応 (the tab the form was on) ...
+    assert 'data-key="decision:p:T-1"' not in response.text
+    # ... and the detail pane, which does not poll, is told to redraw.
+    assert response.headers.get("HX-Trigger") == "inbox-detail-refresh"
 
 
 # --- routing --------------------------------------------------------------
@@ -701,14 +716,14 @@ async def _board_page_html(settings: Settings) -> str:
 async def test_board_polls_at_the_configured_interval(temp_db_path):
     html = await _board_page_html(_settings(temp_db_path, board_ui_poll_seconds=45))
 
-    assert 'hx-trigger="load, every 45s[!window.__boardDragging]"' in html
+    assert 'hx-trigger="load, every 45s[!window.__inboxBusy], inbox-refresh"' in html
 
 
 @pytest.mark.asyncio
 async def test_board_polls_every_20s_by_default(temp_db_path):
     html = await _board_page_html(_settings(temp_db_path))
 
-    assert 'hx-trigger="load, every 20s[!window.__boardDragging]"' in html
+    assert 'hx-trigger="load, every 20s[!window.__inboxBusy], inbox-refresh"' in html
 
 
 def test_zero_ui_poll_seconds_is_refused(temp_db_path):
@@ -737,23 +752,30 @@ def test_the_board_fragments_do_not_collide_with_the_judgement_page():
 
 
 @pytest.mark.asyncio
-async def test_the_done_column_has_no_dropzone(temp_db_path, monkeypatch):
+async def test_nothing_on_the_page_moves_an_item_into_done(temp_db_path, monkeypatch):
     """The refusal in the handler is a rule; this is the same rule expressed
-    as structure -- there is nowhere on the page to drop a card into 完了."""
+    as structure -- no button anywhere posts ``lane=done``."""
     _no_deploys(monkeypatch)
+    await _put_material(temp_db_path)
     settings = _settings(temp_db_path)
 
     app = create_app()
     transport = httpx.ASGITransport(app=app)
-    with patch.object(board, "get_settings", return_value=settings), \
-         patch.object(board, "ChatroomAdapter", return_value=_adapter()):
+    board._forget_cache()
+    with patch.object(board, "get_settings", return_value=settings),          patch.object(board, "ChatroomAdapter", return_value=_adapter(
+             threads={"p": [_thread()]})),          patch.object(board.chatroom_tools, "_adapter", return_value=_adapter(
+             threads={"p": [_thread()]})):
         async with httpx.AsyncClient(
             transport=transport, base_url="http://test"
         ) as client:
             html = (await client.get("/dashboard/decisions/_board")).text
+            html += (
+                await client.get("/dashboard/decisions/_item?key=decision:p:T-1")
+            ).text
 
-    zones = set(re.findall(r'data-dropzone="([^"]+)"', html))
-    assert zones == {"new", "doing", "parked"}
+    lanes = set(re.findall(r'"lane": "([^"]+)"', html))
+    assert lanes == {"doing", "parked"}  # 未対応の項目: 対応中 / 保留 だけ
+    assert "done" not in lanes
 
 
 @pytest.mark.asyncio
@@ -951,14 +973,8 @@ async def test_a_deploy_card_links_to_its_own_row_not_the_top_of_the_list(
 
 
 @pytest.mark.asyncio
-async def test_a_loop_card_keeps_dashboard_and_adds_the_chatroom(
-    temp_db_path, monkeypatch
-):
-    """RESUME は /dashboard にしかない ∴ 題名はそこを指したまま。
-
-    ``#<project>`` を稼働状況ページに張らないのは効かないから: ops 表は
-    HTMX の後読みで、ブラウザは表が届く前にスクロールを終えている。
-    """
+async def test_a_held_loop_is_not_an_inbox_item(temp_db_path, monkeypatch):
+    """HOLD は人が意図して止めたもの。判断待ちではない ∴ 停止ページが出す。"""
     _no_deploys(monkeypatch)
     adapter = _adapter(
         summaries={"items": [_summary(project="spirrow-mindwire")]},
@@ -972,12 +988,9 @@ async def test_a_loop_card_keeps_dashboard_and_adds_the_chatroom(
 
     context = await _collect(adapter, _settings(temp_db_path))
 
-    (card,) = _cards(context)
-    assert card.kind == "loop"
-    assert card.href == "/dashboard"
-    (link,) = card.links
-    assert link.href == "/ui/projects/spirrow-mindwire/threads"
-    assert link.external is False
+    assert _cards(context) == []
+    (row,) = context["loop_rows"]
+    assert row.status == "held"
 
 
 def test_the_board_and_the_ledger_agree_on_what_a_pr_reference_is():
@@ -1370,7 +1383,7 @@ def test_decision_ask_is_fail_closed_on_a_non_boolean_violation():
 
 def test_asks_sort_decision_then_merge_then_work_then_loop_then_misroute():
     """並び順: 判断は deploy の次、作業はマージの下、宛先誤りは一番下。"""
-    t = datetime(2026, 9, 1, tzinfo=timezone.utc)
+    t = datetime(2026, 9, 1, tzinfo=UTC)
 
     def card(key, kind, ask=None):
         return board.Card(key=key, kind=kind, title=key, href="/", since=t, ask=ask)
@@ -1410,5 +1423,6 @@ async def test_the_ask_badge_is_what_the_board_page_prints(
         ) as client:
             html = (await client.get("/dashboard/decisions/_board")).text
 
-    assert "board-ask-misroute" in html
-    assert ">宛先誤り<" in html
+    # 宛先誤りは「人手タスク」に入る (人が宛先を付け直すまで進まない)。
+    assert 'class="type-badge type-human_task"' in html
+    assert ">人手タスク<" in html

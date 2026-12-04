@@ -14,7 +14,7 @@ that 500s on a field the backend happened to leave out.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -50,8 +50,8 @@ def parse_ts(value: Any) -> datetime | None:
         return None
 
     if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
 
 
 def age_seconds(value: Any, *, now: datetime | None = None) -> float | None:
@@ -59,7 +59,7 @@ def age_seconds(value: Any, *, now: datetime | None = None) -> float | None:
     parsed = parse_ts(value)
     if parsed is None:
         return None
-    reference = now or datetime.now(timezone.utc)
+    reference = now or datetime.now(UTC)
     return (reference - parsed).total_seconds()
 
 
@@ -100,6 +100,27 @@ def _iso_filter(value: Any) -> str:
     return parsed.strftime("%Y-%m-%d %H:%M:%SZ") if parsed else "—"
 
 
+#: 日本時間。画面の時刻はすべてこれで出す (``iso`` は記録用の UTC)。
+#: zoneinfo は Windows で tzdata を要求する ∴ 固定オフセット (JST に夏時間は無い)。
+JST = timezone(timedelta(hours=9), "JST")
+
+
+def _jst_filter(value: Any) -> str:
+    """``2026-12-05 14:03`` (日本時間)。読めなければ ``—``。"""
+    parsed = parse_ts(value)
+    return parsed.astimezone(JST).strftime("%Y-%m-%d %H:%M") if parsed else "—"
+
+
+def _hm_filter(value: Any) -> str:
+    """``14:03`` (日本時間)。「HH:MM に更新」用。"""
+    parsed = parse_ts(value)
+    return parsed.astimezone(JST).strftime("%H:%M") if parsed else "—"
+
+
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 templates.env.filters["ago"] = _ago_filter
 templates.env.filters["iso"] = _iso_filter
+templates.env.filters["jst"] = _jst_filter
+templates.env.filters["hm"] = _hm_filter
+#: 「HH:MM に更新」の初期値 (以後は HTMX の差し替えごとに JS が書き換える)。
+templates.env.globals["now_utc"] = lambda: datetime.now(UTC)
