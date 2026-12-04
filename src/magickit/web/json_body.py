@@ -78,10 +78,14 @@ def _finite_float(text: str) -> float:
 def _loads_strict(raw: bytes) -> Any:
     """``json.loads`` that refuses ``NaN`` / ``Infinity`` / ``-Infinity``.
 
-    Python's decoder accepts those constants (and turns ``1e999`` into
-    ``inf``), but they are not JSON, and a non-finite float echoed into a 400
-    envelope's ``details`` made Starlette's ``JSONResponse`` raise, so the
-    request came back 500 (PR #138 gate). Refused here as undecodable JSON.
+    Two different inputs end up as non-finite floats. ``NaN`` / ``Infinity``
+    / ``-Infinity`` are not JSON at all; Python's decoder accepts them as an
+    extension. ``1e999`` is valid JSON number syntax, but its magnitude is
+    beyond Python float's finite range, so the decoder turns it into ``inf``.
+    Either way, a non-finite float echoed into a 400 envelope's ``details``
+    made Starlette's ``JSONResponse`` raise, so the request came back 500
+    (PR #138 gate). Both are refused here as undecodable JSON: the constants
+    by ``parse_constant``, the out-of-range numbers by ``parse_float``.
     Pinned by ``tests/unit/test_json_body_intakes.py::
     test_nonfinite_numbers_are_400_and_keep_the_set``.
     """
