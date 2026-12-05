@@ -59,7 +59,7 @@ def test_the_files_exercise_the_disagreements():
 
 
 def test_the_dotenv_port_matches_python_dotenv(tmp_path):
-    for text in FILES + MORE + ["ZQ_A=1\nZQ_A\n", "ZQ_A=1\nZQ_A\nZQ_A=2\n"]:
+    for text in FILES + MORE + ["ZQ_A=1\nZQ_A\n", "ZQ_A=1\nZQ_A\nZQ_A=2\n", "ZQ_A\nZQ_A=1\n"]:
         port = envfile.dotenv_scan(text)
         assert port.sets == _dotenv_names(tmp_path, text), repr(text)
         # Order and repeats too, which the dict above cannot show.
@@ -88,12 +88,13 @@ def test_env_keys_returns_exactly_the_names_both_real_readers_set(tmp_path):
 def test_a_bare_name_undoes_an_earlier_assignment_for_dotenv_only():
     # msg-1986, measured 2026-12-05: python-dotenv gives a later bare NAME
     # None (pydantic-settings: not set); systemd ignores the bare line.
-    text = "ZQ_A=1\nZQ_A\nZQ_B=1\nZQ_B\nZQ_B=2\nZQ_C=1\nZQ_C # c\n"
-    assert envfile.dotenv_scan(text).sets == {"ZQ_B"}
-    assert envfile.systemd_scan(text).sets == {"ZQ_A", "ZQ_B", "ZQ_C"}
+    # The other order (msg-1987): a bare ZQ_D first, then ZQ_D=1, sets it.
+    text = "ZQ_A=1\nZQ_A\nZQ_B=1\nZQ_B\nZQ_B=2\nZQ_C=1\nZQ_C # c\nZQ_D\nZQ_D=1\n"
+    assert envfile.dotenv_scan(text).sets == {"ZQ_B", "ZQ_D"}
+    assert envfile.systemd_scan(text).sets == {"ZQ_A", "ZQ_B", "ZQ_C", "ZQ_D"}
     omitted: Counter[str] = Counter()
     result = probes.parse_env_keys(text.encode(), omitted)
-    assert result["keys"] == ["ZQ_B"]
+    assert result["keys"] == ["ZQ_B", "ZQ_D"]
     assert result["duplicate_keys"] == 1
     assert omitted["env_keys.one_reader_only"] == 2
 
