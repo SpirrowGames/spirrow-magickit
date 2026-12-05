@@ -117,10 +117,42 @@ def _hm_filter(value: Any) -> str:
     return parsed.astimezone(JST).strftime("%H:%M") if parsed else "—"
 
 
+def _age_days_filter(value: Any) -> int | None:
+    """経過日数 (切り捨て)。読めなければ ``None``。"""
+    seconds = age_seconds(value)
+    if seconds is None:
+        return None
+    return max(0, int(seconds // 86400))
+
+
+def _days_filter(value: Any) -> str:
+    """``3 日`` / ``1 日未満``。読めなければ ``—``。"""
+    days = _age_days_filter(value)
+    if days is None:
+        return "—"
+    return "1 日未満" if days == 0 else f"{days} 日"
+
+
+def _mdhm_filter(value: Any) -> str:
+    """``12/05 14:03`` (日本時間)。表の日時用。"""
+    parsed = parse_ts(value)
+    return parsed.astimezone(JST).strftime("%m/%d %H:%M") if parsed else "—"
+
+
+def _initial_filter(value: Any) -> str:
+    """頭文字の丸に入れる 1 文字 (英字は大文字)。空なら ``?``。"""
+    text = str(value or "").strip().lstrip("@")
+    return text[:1].upper() if text else "?"
+
+
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 templates.env.filters["ago"] = _ago_filter
 templates.env.filters["iso"] = _iso_filter
 templates.env.filters["jst"] = _jst_filter
 templates.env.filters["hm"] = _hm_filter
+templates.env.filters["mdhm"] = _mdhm_filter
+templates.env.filters["age_days"] = _age_days_filter
+templates.env.filters["days"] = _days_filter
+templates.env.filters["initial"] = _initial_filter
 #: 「HH:MM に更新」の初期値 (以後は HTMX の差し替えごとに JS が書き換える)。
 templates.env.globals["now_utc"] = lambda: datetime.now(UTC)

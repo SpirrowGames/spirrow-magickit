@@ -34,6 +34,7 @@ has not thought about this gets exactly the read-only page it had before.
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Form, Request
 from fastapi.responses import HTMLResponse
@@ -82,6 +83,10 @@ def _row(request: records.DeployRequest) -> dict[str, Any]:
         "target": request.target,
         "status": request.status,
         "status_class": _STATUS_CLASS.get(request.status, "unknown"),
+        "status_label": _STATUS_LABEL.get(request.status, request.status),
+        "approval_note": request.approval_note,
+        "override_reason": request.override_reason,
+        "finished_at": request.finished_at,
         "requested_by": request.requested_by,
         "approved_by": request.approved_by,
         "approved_via": request.approved_via,
@@ -92,6 +97,27 @@ def _row(request: records.DeployRequest) -> dict[str, Any]:
         # Shown only when there is one; a successful deploy gets no row.
         "error": result.get("error"),
     }
+
+
+#: 結果の欄の言い方。色は _STATUS_CLASS が決める。
+_STATUS_LABEL = {
+    records.STATUS_SUCCEEDED: "成功",
+    records.STATUS_FAILED: "失敗",
+    records.STATUS_INTERRUPTED: "中断",
+    records.STATUS_RUNNING: "実行中",
+    records.STATUS_APPROVED: "承認済み・開始待ち",
+    records.STATUS_PENDING: "承認待ち",
+}
+
+
+def _health_port(url: str | None) -> int | None:
+    """health の URL からポートだけを読む (カードに出すため)。無ければ ``None``。"""
+    if not url:
+        return None
+    try:
+        return urlsplit(url).port
+    except ValueError:
+        return None
 
 
 def _event(raw: dict[str, Any]) -> dict[str, Any]:
@@ -116,6 +142,15 @@ def _page_context(request: Request, *, flash: str | None = None,
     store = records.get_store()
     allowed = get_settings().deploy_approver_logins
 
+    rows = [_row(r) for r in store.list_requests(limit=30)]
+
+    # 対象ごとの「最後に deploy した commit」は、上で読んだ要求の中で成功した
+    # 最新のもの (新しい順に並んでいる)。読む範囲は履歴の表と同じ 30 件。
+    last_success: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        if row["status"] == records.STATUS_SUCCEEDED and row["target"] not in last_success:
+            last_success[row["target"]] = row
+
     targets = []
     for name in registry.target_names():
         target = registry.resolve_target(name)
@@ -124,7 +159,9 @@ def _page_context(request: Request, *, flash: str | None = None,
                 "name": target.name,
                 "services": list(target.services),
                 "health_url": target.health_url,
+                "port": _health_port(target.health_url),
                 "has_backup": target.backup_script is not None,
+                "last": last_success.get(target.name),
             }
         )
 
@@ -132,7 +169,9 @@ def _page_context(request: Request, *, flash: str | None = None,
     return {
         "active_page": "deploys",
         "targets": targets,
-        "requests": [_row(r) for r in store.list_requests(limit=30)],
+        "requests": rows,
+        "pending": [r for r in rows if r["is_pending"]],
+        "history": [r for r in rows if not r["is_pending"]],
         "events": [_event(e) for e in store.read_audit(limit=40)][::-1],
         "can_approve": identity.is_approver(request, allowed),
         # Shown so a reader who cannot approve is told *why* rather than

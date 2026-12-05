@@ -314,6 +314,17 @@ def _sort_key(row: ProjectOps) -> tuple[int, float]:
     return (severity, row.idle_seconds if row.idle_seconds is not None else float("inf"))
 
 
+def _slowest_first_key(row: ProjectOps) -> tuple[int, float]:
+    """表の並び: 動きが遅い (最後の動きから長い) ものを上に。
+
+    経過が読めないもの (heartbeat も活動も無い) は「遅い」以上に分からない
+    ので先頭に置く。同じ経過なら状態の重い順。
+    """
+    if row.idle_seconds is None:
+        return (0, 0.0)
+    return (1, -row.idle_seconds)
+
+
 async def _row_details(adapter: ChatroomAdapter, row: ProjectOps) -> None:
     """Attach the loop-control record and the last event to one row.
 
@@ -461,7 +472,16 @@ async def collect(settings: Settings, *, now: datetime | None = None) -> dict[st
         classify(row, stall_seconds=threshold, now=now)
 
     rows.sort(key=_sort_key)
-    shown = rows[:MAX_ROWS]
+
+    # 表に出すのはループにつながっているものだけ。未接続は名前だけ折りたたみへ
+    # (conductor の付かない古い project で表が埋まらないように)。
+    loop_rows = sorted(
+        (r for r in rows if r.status != "unmanaged"), key=_slowest_first_key
+    )
+    unmanaged = sorted(
+        (r for r in rows if r.status == "unmanaged"), key=lambda r: r.project
+    )
+    shown = loop_rows[:MAX_ROWS]
 
     counts = {state: 0 for state in STATUS_ORDER}
     for row in rows:
@@ -469,7 +489,8 @@ async def collect(settings: Settings, *, now: datetime | None = None) -> dict[st
 
     return {
         "rows": shown,
-        "hidden": len(rows) - len(shown),
+        "hidden": len(loop_rows) - len(shown),
+        "unmanaged": unmanaged,
         "counts": counts,
         "status_labels": STATUS_LABELS,
         "status_order": STATUS_ORDER,

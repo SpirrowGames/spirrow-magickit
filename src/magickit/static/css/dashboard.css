@@ -328,6 +328,9 @@ a { color: var(--accent); }
 
 /* 横に長い表はこの枠に入れる (狭い画面では横にスクロール) */
 .table-wrap {
+    /* 位置の基準にする: 中の visually-hidden (position: absolute) が枠の外へ
+       出てページごと横に広げないように。 */
+    position: relative;
     overflow-x: auto;
     background: var(--surface);
     border: 1px solid var(--border);
@@ -1046,170 +1049,285 @@ textarea {
 }
 .alert-error { background: var(--high-bg); color: var(--high-text); display: flex; align-items: center; gap: 6px; }
 
-/* --- backend health strip --- */
-.ops-health { margin-bottom: 12px; }
-
-.ops-health-strip {
+/* --- 右上の道具 (操作者のセレクト)。「HH:MM に更新」の下に置く --- */
+.page-tools {
+    position: absolute;
+    top: 30px;
+    right: 0;
     display: flex;
-    flex-wrap: wrap;
     align-items: center;
     gap: 8px;
-    font-size: 12px;
 }
-
-.ops-health-item {
+.actor-picker {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--text-2);
+}
+.actor-picker-label { font-weight: 600; }
+.select-sm {
+    max-width: 180px;
+    min-height: 30px;
     padding: 2px 8px;
-    border-radius: 999px;
-    font-weight: 600;
-}
-.ops-health-up      { background: #D1FAE5; color: #047857; }
-.ops-health-down    { background: #FEE2E2; color: #B91C1C; }
-.ops-health-unknown { background: var(--gray-100); color: var(--gray-600); }
-
-/* --- actor bar --- */
-.ops-actor-bar {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 8px;
-    margin-bottom: 16px;
-    font-size: 13px;
-}
-.ops-actor-bar label { font-weight: 600; color: var(--gray-600); }
-.ops-actor-bar input {
-    padding: 5px 10px;
-    border: 1px solid var(--gray-300);
-    border-radius: var(--border-radius);
     font: inherit;
-    min-width: 0;
-    width: 160px;
+    font-size: 13px;
+    color: var(--text);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
 }
 
-/* --- summary chips --- */
-.ops-summary {
+/* --- サービスの状態: 丸印のチップを横に並べる --- */
+.ops-health { margin-bottom: 16px; }
+.health-chips {
+    list-style: none;
     display: flex;
     flex-wrap: wrap;
-    align-items: baseline;
     gap: 8px;
-    margin-bottom: 12px;
 }
-
-.ops-chip {
-    padding: 3px 10px;
+.health-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 12px;
+    font-size: 13px;
+    background: var(--surface);
+    border: 1px solid var(--border);
     border-radius: 999px;
-    font-size: 12px;
-    background: var(--gray-100);
-    color: var(--gray-700);
 }
-.ops-chip-running   { background: #D1FAE5; color: #047857; }
-.ops-chip-stalled   { background: #FEE2E2; color: #B91C1C; }
-.ops-chip-held      { background: #E0E7FF; color: #3730A3; }
-.ops-chip-unknown   { background: #FEF3C7; color: #B45309; }
-.ops-chip-unmanaged { background: var(--gray-100); color: var(--gray-500); }
-.ops-checked { margin-left: auto; font-size: 12px; }
+.health-name { font-weight: 600; }
+.health-state { color: var(--text-2); }
+.ops-health-up .health-state { color: var(--ok-text); }
+.ops-health-down { background: var(--high-bg); border-color: #FECACA; }
+.ops-health-down .health-state { color: var(--high-text); font-weight: 600; }
+.dot-unknown { background: #A1A1AA; }
+.status-dot.dot-sm { width: 8px; height: 8px; }
 
-/* --- table --- */
-.ops-table td { vertical-align: top; }
-
-.ops-sub {
-    font-size: 12px;
-    margin-top: 2px;
-    /* Thread ids and actor names are long and unbreakable; without this
-       they set the column's min-content width and push the control
-       buttons off a narrow screen. */
-    overflow-wrap: anywhere;
-}
-
-.ops-idle { font-weight: 600; }
-
-/* The digest sub-line. Already truncated server-side (digest_line), so this
-   is only the visual softening; the full text is in the cell's title. */
-.ops-digest { max-width: 34em; }
-.ops-digest-age { white-space: nowrap; opacity: 0.8; }
-
-/* The stalled row gets a rule down its edge, not a fill: a filled row
-   makes its own text harder to read, and this table is mostly text. */
-.ops-row-stalled { box-shadow: inset 3px 0 0 var(--danger-color); }
-.ops-row-unknown { box-shadow: inset 3px 0 0 var(--warning-color); }
-.ops-row-held    { box-shadow: inset 3px 0 0 var(--primary-color); }
-
-.ops-badge {
-    display: inline-block;
-    padding: 3px 10px;
-    border-radius: 999px;
-    font-size: 12px;
-    font-weight: 600;
-    white-space: nowrap;
-}
-.ops-badge-running   { background: #D1FAE5; color: #047857; }
-.ops-badge-stalled   { background: #FEE2E2; color: #B91C1C; }
-.ops-badge-held      { background: #E0E7FF; color: #3730A3; }
-.ops-badge-unknown   { background: #FEF3C7; color: #B45309; }
-.ops-badge-unmanaged { background: var(--gray-100); color: var(--gray-500); }
-.ops-badge-pending   { background: #FEF3C7; color: #B45309; }
-.ops-badge-blocked   { background: var(--gray-100); color: var(--gray-700); }
-
-/* --- control buttons --- */
-.ops-control {
+/* --- 件数カード (押すと表を絞り込む) --- */
+.stat-row.stat-row-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.stat-filter {
     display: flex;
-    flex-wrap: wrap;
-    gap: 4px;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+    transition: border-color 0.15s, box-shadow 0.15s;
+}
+.stat-filter:hover { border-color: #A1A1AA; }
+.stat-filter.is-active {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-ring);
 }
 
-.ops-control-btn {
-    padding: 4px 8px;
-    border: 1px solid var(--gray-300);
-    border-radius: var(--border-radius);
-    background: white;
-    color: var(--gray-600);
-    font-size: 11px;
-    font-weight: 700;
+.link-btn {
+    padding: 0 2px;
+    font: inherit;
+    color: var(--accent);
+    background: none;
+    border: 0;
+    text-decoration: underline;
     cursor: pointer;
 }
-.ops-control-btn:hover { background: var(--gray-100); }
 
-/* The selected state is the *desired* value, which may not be what the
-   loop has read yet -- the 反映待ち badge in the 状態 column is what says
-   so. Marking it here as well would claim the setting had taken. */
-.ops-control-btn.is-selected {
-    border-color: var(--primary-color);
-    background: var(--primary-color);
-    color: white;
+/* --- 表 --- */
+.ops-table td { vertical-align: top; }
+.ops-project { font-weight: 700; white-space: nowrap; }
+.ops-sub {
+    margin-top: 2px;
+    font-size: 12px;
+    color: var(--text-2);
 }
-.ops-control-btn-hold.is-selected {
-    border-color: var(--danger-color);
-    background: var(--danger-color);
+.ops-wrap { white-space: normal; max-width: 18em; overflow-wrap: anywhere; }
+.ops-idle { font-weight: 600; }
+.mono { font-family: var(--font-mono); font-size: 13px; }
+
+/* 要約は 2 行で「…」に切る。全文は title とスレッドで読む。 */
+.ops-thread-cell { min-width: 240px; max-width: 420px; }
+.ops-digest {
+    margin-top: 2px;
+    font-size: 13px;
+    color: var(--text-2);
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    overflow: hidden;
+    white-space: normal;
+}
+
+/* 3 択の切り替え。今の値 (desired) を白地で浮かせる。desired はループが
+   まだ読んでいないこともある —— それは状態欄の「反映待ち」が言う。 */
+.segmented {
+    display: inline-flex;
+    gap: 2px;
+    padding: 3px;
+    background: var(--divider);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+}
+.segmented-btn {
+    min-height: 28px;
+    padding: 2px 10px;
+    font: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-2);
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    cursor: pointer;
+}
+.segmented-btn:hover { color: var(--text); }
+.segmented-btn.is-selected {
+    color: var(--text);
+    background: var(--surface);
+    border-color: var(--border);
+    box-shadow: 0 1px 2px rgba(24, 24, 27, 0.12);
+}
+.segmented-btn-hold.is-selected,
+.ops-control-btn-hold.is-selected { color: var(--high-text); }
+
+/* --- 折りたたみ --- */
+.fold {
+    margin-bottom: 20px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+}
+.fold > summary {
+    padding: 12px 16px;
+    font-weight: 600;
+    cursor: pointer;
+}
+.fold[open] > summary { border-bottom: 1px solid var(--divider); }
+.fold > :not(summary) { margin: 12px 16px; }
+.fold-note { font-size: 13px; }
+.name-list {
+    list-style: none;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 16px;
+    font-size: 13px;
 }
 
 .ops-trust { margin-top: 16px; font-size: 12px; }
 
 /* ==========================================================================
-   PR 一覧 (/dashboard/prs)
+   PR (/dashboard/prs)
    ========================================================================== */
-.prs-section { margin-bottom: 20px; }
-.prs-section .card-body > p.muted { margin-bottom: 12px; }
 .prs-table td { vertical-align: top; }
-.prs-table a { word-break: break-word; }
+.pr-cell { min-width: 260px; }
+.pr-repo { display: block; font-size: 12px; color: var(--text-2); }
+.pr-title {
+    display: block;
+    font-weight: 700;
+    color: var(--text);
+    text-decoration: none;
+    overflow-wrap: anywhere;
+}
+.pr-title:hover { color: var(--accent); text-decoration: underline; }
 .prs-age { white-space: nowrap; }
-.prs-reason {
-    display: inline-block;
-    margin: 0 6px 2px 0;
-    padding: 0 6px;
+.prs-reason { margin: 0 4px 2px 0; }
+.prs-draft { margin-left: 6px; }
+.fold-inline { margin-top: 12px; }
+.reason-legend { display: flex; flex-direction: column; gap: 8px; font-size: 13px; }
+.reason-legend div { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }
+.reason-legend dt { flex: none; min-width: 84px; }
+.reason-legend dd { flex: 1 1 280px; }
+
+.who { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
+.avatar {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px; height: 24px;
+    flex: none;
     font-size: 11px;
+    font-weight: 700;
+    color: var(--nav-active-text);
+    background: var(--nav-active-bg);
+    border-radius: 50%;
+}
+
+/* ==========================================================================
+   Deploys (/dashboard/deploys)
+   ========================================================================== */
+.chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 12px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--neutral-text);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+}
+.chip-ok { color: var(--ok-text); background: var(--ok-bg); border-color: #BBF7D0; }
+
+.target-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+    gap: 12px;
+}
+.target-card {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 14px 16px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+}
+.target-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.target-name { font-weight: 700; overflow-wrap: anywhere; }
+.target-units { font-family: var(--font-mono); font-size: 12px; color: var(--text-2); overflow-wrap: anywhere; }
+.target-last { font-size: 13px; }
+.target-last .mono { font-size: 12px; }
+
+.result { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; font-weight: 600; }
+.result-ok { color: var(--ok-text); }
+.result-bad { color: var(--high-text); }
+.result-busy, .result-waiting, .result-unknown { color: var(--text-2); }
+.dot-busy { background: #D97706; }
+.dot-neutral { background: #A1A1AA; }
+.trunc {
+    display: inline-block;
+    max-width: 16em;
+    overflow: hidden;
+    text-overflow: ellipsis;
     white-space: nowrap;
-    border: 1px solid var(--gray-300);
-    border-radius: 4px;
-    color: var(--gray-700);
+    vertical-align: bottom;
 }
-.prs-draft {
-    display: inline-block;
-    margin-left: 6px;
-    padding: 0 6px;
-    font-size: 11px;
-    border: 1px solid var(--gray-300);
-    border-radius: 4px;
-    color: var(--gray-500);
+.error-line { margin-top: 4px; font-size: 12px; color: var(--high-text); white-space: normal; max-width: 28em; }
+
+.pending-list { display: flex; flex-direction: column; gap: 10px; }
+.pending-card {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px 16px;
+    padding: 14px 16px;
+    background: var(--surface);
+    border: 1px solid #FDE68A;
+    border-left: 4px solid #D97706;
+    border-radius: var(--radius);
 }
+.pending-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.pending-title { font-weight: 700; }
+.pending-meta { font-size: 13px; color: var(--text-2); }
+.pending-form { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.pending-form input[type="text"] { width: 200px; }
+
+.flash { margin-top: 8px; padding: 8px 12px; border-radius: var(--radius-sm); font-size: 13px; }
+.flash-ok { color: var(--ok-text); background: var(--ok-bg); }
+.flash-error { color: var(--high-text); background: var(--high-bg); }
+.tag { margin-left: 4px; }
 
 /* ==========================================================================
    やること — 受信箱 (/dashboard/decisions)
@@ -1525,4 +1643,19 @@ textarea {
     .inbox-filters, .inbox-filters select { width: 100%; }
     .stat-row { grid-template-columns: minmax(0, 1fr); }
     .detail-actions .btn { flex: 1 1 auto; }
+}
+
+@media (max-width: 768px) {
+    /* 枠 (.table-wrap) に入った表は、枠ごと 1 回だけ横にスクロールさせる。
+       上の `.table:not(.table-stack)` (枠の無い古い表向け) を当てると表自身も
+       スクロール箱になり、指で 2 重にスクロールすることになる。 */
+    .table-wrap .table:not(.table-stack) {
+        display: table;
+        overflow-x: visible;
+        white-space: normal;
+    }
+    .page-tools { position: static; margin: -8px 0 12px; }
+    .stat-row.stat-row-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .stat-row-4 .stat .stat-value { font-size: 22px; }
+    .pending-form, .pending-form input[type="text"] { width: 100%; }
 }

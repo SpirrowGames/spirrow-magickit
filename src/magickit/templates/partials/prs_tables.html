@@ -1,5 +1,7 @@
+{% from "partials/icons.html" import icon, empty %}
 {#
-  PR 一覧の中身。行はすべて GitHub の PR に飛ぶ。
+  PR 一覧の中身。2 つのセクション「merge できる」「止まっている」。
+  行はすべて GitHub の PR に飛ぶ。
 
   「読めなかった」は 0 件ではない (inbox_list.html と同じ理由):
   検索が失敗したら表を「なし」で出さず、読めなかったと書く。
@@ -11,7 +13,7 @@
 
 {#
   ループの merge 待ち: protected でない (GITHUB_PROTECTED_BASE_BRANCHES 以外の) base 宛てで gate 済のまま
-  open の PR。人の merge 作業ではないのでマージ待ちには入れないが、承認された
+  open の PR。人の merge 作業ではないので「merge できる」には入れないが、承認された
   直後から 1 件ずつリンク付きで出す。停滞の閾値を超えたものだけ「要調査」。
   判定は build_context (LoopMergeItem.stale) が済ませ、ここは読むだけ。
 #}
@@ -23,7 +25,7 @@
         <li>
             <code>{{ item.row.repo }}</code>
             <a href="{{ item.row.html_url }}" target="_blank" rel="noopener noreferrer">#{{ item.row.number }} {{ item.row.title }}</a>
-            <span class="prs-age" title="{{ item.row.updated_at | iso }}">{{ item.row.updated_at | ago }}</span>
+            <span class="prs-age" title="{{ item.row.updated_at | jst }}">{{ item.row.updated_at | ago }}</span>
             {% if item.stale %}<strong>{{ stale_label }}以上止まっています — ループが merge できていません。要調査</strong>{% endif %}
         </li>
     {% endfor %}
@@ -32,95 +34,136 @@
 {% endif %}
 
 {#
-  reasons: PR の key → マージ待ちに載っている理由の一覧。渡したときだけ
-  「理由」列が出る（停滞の表には理由が無い）。
+  理由のバッジ。中身 (MergeReason) は prs.merge_reasons のまま、見せ方だけ変える:
+  gate 済 → 緑の「gate 通過」。release と依頼は gate を通ったという意味ではない
+  ので中立の色。
 #}
-{% macro pr_table(rows, show_draft, reasons=none) %}
-<table class="table table-stack prs-table">
-    <thead>
-        <tr>
-            <th>リポジトリ</th>
-            <th>PR</th>
-            {% if reasons is not none %}<th>理由</th>{% endif %}
-            <th>作成者</th>
-            <th>最終更新</th>
-            <th>open</th>
-        </tr>
-    </thead>
-    <tbody>
-    {% for pr in rows %}
-        <tr>
-            <td data-label="リポジトリ"><code>{{ pr.repo }}</code></td>
-            <td data-label="PR">
-                <a href="{{ pr.html_url }}" target="_blank" rel="noopener noreferrer">#{{ pr.number }} {{ pr.title }}</a>
-                {% if show_draft and pr.draft %}<span class="prs-draft">draft</span>{% endif %}
-            </td>
-            {% if reasons is not none %}
-            <td data-label="理由">
-                {% for reason in reasons[pr.key] %}<span class="prs-reason prs-reason-{{ reason.kind }}">{{ reason.label }}</span>{% endfor %}
-            </td>
-            {% endif %}
-            <td data-label="作成者">{{ pr.author or "—" }}</td>
-            <td data-label="最終更新" class="prs-age" title="{{ pr.updated_at | iso }}">{{ pr.updated_at | ago }}</td>
-            <td data-label="open" class="prs-age" title="{{ pr.created_at | iso }}">{{ pr.created_at | ago }}</td>
-        </tr>
-    {% endfor %}
-    </tbody>
-</table>
-{% endmacro %}
+{% macro reason_badge(reason) -%}
+{%- if reason.kind == "gate" -%}
+<span class="badge badge-ok prs-reason prs-reason-gate">gate 通過</span>
+{%- else -%}
+<span class="badge badge-neutral prs-reason prs-reason-{{ reason.kind }}">{{ reason.label }}</span>
+{%- endif -%}
+{%- endmacro %}
+
+{% macro pr_cell(pr, show_draft) -%}
+<td class="pr-cell">
+    <span class="pr-repo"><span class="mono">{{ pr.repo }}</span> #{{ pr.number }}</span>
+    <a class="pr-title" href="{{ pr.html_url }}" target="_blank" rel="noopener noreferrer">{{ pr.title }}</a>
+    {% if show_draft and pr.draft %}<span class="badge badge-neutral prs-draft">draft</span>{% endif %}
+</td>
+{%- endmacro %}
+
+{% macro who(name) -%}
+{% if name %}<span class="who"><span class="avatar" aria-hidden="true">{{ name | initial }}</span>{{ name }}</span>{% else %}<span class="muted">—</span>{% endif %}
+{%- endmacro %}
+
+{% macro open_button(pr) -%}
+<a class="btn btn-sm" href="{{ pr.html_url }}" target="_blank" rel="noopener noreferrer">GitHub で開く {{ icon("external", 14) }}</a>
+{%- endmacro %}
 
 {% if unavailable %}
-<p class="empty-state">GitHub を読めませんでした</p>
+<p class="alert alert-warn">GitHub を読めませんでした</p>
 <p class="muted">
     どちらの表も <strong>「0 件」ではなく不明</strong> です。次の更新で読み直します。
 </p>
 
 {% else %}
-<div class="board-meta muted">
-    open <strong>{{ total }}</strong> 件
-    <span class="board-checked">{{ checked_at | iso }} 時点</span>
-</div>
-
-<section class="card prs-section">
-    <div class="card-header">
-        <h2>マージ待ち <span class="muted">{{ merge_ready | length }} 件</span></h2>
+<section class="section">
+    <h2 class="section-title">merge できる <span class="count">{{ merge_ready | length }}</span></h2>
+    {% if merge_ready %}
+    <div class="table-wrap">
+        <table class="table prs-table">
+            <thead>
+                <tr>
+                    <th scope="col">PR</th>
+                    <th scope="col">理由</th>
+                    <th scope="col">作成者</th>
+                    <th scope="col">更新</th>
+                    <th scope="col">open から</th>
+                    <th scope="col"><span class="visually-hidden">操作</span></th>
+                </tr>
+            </thead>
+            <tbody>
+            {% for pr in merge_ready %}
+                <tr>
+                    {{ pr_cell(pr, false) }}
+                    <td>{% for reason in merge_reasons[pr.key] %}{{ reason_badge(reason) }}{% endfor %}</td>
+                    <td>{{ who(pr.author) }}</td>
+                    <td class="prs-age" title="{{ pr.updated_at | jst }}">{{ pr.updated_at | ago }}</td>
+                    <td class="prs-age" title="{{ pr.created_at | jst }}">{{ pr.created_at | days }}</td>
+                    <td class="nowrap">{{ open_button(pr) }}</td>
+                </tr>
+            {% endfor %}
+            </tbody>
+        </table>
     </div>
-    <div class="card-body">
-        <p class="muted">
-            コンフリクトも draft でもなく、次が merge クリックのもの。載っている理由は行ごとに出ます。
-            <strong>gate 済</strong>: 現在の head に naysayer の APPROVE があり、base が protected（既定 <code>main</code>）か不明。
+    {% else %}
+    {{ empty("いま merge できる PR はありません") }}
+    {% endif %}
+
+    <details class="fold fold-inline">
+        <summary>理由の見方</summary>
+        <dl class="reason-legend">
+            <div>
+                <dt><span class="badge badge-ok">gate 通過</span></dt>
+                <dd>現在の head に naysayer の APPROVE があり、base が protected（<code>{{ protected_label }}</code>）か不明。</dd>
+            </div>
             {% if release_heads %}
-            <strong>release</strong>: head が {% for name in release_heads %}<code>{{ name }}</code>{% if not loop.last %}, {% endif %}{% endfor %} の PR（gate の対象外）。
+            <div>
+                <dt><span class="badge badge-neutral">release</span></dt>
+                <dd>head が {% for name in release_heads %}<code>{{ name }}</code>{% if not loop.last %}, {% endif %}{% endfor %} の PR（gate の対象外。中身は develop に入るときに PR 単位で gate 済）。</dd>
+            </div>
             {% endif %}
             {% if merge_assignees %}
-            <strong>依頼</strong>: assignee が {% for name in merge_assignees %}<code>{{ name }}</code>{% if not loop.last %}, {% endif %}{% endfor %}。
+            <div>
+                <dt><span class="badge badge-neutral">依頼</span></dt>
+                <dd>assignee が {% for name in merge_assignees %}<code>{{ name }}</code>{% if not loop.last %}, {% endif %}{% endfor %}。</dd>
+            </div>
             {% endif %}
-            release と依頼は、gate を通ったという意味ではありません。
-        </p>
-        {% if merge_ready %}
-        {{ pr_table(merge_ready, false, merge_reasons) }}
-        {% else %}
-        <p class="empty-state">なし</p>
-        {% endif %}
-    </div>
+        </dl>
+        <p class="muted fold-note">どれもコンフリクトでも draft でもなく、次が merge クリックのもの。release と依頼は、gate を通ったという意味ではありません。</p>
+    </details>
 </section>
 
-<section class="card prs-section">
-    <div class="card-header">
-        <h2>停滞 <span class="muted">{{ stale | length }} 件</span></h2>
+<section class="section">
+    <h2 class="section-title">止まっている <span class="count">{{ stale | length }}</span>
+        <span class="section-note">{{ stale_label }}以上更新が無い open PR（draft を含む）。古い順</span></h2>
+    {% if stale %}
+    <div class="table-wrap">
+        <table class="table prs-table">
+            <thead>
+                <tr>
+                    <th scope="col">PR</th>
+                    <th scope="col">作成者</th>
+                    <th scope="col">止まっている日数</th>
+                    <th scope="col"><span class="visually-hidden">操作</span></th>
+                </tr>
+            </thead>
+            <tbody>
+            {% for pr in stale %}
+                {% set idle_days = pr.updated_at | age_days %}
+                <tr>
+                    {{ pr_cell(pr, true) }}
+                    <td>{{ who(pr.author) }}</td>
+                    <td class="prs-age" title="最終更新 {{ pr.updated_at | jst }}">
+                        {% if idle_days is not none and idle_days >= long_stale_days %}<span class="badge badge-warn">{{ pr.updated_at | days }}</span>{% else %}{{ pr.updated_at | days }}{% endif %}
+                    </td>
+                    <td class="nowrap">{{ open_button(pr) }}</td>
+                </tr>
+            {% endfor %}
+            </tbody>
+        </table>
     </div>
-    <div class="card-body">
-        <p class="muted">{{ stale_label }}以上更新が無い open PR（draft を含む）。古い順。</p>
-        {% if stale %}
-        {{ pr_table(stale, true) }}
-        {% else %}
-        <p class="empty-state">なし</p>
-        {% endif %}
-    </div>
+    {% else %}
+    {{ empty("いま止まっている PR はありません") }}
+    {% endif %}
 </section>
+
+<p class="muted page-foot">open {{ total }} 件・{{ checked_at | jst }} 時点。</p>
 {% endif %}
 
-<p class="muted">
+<p class="muted page-foot">
     対象: <code>{{ org }}</code> の全リポジトリ
     {% if excluded %}
     — 除外中: {% for name in excluded %}<code>{{ name }}</code>{% if not loop.last %}, {% endif %}{% endfor %}

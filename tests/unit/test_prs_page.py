@@ -13,6 +13,7 @@ What these pin, in order of how badly the page would lie without them:
 
 from __future__ import annotations
 
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -507,8 +508,9 @@ def test_stale_loop_merge_says_investigate_and_stale_table_has_no_badge(
     html = client.get("/dashboard/prs/_tables").text
     assert "1日以上止まっています — ループが merge できていません。要調査" in html
     assert "prs-reason-loop" not in html
-    # Once in the alert, once as an ordinary 停滞 row.
-    assert html.count('href="https://github.com/SpirrowGames/r/pull/7"') == 2
+    # Once in the alert, and in the ordinary 停滞 row (the title and the
+    # 「GitHub で開く」 button).
+    assert html.count('href="https://github.com/SpirrowGames/r/pull/7"') == 3
 
 
 def test_no_loop_merge_renders_no_alert(client, monkeypatch):
@@ -787,8 +789,10 @@ def test_fragment_names_the_reason_on_each_merge_row(client, monkeypatch):
 
     monkeypatch.setattr(prs, "get_overview", fake_get)
     html = client.get("/dashboard/prs/_tables").text
-    assert "マージ待ち" in html and "2 件" in html
-    assert ">gate 済</span>" in html
+    assert re.search(r"merge できる <span class=\"count\">2</span>", html)
+    # gate 済 は緑の「gate 通過」として見せる (MergeReason の中身は変えない)
+    assert ">gate 通過</span>" in html
+    assert "badge-ok prs-reason prs-reason-gate" in html
     assert ">release develop → main</span>" in html
 
 
@@ -806,3 +810,71 @@ def test_fragment_on_search_failure_says_unknown_not_none(client, monkeypatch):
 def test_page_shell_polls_the_fragment(client):
     html = client.get("/dashboard/prs").text
     assert 'hx-get="/dashboard/prs/_tables"' in html
+
+
+# --- 再設計 ② の並べ方 -------------------------------------------------------
+
+
+def _serve(monkeypatch, client, overview):
+    async def fake_get(settings):
+        return overview, []
+
+    monkeypatch.setattr(prs, "get_overview", fake_get)
+    return client.get("/dashboard/prs/_tables").text
+
+
+def test_both_sections_say_so_in_words_when_empty(client, monkeypatch):
+    html = _serve(monkeypatch, client, _overview([]))
+
+    assert "いま merge できる PR はありません" in html
+    assert "いま止まっている PR はありません" in html
+
+
+def test_merge_row_has_repo_number_title_author_and_a_github_button(client, monkeypatch):
+    overview = _overview(
+        [_item("spirrow-mindwire", 348)], approved=[_key("spirrow-mindwire", 348)]
+    )
+
+    html = _serve(monkeypatch, client, overview)
+
+    assert '<span class="mono">spirrow-mindwire</span> #348' in html
+    assert 'class="pr-title"' in html
+    assert '<span class="avatar" aria-hidden="true">T</span>takahito-spirrowgames' in html
+    assert "GitHub で開く" in html
+    # 理由の長い説明は表の下の折りたたみへ
+    assert "<summary>理由の見方</summary>" in html
+
+
+def test_tables_scroll_sideways_on_a_narrow_screen(client, monkeypatch):
+    overview = _overview(
+        [_item("a", 1), _item("b", 2, updated=NOW - timedelta(days=3))],
+        approved=[_key("a", 1)],
+    )
+
+    html = _serve(monkeypatch, client, overview)
+
+    assert html.count('<div class="table-wrap">') == 2
+    assert "table-stack" not in html
+
+
+def test_long_stalls_get_the_caution_colour(client, monkeypatch):
+    now = datetime.now(timezone.utc)  # noqa: UP017 - same spelling as the rest of this file
+    overview = _overview(
+        [
+            _item("old", 1, updated=now - timedelta(days=prs.LONG_STALE_DAYS + 2)),
+            _item("new", 2, updated=now - timedelta(days=2)),
+        ]
+    )
+
+    html = _serve(monkeypatch, client, overview)
+
+    assert f'<span class="badge badge-warn">{prs.LONG_STALE_DAYS + 2} 日</span>' in html
+    assert '<span class="badge badge-warn">2 日</span>' not in html
+    assert "2 日" in html
+
+
+def test_scope_line_stays_at_the_bottom(client, monkeypatch):
+    html = _serve(monkeypatch, client, _overview([_item("a", 1)]))
+
+    assert html.rstrip().endswith("</p>")
+    assert html.rindex("対象: <code>SpirrowGames</code>") > html.index("止まっている")
