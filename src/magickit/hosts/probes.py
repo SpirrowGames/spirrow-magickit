@@ -40,8 +40,8 @@ from pathlib import Path
 from typing import Any
 
 from magickit.deploy import registry as deploy_registry
+from magickit.hosts import envfile, fields, fs, secretscan
 from magickit.hosts import execution as ex
-from magickit.hosts import fields, fs, secretscan
 from magickit.hosts.limits import RateLimiter
 from magickit.hosts.registry import (
     Host,
@@ -553,112 +553,60 @@ async def _journal_summary(ctx: ProbeContext) -> dict[str, Any]:
     return {"units": units, "fields": ["ts", "priority", "pid", "message_id", "exit_status"]}
 
 
-_ASSIGN_RE = re.compile(r"^(?:export\s+)?([^=\s]+)\s*=(.*)$")
-
-
-@dataclass
-class _EnvScan:
-    keys: list[str] = field(default_factory=list)
-    duplicates: int = 0
-    non_key: int = 0
-    continuation: int = 0
-    unterminated: bool = False
-
-
-def _scan_env(text: str, *, single_quote_escapes: bool) -> _EnvScan:
-    """One reading of an env file: which lines start an assignment, and of what key."""
-    out = _EnvScan()
-    seen: set[str] = set()
-    open_quote: str | None = None
-    backslash = False
-    for line in text.splitlines():
-        if open_quote is not None:
-            out.continuation += 1
-            if _closes(line, open_quote, single_quote_escapes=single_quote_escapes):
-                open_quote = None
-            continue
-        if backslash:
-            out.continuation += 1
-            backslash = line.endswith("\\")
-            continue
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        m = _ASSIGN_RE.match(stripped)
-        if not m:
-            out.non_key += 1
-            continue
-        key = fields.env_key(m.group(1))
-        value = m.group(2).lstrip()
-        if value[:1] in ("'", '"') and not _closes(
-            value[1:], value[0], single_quote_escapes=single_quote_escapes
-        ):
-            open_quote = value[0]
-        elif value.endswith("\\"):
-            backslash = True
-        if key is None:
-            out.non_key += 1
-            continue
-        if key in seen:
-            out.duplicates += 1
-            continue
-        seen.add(key)
-        out.keys.append(key)
-    out.unterminated = open_quote is not None
-    return out
-
-
 def parse_env_keys(data: bytes, omitted: Counter[str]) -> dict[str, Any]:
-    """Key names of an env file. Values are split off and dropped unread.
+    """Key names of an env file. Values are never returned, not even part of one.
 
-    Quoted values that continue over lines, and backslash continuations,
-    are skipped as continuations: otherwise a ``foo=bar`` inside a
-    multi-line value would come back as a key name -- that is, part of a
-    value would come back.
-
-    Where a line is a key or part of a value depends on who reads the file,
-    and the readers of a registered file disagree (PR-gate #143 Obj-1-1,
-    measured 2026-12-05): python-dotenv (pydantic-settings) treats ``\\'``
-    inside single quotes as an escaped quote, systemd's ``EnvironmentFile=``
-    (255) does not. Each makes a line the other reads as a key into part of a
-    value. So the file is read both ways, and only names that are keys in
-    *both* readings come back; lines the readings disagree on are counted in
-    ``omitted`` as ``env_keys.ambiguous_line``.
+    Which text is part of a value depends on who reads the file, and the two
+    readers of a registered file disagree (PR-gate #143 Obj-1-1 / msg-1979):
+    see :mod:`magickit.hosts.envfile`, which ports both. Only names that
+    **both** readers set come back, so a line either of them reads as part of
+    a value never becomes a key name. What is left out is counted in
+    ``omitted``: names only one reader sets (``env_keys.one_reader_only``),
+    names both set but :func:`fields.env_key` refuses
+    (``env_keys.invalid_name``), and lines neither reads as a key, a value or
+    a comment (``env_keys.non_key_line``).
     """
-    text = data.decode("utf-8", "replace")
-    dotenv = _scan_env(text, single_quote_escapes=True)
-    systemd = _scan_env(text, single_quote_escapes=False)
-    agreed = set(dotenv.keys) & set(systemd.keys)
-    ambiguous = len(set(dotenv.keys) ^ set(systemd.keys))
-    non_key = max(dotenv.non_key, systemd.non_key)
-    if non_key:
-        omitted["env_keys.non_key_line"] += non_key
-    if ambiguous:
-        omitted["env_keys.ambiguous_line"] += ambiguous
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        # pydantic-settings opens env files as strict UTF-8, so the service's
+        # settings reader fails on this file and sets no key at all.
+        omitted["env_keys.not_utf8"] += 1
+        return {
+            "keys": [],
+            "duplicate_keys": 0,
+            "continuation_lines": 0,
+            "unterminated_quote": False,
+        }
+    dotenv = envfile.dotenv_scan(text)
+    systemd = envfile.systemd_scan(text)
+    both = set(dotenv.keys) & set(systemd.keys)
+    keys = sorted(k for k in both if fields.env_key(k) is not None)
+    inside = dotenv.inside | systemd.inside
+    taken = dotenv.key_lines | systemd.key_lines
+    non_key = sum(
+        1
+        for i, line in enumerate(envfile.split_lines(text))
+        if i not in inside and i not in taken and line.strip()[:1] not in ("", "#", ";")
+    )
+    counts = {
+        "env_keys.one_reader_only": len(set(dotenv.keys) ^ set(systemd.keys)),
+        "env_keys.invalid_name": len(both) - len(keys),
+        "env_keys.non_key_line": non_key,
+    }
+    for name, n in counts.items():
+        if n:
+            omitted[name] += n
+    returned = set(keys)
     return {
-        "keys": sorted(agreed),
-        "duplicate_keys": max(dotenv.duplicates, systemd.duplicates),
-        "continuation_lines": max(dotenv.continuation, systemd.continuation),
+        "keys": keys,
+        "duplicate_keys": max(
+            sum(1 for k in scan.keys if k in returned) - len(returned) for scan in (dotenv, systemd)
+        ),
+        # Lines that are part of a value for at least one reader.
+        "continuation_lines": len(inside),
         "unterminated_quote": dotenv.unterminated or systemd.unterminated,
     }
-
-
-def _closes(text: str, quote: str, *, single_quote_escapes: bool) -> bool:
-    """Does ``text`` contain the quote that closes a value opened with ``quote``?
-
-    A backslash escapes the next character inside double quotes for every
-    reader, and inside single quotes only when ``single_quote_escapes``.
-    """
-    escapes = quote == '"' or single_quote_escapes
-    escaped = False
-    for ch in text:
-        if escaped:
-            escaped = False
-        elif ch == "\\" and escapes:
-            escaped = True
-        elif ch == quote:
-            return True
-    return False
 
 
 async def _env_keys(ctx: ProbeContext) -> dict[str, Any]:

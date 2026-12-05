@@ -56,7 +56,7 @@ src/magickit/
 │                   chatroom_proxy / chatroom_writes / chatroom_digest /
 │                   mojibake / deps
 ├── hosts/          ホスト作業の依頼 (手順 1): registry(host→targets) / probes /
-│                   fields / fs / execution / limits / secretscan
+│                   fields / fs / execution / limits / secretscan / envfile
 ├── templates/ static/
 └── utils/logging.py
 ```
@@ -452,6 +452,10 @@ merge はどこからでもできるが、live にできるのは systemd と al
 - **出力は通さず組み立て直す** (msg-1772 Obj-2-2)。field 名は中身を保証しない (アプリは `MESSAGE_ID` に
   何でも書ける。注入して実測)。`fields` の検証を通らない値は落として `omitted` に件数。`secretscan` は
   最後の検査であって境界ではない
+- **env のキー名は 2 つの読み手の両方が設定する名前だけ** (`hosts/envfile.py`)。systemd と python-dotenv は値の終わりを
+  違う位置で読む (`\'`・`export`・行末の `\` など)。規則を「説明」すると読み違えるので (msg-1976 → msg-1979)、
+  両方の parser を**移植**し、生成ファイルで本物と突き合わせる (`tests/envfile_corpus.py`)。
+  systemd を上げたら記録を取り直す
 - **ログ本文は返さない** (裁定 2)。本文を返す口は Takahito が実測 (msg-1778) を見て決めるまで作らない。
   grep も入れない — 本文を伏せたまま一致件数を返すと本文の oracle になる
 - **host は論理名 `services`** (実ホスト名ではない)。出力にもパス・アドレスを出さない — プローブの出力は

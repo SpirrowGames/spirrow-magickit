@@ -56,7 +56,9 @@ host_probe(host, probe, target, params)    固定のプローブを 1 つ。承�
    （`MESSAGE_ID` は小文字 hex 32 桁、sha は 40 桁、systemd の状態は短い小文字語）。形式の照合は `fullmatch`
    （`re.match` の `$` は末尾の改行の直前にも一致し、改行付きの値を通す。PR gate Obj-1-4）。通らない値は落として
    `omitted` に件数だけ出す。unit 名は journal の欄から取らず、registry の名前を付ける。
-6. 最後に `secretscan` が全文字列を見る（Lexora redactor の既知 prefix・Bearer・entropy と、B-2 の 3 規則）。
+6. env ファイルのキー名は、登録ファイルの**両方の読み手**（systemd と python-dotenv）が設定する名前だけを返す。
+   どちらかが値の一部と読む行は、キー名にならない（`hosts/envfile.py`、§M5 の下の注記、PR gate #143 msg-1979）。
+7. 最後に `secretscan` が全文字列を見る（Lexora redactor の既知 prefix・Bearer・entropy と、B-2 の 3 規則）。
    **これは境界ではない**（Einstein msg-1758 Obj-3）。形式に収まる値が秘密でないことまでは言えない（msg-1773）。
 
 意図して入れていないもの:
@@ -119,7 +121,9 @@ host_probe(host, probe, target, params)    固定のプローブを 1 つ。承�
 - **M5**（env ファイルの消費者の突き合わせ）: conclair の `.env` は systemd の `EnvironmentFile=` と、アプリの
   pydantic-settings `env_file` の **2 つのパーサ**が読む（実測）。キーを変更可能にする前に、
   msg-1759 Obj-1-2 の型で両方が同じ値を得ることを確かめる。registry の `EnvFile.consumers` に記録済み。
-  **読み取り側（`env_keys`）は対応済み**（PR gate #143 Obj-1-1、実測 2026-12-05）：単一引用符の中の `\'` を、python-dotenv はエスケープとして読み、systemd 255 は読まない。そのため、片方がキーと読む行を、もう片方は値の一部と読むことがある。`env_keys` は両方の読み方で走査し、どちらでもキーになる名前だけを返す。食い違った行は `omitted` の `env_keys.ambiguous_line` に数える。
+  **読み取り側（`env_keys`）は対応済み**（PR gate #143、msg-1976・msg-1979、実測 2026-12-05）：2 つの読み手は値の終わりを違う位置で読む。たとえば単一引用符の中の `\'` を、python-dotenv はエスケープとして読み（前にバックスラッシュが何個あっても）、systemd 255 は読まない。python-dotenv は `export` を読み、systemd は読まない。片方がキーと読む行を、もう片方は値の一部と読むことがある。
+  そこで `hosts/envfile.py` に**両方の読み手を移植**した（python-dotenv は `parse_stream` の正規表現と pydantic-settings の `open()`、systemd は `parse_env_file_internal` の状態遷移と名前の検査）。`env_keys` は、**両方の読み手が設定する名前だけ**を返す。移植が正しいことは、生成した env ファイル（`tests/envfile_corpus.py`。読み手が食い違う形を組み合わせたもの）で本物と突き合わせて確かめる。python-dotenv は単体テストで毎回、systemd はこのホストで取った記録（`tests/data/envfile_systemd.txt`、400 件）と照合し、`tests/host/test_envfile_systemd.py` が記録を本物の systemd と照合し直す。systemd を上げたら記録を取り直す（`uv run python -m tests.envfile_corpus --record`）。
+  返さなかったものは `omitted` に件数だけ出す：片方の読み手だけが設定する名前（`env_keys.one_reader_only`）、両方が設定するが `fields.env_key` が拒否する名前（`env_keys.invalid_name`）、どちらの読み手もキー・値・コメントとして読まない行（`env_keys.non_key_line`）、UTF-8 でないファイル（`env_keys.not_utf8`。pydantic-settings が読めず、何も設定しない）。NUL を含むファイルは systemd が丸ごと拒否する（`Failed to load environment files: Bad message`）ので、返す名前は無い。
 - **M6**（restart 対象が system unit か）: 登録した 5 つはすべて system unit。restart には deploy runner と
   同じ sudo の経路が要る（手順 3 で実測）。
 - 登録した env ファイルは今のところ conclair の 1 つだけ。lexora の環境は `/etc` の `EnvironmentFile`

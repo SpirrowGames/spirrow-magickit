@@ -313,11 +313,16 @@ async def test_env_keys_returns_names_only():
     r = await probe(FakeIO(env=ENV), "env_keys", target="spirrow-conclair", params={"file": "env"})
     assert r["ok"], r
     res = r["result"]
-    assert res["keys"] == ["CONT", "DATABASE_URL", "LOG_LEVEL", "MULTI", "PORT", "lower_ok"]
+    # Only names both readers set (msg-1979; checked against the real
+    # readers on this file, 2026-12-05). LOG_LEVEL: systemd does not read
+    # `export`. 1BAD: not a name systemd accepts. NOT_A_KEY_...: systemd
+    # continues CONT's value over that line.
+    assert res["keys"] == ["CONT", "DATABASE_URL", "MULTI", "PORT", "lower_ok"]
     assert res["duplicate_keys"] == 1
     assert res["continuation_lines"] == 3
     assert res["changeable_keys"] == {}
-    assert r["omitted"]["env_keys.non_key_line"] == 2  # 1BAD, "just text"
+    assert r["omitted"]["env_keys.one_reader_only"] == 3
+    assert r["omitted"]["env_keys.non_key_line"] == 1  # "just text"
     assert_no_secret(r)
     assert "SMUGGLED" not in json.dumps(r) and "NOT_A_KEY" not in json.dumps(r)
 
@@ -325,28 +330,38 @@ async def test_env_keys_returns_names_only():
 @pytest.mark.parametrize(
     "data,keys,hidden",
     [
-        # python-dotenv reads \' as an escaped quote, so the middle line is part
-        # of TOKEN's value; systemd (255) closes the quote there instead.
+        # msg-1976: python-dotenv reads \' as an escaped quote, so the middle
+        # line is part of TOKEN's value; systemd closes the quote there.
         (
             b"TOKEN='first\\'part\nPRIVATE_FRAGMENT=value\nlast'\nAFTER=1\n",
             ["AFTER", "TOKEN"],
             "PRIVATE_FRAGMENT",
         ),
+        # msg-1979: two backslashes before the quote. python-dotenv still
+        # reads the last backslash and the quote as an escaped quote, so the
+        # value goes on; counting backslashes in pairs closed it.
+        (
+            b"TOKEN='prefix\\\\'\nPRIVATE_ACCOUNT_CODE=x\n'\nSAFE=1\n",
+            ["SAFE", "TOKEN"],
+            "PRIVATE_ACCOUNT_CODE",
+        ),
         # The other way round: systemd keeps B's quote open over SECRET's
-        # line, while python-dotenv's still-open A quote is closed by B's.
-        (b"A='x\\'\nB='abc\nSECRET=v\nend'\nZ=1\n", ["A", "Z"], "SECRET"),
+        # line. python-dotenv closes A's quote at B's and then gives up on
+        # that statement, so it sets neither A nor B, but does set SECRET.
+        (b"A='x\\'\nB='abc\nSECRET=v\nend'\nZ=1\n", ["Z"], "SECRET"),
     ],
 )
-async def test_env_keys_returns_only_names_both_readers_see_as_keys(data, keys, hidden):
-    # PR-gate #143 Obj-1-1. Each line marked `hidden` is part of a value for
-    # one of the registered file's readers (measured 2026-12-05 with
-    # python-dotenv and systemd 255's EnvironmentFile=), so it must not come
-    # back as a key name.
+async def test_env_keys_returns_only_names_both_readers_set(data, keys, hidden):
+    # PR-gate #143 Obj-1-1 (msg-1976, msg-1979). Each `hidden` line is part
+    # of a value for one of the registered file's readers (checked against
+    # python-dotenv and systemd 255's EnvironmentFile= on the host), so it
+    # must not come back as a key name. tests/unit/test_host_envfile.py
+    # checks the same on generated files.
     r = await probe(FakeIO(env=data), "env_keys", target="spirrow-conclair", params={"file": "env"})
     assert r["ok"], r
     assert r["result"]["keys"] == keys
     assert hidden not in json.dumps(r)
-    assert r["omitted"]["env_keys.ambiguous_line"] >= 1
+    assert r["omitted"]["env_keys.one_reader_only"] >= 1
 
 
 async def test_env_keys_needs_a_registered_file():
