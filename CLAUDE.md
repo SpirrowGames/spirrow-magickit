@@ -588,6 +588,9 @@ Thread spirrow-mindwire/T-unified-stop-watchdog。stall ledger (sg-tomtebo-01 �
 - **Tasks** (`/dashboard/tasks`) = `list_tasks_impl` (MCP の `list_tasks` と同じ実装) を
   そのまま呼ぶ。フェーズを選んだときの「次の候補」は同じ `_find_recommended_task` を
   そのフェーズの中で使う。**表示だけで台帳に書かない**
+- Tasks を開くプロジェクト: URL の `project` > 最後に開いたもの (cookie `magickit_tasks_project`、
+  台帳を開けたときだけ覚える) > 進行中のタスクが一番多いもの (同数は名前順) > 名前順の先頭。
+  ブロック中は未着手タブの一番上。凡例「ブロック N」→ `tab=not_started&focus=blocked` で最初の行へ
 - **「台帳がある」は Prismind の `list_projects` に載っているかで判定する。** `list_tasks` は
   未登録の project にも `success` で 0 件を返す ∴ 「台帳が無い」と「0 件」を区別できない
 - 読めないときは「読めませんでした」と書く。Conclair を読めなければ Projects の両セクションの

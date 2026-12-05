@@ -1717,7 +1717,9 @@ textarea {
 .others-table .badge { margin-left: 6px; }
 .badge-low { color: var(--text-2); background: var(--surface); box-shadow: inset 0 0 0 1px var(--border); }
 .badge-progress { color: #075985; background: #E0F2FE; }
-.badge-blocked { color: var(--warn-text); background: var(--warn-bg); }
+/* ブロック = 凡例・バーと同じ #F59E0B。文字 #451A03 で 6.97:1 (AA 4.5:1 以上)。
+   動きなし等の .badge-warn (淡い黄) とは塗りの濃さで分ける。 */
+.badge-blocked { color: #451A03; background: #F59E0B; }
 
 /* ==========================================================================
    Tasks (/dashboard/tasks) — 再設計 ③
@@ -1822,6 +1824,22 @@ textarea {
 .tab.is-active .tab-count { background: var(--surface); }
 
 .tasks-table .task-row { cursor: pointer; }
+.tasks-table .task-row.is-blocked td:first-child { box-shadow: inset 3px 0 0 #F59E0B; }
+.tasks-table .task-row.is-flash td { background: #FEF3C7; transition: background 0.4s; }
+.legend-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0;
+    font: inherit;
+    color: inherit;
+    text-decoration: underline dotted;
+    text-underline-offset: 3px;
+    background: none;
+    border: 0;
+    cursor: pointer;
+}
+.legend-link:hover { color: var(--text); }
 .tasks-table .task-row.is-open td { background: var(--gray-50); border-bottom-color: transparent; }
 .task-name-cell { min-width: 280px; }
 .task-toggle {

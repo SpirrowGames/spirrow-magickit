@@ -61,6 +61,18 @@
         if (url !== location.pathname + location.search) history.replaceState(null, "", url);
     }
 
+    // --- Tasks: 凡例「ブロック N」から来たら、最初のブロック中の行へ ------------
+    function focusBlocked(root) {
+        if (!root.querySelector('.table-wrap[data-focus="blocked"]')) return;
+        var row = root.querySelector("tr.task-row.is-blocked");
+        if (!row) return;
+        row.scrollIntoView({ block: "center", behavior: "smooth" });
+        var button = row.querySelector(".task-toggle");
+        if (button) button.focus({ preventScroll: true });
+        row.classList.add("is-flash");
+        setTimeout(function () { row.classList.remove("is-flash"); }, 1600);
+    }
+
     // プロジェクトを替えたら、前のプロジェクトのフェーズを持ち越さない
     document.addEventListener("change", function (e) {
         if (e.target && e.target.id === "task-project") {
@@ -72,6 +84,9 @@
     document.addEventListener("htmx:afterSwap", function (e) {
         if (!e.target) return;
         if (e.target.id === "projects-body") applyProjectFilter();
-        if (e.target.id === "tasks-body") syncUrl();
+        if (e.target.id === "tasks-body") {
+            syncUrl();
+            focusBlocked(e.target);
+        }
     });
 })();

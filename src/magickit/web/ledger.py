@@ -29,7 +29,7 @@ import time
 from datetime import UTC, datetime
 from typing import Any
 
-from fastapi import APIRouter, Form, Request
+from fastapi import APIRouter, Cookie, Form, Request
 from fastapi.responses import HTMLResponse
 
 from magickit.adapters.prismind import PrismindAdapter
@@ -56,6 +56,10 @@ REGISTERED_CACHE_SECONDS = 300.0
 
 #: Projects ページで台帳を同時に読む数。1 件ずつ MCP の往復になるので絞る。
 LEDGER_CONCURRENCY = 4
+# Tasks で最後に開いたプロジェクト。ブラウザごとに覚える (見る人ごとに違ってよい表示の設定なので
+# Magickit の DB には持たない)。1 年。
+TASKS_PROJECT_COOKIE = "magickit_tasks_project"
+TASKS_PROJECT_COOKIE_MAX_AGE = 365 * 24 * 3600
 
 #: 稼働状況と同じ言い方 (ops_table.html の badge_labels と揃える)。
 STATE_LABELS = {
@@ -325,17 +329,56 @@ def _task_row(task: dict[str, Any], completed_ids: set[str], known_ids: set[str]
     }
 
 
+async def _busiest_project(settings: Settings, names: list[str]) -> str | None:
+    """進行中のタスクが一番多いプロジェクト。同数なら ``names`` の順 (名前順) で先。
+
+    読めなかった台帳は数えない。全部 0 件 / 全部読めないときは None。
+    1 件 1 往復なので同時 ``LEDGER_CONCURRENCY`` 件まで。結果は ``read_tasks`` の
+    キャッシュに残るので、続けて開くプロジェクトの分はもう一度は取りに行かない。
+    """
+    sem = asyncio.Semaphore(LEDGER_CONCURRENCY)
+
+    async def in_progress(name: str) -> int:
+        async with sem:
+            result = await read_tasks(settings, name)
+        if not result.get("success"):
+            return -1
+        return sum(1 for t in result.get("tasks") or [] if t.get("status") == "in_progress")
+
+    counts = await asyncio.gather(*(in_progress(n) for n in names))
+    best = max(range(len(names)), key=lambda i: (counts[i], -i), default=None)
+    if best is None or counts[best] <= 0:
+        return None
+    return names[best]
+
+
 async def collect_tasks(
-    settings: Settings, *, project: str = "", phase: str = "", tab: str = ""
+    settings: Settings,
+    *,
+    project: str = "",
+    phase: str = "",
+    tab: str = "",
+    remembered: str = "",
+    focus: str = "",
 ) -> dict[str, Any]:
-    """Tasks ページの中身。project / phase / tab は URL のまま受け、知らない値は既定に倒す。"""
+    """Tasks ページの中身。project / phase / tab は URL のまま受け、知らない値は既定に倒す。
+
+    開くプロジェクト: URL の ``project`` > 最後に開いたもの (``remembered``、cookie)
+    > 進行中のタスクが一番多いもの > 名前順の先頭。``project_source`` にどれだったかを残す。
+    """
     registered, registered_error = await read_registered(settings)
     options = sorted((registered or {}).items(), key=lambda kv: kv[0].lower())
+    source = "url" if project else ""
+    if not project and remembered and (registered is None or remembered in registered):
+        # 一覧が読めないときも、覚えているものは開いてみる (読めなければそう出る)。
+        project, source = remembered, "remembered"
     if not project and options:
-        project = options[0][0]
+        busiest = await _busiest_project(settings, [name for name, _ in options])
+        project, source = (busiest, "busiest") if busiest else (options[0][0], "first")
 
     base: dict[str, Any] = {
         "project": project,
+        "project_source": source,
         "phase": "",
         "tab": "",
         "project_options": options,
@@ -369,9 +412,7 @@ async def collect_tasks(
     tasks = [t for t in all_tasks if not phase or t.get("phase") == phase]
 
     # 「次の候補」は list_tasks(phase=...) と同じ選び方を、選んだフェーズの中でやる。
-    recommended = (
-        _find_recommended_task(tasks) if phase else result.get("recommended")
-    )
+    recommended = _find_recommended_task(tasks) if phase else result.get("recommended")
 
     stats = _stats(tasks)
     completed_ids = {str(t.get("task_id")) for t in all_tasks if t.get("status") == "completed"}
@@ -379,6 +420,8 @@ async def collect_tasks(
     rows = [_task_row(t, completed_ids, known_ids) for t in tasks]
 
     by_tab = {key: [r for r in rows if r["status"] in statuses] for key, _, statuses in TABS}
+    # ブロック中は未着手タブの一番上 (並びは保つ安定ソート)。
+    by_tab["not_started"].sort(key=lambda r: r["status"] != "blocked")
     # 完了は新しく終わった順 (completed_at が無いものは "" で最後に来る)。
     by_tab["completed"].sort(key=lambda r: str(r["completed_at"] or ""), reverse=True)
     if tab not in by_tab:
@@ -397,6 +440,8 @@ async def collect_tasks(
         "phases": phases,
         "current_phase": result.get("current_phase") or "",
         "tab": tab,
+        # 凡例「ブロック N」から来たとき、最初のブロック中の行へ移る。
+        "focus": "blocked" if focus == "blocked" and tab == "not_started" else "",
         "tabs": [(key, label, len(by_tab[key])) for key, label, _ in TABS],
         "rows": by_tab[tab],
         "stats": stats,
@@ -470,10 +515,33 @@ async def tasks_page(
 
 @router.get("/dashboard/tasks/_body", response_class=HTMLResponse)
 async def tasks_body(
-    request: Request, project: str = "", phase: str = "", tab: str = ""
+    request: Request,
+    project: str = "",
+    phase: str = "",
+    tab: str = "",
+    focus: str = "",
+    remembered: str = Cookie("", alias=TASKS_PROJECT_COOKIE),
 ) -> HTMLResponse:
-    context = await collect_tasks(get_settings(), project=project, phase=phase, tab=tab)
-    return templates.TemplateResponse(request, "partials/tasks_body.html", context)
+    context = await collect_tasks(
+        get_settings(),
+        project=project,
+        phase=phase,
+        tab=tab,
+        remembered=remembered,
+        focus=focus,
+    )
+    response = templates.TemplateResponse(request, "partials/tasks_body.html", context)
+    # 台帳を開けたプロジェクトだけ覚える (無い名前・読めない一覧の名前は覚えない)。
+    if context["state"] in ("ok", "empty") and context["project"] != remembered:
+        response.set_cookie(
+            TASKS_PROJECT_COOKIE,
+            context["project"],
+            max_age=TASKS_PROJECT_COOKIE_MAX_AGE,
+            path="/dashboard/tasks",
+            samesite="lax",
+            httponly=True,
+        )
+    return response
 
 
 __all__ = ["router", "collect_projects", "collect_tasks", "category_label"]

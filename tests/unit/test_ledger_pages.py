@@ -24,8 +24,15 @@ NOW = datetime(2026, 12, 5, 3, 0, tzinfo=UTC)
 PAYLOAD = '<script>alert("x")</script>'
 
 
-def _row(project: str, *, idle_minutes: float | None = 5, status: str = "running",
-         threads: int = 12, messages: int = 300, open_threads: int = 2) -> ops.ProjectOps:
+def _row(
+    project: str,
+    *,
+    idle_minutes: float | None = 5,
+    status: str = "running",
+    threads: int = 12,
+    messages: int = 300,
+    open_threads: int = 2,
+) -> ops.ProjectOps:
     row = ops.ProjectOps(
         project=project, thread_count=threads, message_count=messages, open_threads=open_threads
     )
@@ -355,7 +362,7 @@ def test_next_pick_is_the_recommended_task(env, client):
 
     html = _tasks_html(client, project="p")
 
-    pick = html[html.index('class="next-pick"'):]
+    pick = html[html.index('class="next-pick"') :]
     pick = pick[: pick.index("</p>")]
     assert "T9" in pick and "次はこれ" in pick and "badge-high" in pick and "高" in pick
 
@@ -398,8 +405,7 @@ def test_row_columns_category_priority_and_dependencies(env, client):
     env["ledgers"]["p"] = _ledger(
         [
             _task("T1", "completed"),
-            _task("T2", "in_progress", category="bug", priority="high",
-                  blocked_by=["T1", "T3"]),
+            _task("T2", "in_progress", category="bug", priority="high", blocked_by=["T1", "T3"]),
             _task("T3"),
             _task("T4", "in_progress", category="mystery", priority="low"),
         ]
@@ -407,14 +413,14 @@ def test_row_columns_category_priority_and_dependencies(env, client):
 
     html = _tasks_html(client, project="p")
 
-    row = html[html.index('data-task="T2"'):]
+    row = html[html.index('data-task="T2"') :]
     row = row[: row.index("</tr>")]
     assert ">不具合<" in row
     assert '<span class="badge badge-high">高</span>' in row
     # 完了済みのタスクを指す依存は注意の色、まだのものは普通
     assert re.search(r'class="badge badge-warn" title="完了済み[^"]*">T1<', row)
     assert re.search(r'class="badge badge-low">T3<', row)
-    other = html[html.index('data-task="T4"'):]
+    other = html[html.index('data-task="T4"') :]
     assert ">mystery<" in other[: other.index("</tr>")]
 
 
@@ -444,7 +450,7 @@ def test_phase_filter_recomputes_progress_and_the_next_pick(env, client):
 
     assert "2 件中 1 件が完了" in html
     assert '<option value="b" selected>' in html
-    pick = html[html.index('class="next-pick"'):]
+    pick = html[html.index('class="next-pick"') :]
     assert "T2" in pick[: pick.index("</p>")]
 
 
@@ -543,3 +549,169 @@ def test_category_labels():
     assert ledger.category_label("bug") == "不具合"
     assert ledger.category_label("") == "—"
     assert ledger.category_label("art") == "art"
+
+
+# --- 手直し: 開くプロジェクト (URL > 最後に開いたもの > 進行中が一番多いもの) -------------
+
+
+def _three_ledgers(env):
+    env["registered"] = {"alpha": "A", "beta": "B", "gamma": "G"}
+    env["ledgers"]["alpha"] = _ledger([_task("A1", "in_progress")])
+    env["ledgers"]["beta"] = _ledger([_task("B1", "in_progress"), _task("B2", "in_progress")])
+    env["ledgers"]["gamma"] = _ledger([_task("G1")])
+
+
+def _selected(html: str) -> str:
+    return re.search(r'<option value="([^"]*)" selected>', html).group(1)
+
+
+def test_without_memory_the_project_with_most_in_progress_opens(env, client):
+    _three_ledgers(env)
+
+    html = _tasks_html(client)
+
+    assert _selected(html) == "beta"
+
+
+def test_the_last_opened_project_is_remembered(env, client):
+    _three_ledgers(env)
+
+    _tasks_html(client, project="gamma")
+    assert client.cookies.get(ledger.TASKS_PROJECT_COOKIE) == "gamma"
+
+    html = _tasks_html(client)
+
+    assert _selected(html) == "gamma"
+
+
+def test_the_url_wins_over_the_memory(env, client):
+    _three_ledgers(env)
+    _tasks_html(client, project="gamma")
+
+    html = _tasks_html(client, project="alpha")
+
+    assert _selected(html) == "alpha"
+    assert client.cookies.get(ledger.TASKS_PROJECT_COOKIE) == "alpha"
+
+
+def test_a_remembered_project_without_a_ledger_is_ignored(env, client):
+    _three_ledgers(env)
+    client.cookies.set(ledger.TASKS_PROJECT_COOKIE, "gone", path="/dashboard/tasks")
+
+    html = _tasks_html(client)
+
+    assert _selected(html) == "beta"
+
+
+def test_a_project_without_a_ledger_is_not_remembered(env, client):
+    _three_ledgers(env)
+
+    _tasks_html(client, project="chat-only")
+
+    assert client.cookies.get(ledger.TASKS_PROJECT_COOKIE) is None
+
+
+def test_an_unreadable_ledger_does_not_count_and_does_not_hide_the_rest(env, client):
+    _three_ledgers(env)
+    env["ledgers"]["beta"] = {"success": False, "error": "x"}
+
+    html = _tasks_html(client)
+
+    assert _selected(html) == "alpha"
+
+
+def test_ties_go_by_name_and_all_zero_falls_back_to_the_first_name(env, client):
+    env["registered"] = {"b": "B", "a": "A"}
+    env["ledgers"]["a"] = _ledger([_task("A1", "in_progress")])
+    env["ledgers"]["b"] = _ledger([_task("B1", "in_progress")])
+    assert _selected(_tasks_html(client)) == "a"
+
+    ledger.clear_caches()
+    client.cookies.clear()
+    env["ledgers"]["a"] = _ledger([_task("A1")])
+    env["ledgers"]["b"] = _ledger([])
+    assert _selected(_tasks_html(client)) == "a"
+
+
+# --- 手直し: ブロック中 ----------------------------------------------------------
+
+
+def _with_blocked(env):
+    env["registered"] = {"p": "P"}
+    env["ledgers"]["p"] = _ledger(
+        [
+            _task("T1", "in_progress"),
+            _task("T2"),
+            _task("T3", "blocked", blocked_by=["T1"]),
+            _task("T4"),
+            _task("T5", "blocked"),
+        ]
+    )
+
+
+def test_blocked_tasks_lead_the_not_started_tab_with_a_badge(env, client):
+    _with_blocked(env)
+
+    html = _tasks_html(client, project="p", tab="not_started")
+
+    order = re.findall(r'data-task="(T\d)"', html)
+    assert order == ["T3", "T5", "T2", "T4"]
+    row = html[html.index('data-task="T3"') :]
+    row = row[: row.index("</tr>")]
+    assert '<span class="badge badge-blocked">ブロック</span>' in row
+    assert 'class="task-row is-blocked"' in html
+
+
+def test_the_blocked_legend_jumps_to_the_not_started_tab(env, client):
+    _with_blocked(env)
+
+    html = _tasks_html(client, project="p")  # 進行中タブ
+
+    legend = html[html.index('class="legend"') :]
+    legend = legend[: legend.index("</ul>")]
+    assert 'class="legend-link"' in legend
+    assert "tab=not_started&focus=blocked" in legend
+
+    jumped = _tasks_html(client, project="p", tab="not_started", focus="blocked")
+
+    assert '<div class="table-wrap" data-focus="blocked">' in jumped
+    active = re.search(r'class="tab is-active"[^>]*>\s*([^<\s]+)', jumped, re.S).group(1)
+    assert active == "未着手"
+
+
+def test_no_blocked_tasks_means_no_jump_link(env, client):
+    env["registered"] = {"p": "P"}
+    env["ledgers"]["p"] = _ledger([_task("T1")])
+
+    html = _tasks_html(client, project="p")
+
+    assert "legend-link" not in html
+
+
+def test_focus_is_ignored_on_other_tabs(env, client):
+    _with_blocked(env)
+
+    html = _tasks_html(client, project="p", tab="completed", focus="blocked")
+
+    assert "data-focus" not in html
+
+
+def _luminance(hex_color: str) -> float:
+    channels = [int(hex_color[i : i + 2], 16) / 255 for i in (1, 3, 5)]
+    linear = [c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4 for c in channels]
+    return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+
+
+def test_the_blocked_badge_is_amber_and_readable():
+    from pathlib import Path
+
+    import magickit
+
+    css = (Path(magickit.__file__).parent / "static/css/dashboard.css").read_text(encoding="utf-8")
+    rule = re.search(r"\.badge-blocked \{([^}]*)\}", css).group(1)
+    fg = re.search(r"(?<!-)color: (#[0-9A-Fa-f]{6})", rule).group(1)
+    bg = re.search(r"background: (#[0-9A-Fa-f]{6})", rule).group(1)
+
+    assert bg.upper() == "#F59E0B"
+    hi, lo = sorted((_luminance(fg), _luminance(bg)), reverse=True)
+    assert (hi + 0.05) / (lo + 0.05) >= 4.5
