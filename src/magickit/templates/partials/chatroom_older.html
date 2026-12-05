@@ -1,0 +1,7 @@
+{% from "partials/chatroom_msg.html" import message, older_button %}
+{% if error %}
+<div class="msg-older"><div class="alert alert-warn">{{ error }}</div></div>
+{% else %}
+{{ older_button(project, thread_id, messages[0].msg_id if messages else "", older) }}
+{% for m in messages %}{{ message(m) }}{% endfor %}
+{% endif %}

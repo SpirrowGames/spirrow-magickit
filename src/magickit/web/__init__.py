@@ -9,6 +9,7 @@ from __future__ import annotations
 from magickit.web.board import router as board_router
 from magickit.web.chatroom_digest import router as digest_router
 from magickit.web.chatroom_proxy import close_client, router
+from magickit.web.chatroom_view import router as chatroom_view_router
 from magickit.web.chatroom_writes import router as writes_router
 from magickit.web.decision_summary import router as decision_summary_router
 from magickit.web.decisions import router as decisions_router
@@ -36,5 +37,6 @@ __all__ = [
     "stops_view_router",
     "nav_router",
     "ledger_router",
+    "chatroom_view_router",
     "close_client",
 ]

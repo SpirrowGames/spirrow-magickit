@@ -276,6 +276,19 @@ class Settings(BaseSettings):
     # 外す"). The lane code stays; ``board.merge_lane: true`` turns it back on.
     board_merge_lane_enabled: bool = Field(default=False)
 
+    # Chatroom ページ (`/dashboard/chatroom`) の一覧の NEXT。Conclair のスレッド
+    # 一覧は次の担当を持たない ∴ open のスレッドの最後の発言を読むしかない
+    # (``get_thread`` 1 本 = 全発言)。キャッシュ (``last_msg_id`` が変わるまで) が
+    # 空のときに Conclair へ一度に押し寄せないよう、3 つで抑える:
+    # - next_concurrency: 同時に読む本数
+    # - next_initial: 一覧を出す前に読む本数 (最近動いた順の先頭から)。
+    #   残りは「NEXT 未取得」で出し、行が見えたとき (スクロール) に 1 本ずつ読む。
+    #   「自分宛て」の絞り込みは全部が要るので、こちらは上限なしで読む
+    # - next_budget_seconds: 一覧を出す前に待つ上限。超えた分も「未取得」になる
+    chatroom_view_next_concurrency: int = Field(default=6, ge=1)
+    chatroom_view_next_initial: int = Field(default=40, ge=0)
+    chatroom_view_next_budget_seconds: float = Field(default=8.0, gt=0)
+
     # PR 一覧 (`/dashboard/prs`) — every open PR in the org, not the
     # board's allowlist. Two tables: gate 済 (the next click is merge) and
     # 停滞 (no update for `prs_stale_hours`). The board asks "what is
@@ -701,6 +714,16 @@ class Settings(BaseSettings):
                 )
             if "merge_lane" in board:
                 flat_config["board_merge_lane_enabled"] = board.get("merge_lane")
+
+        # Chatroom ページ。キーがあるときだけ写す (無ければ上の既定値)。
+        if (chat_view := yaml_config.get("chatroom_view")) is not None:
+            for yaml_key, field in (
+                ("next_concurrency", "chatroom_view_next_concurrency"),
+                ("next_initial", "chatroom_view_next_initial"),
+                ("next_budget_seconds", "chatroom_view_next_budget_seconds"),
+            ):
+                if yaml_key in chat_view:
+                    flat_config[field] = chat_view.get(yaml_key)
 
         # PR 一覧 settings. ``exclude_repos: []`` is a real answer (hide
         # nothing), so read the key rather than truth-testing the value.

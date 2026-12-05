@@ -1877,3 +1877,278 @@ textarea {
     .picker .select-sm { flex: 1; max-width: none; }
     .progress-rate { font-size: 32px; }
 }
+
+/* ==========================================================================
+   Chatroom (/dashboard/chatroom, 再設計 ④)
+   ========================================================================== */
+:root {
+    /* 頭文字の丸と役割のバッジ。文字は --text (#18181B) で、どの地でも 4.5:1 以上。 */
+    --tone-proposer: #C7D2FE;
+    --tone-implementer: #BAE6FD;
+    --tone-naysayer: #FDE68A;
+    --tone-human: #D4D4D8;
+    --tone-relay: #E4E4E7;
+}
+
+.chat {
+    display: grid;
+    grid-template-columns: minmax(280px, 4fr) minmax(0, 8fr);
+    gap: 16px;
+    align-items: start;
+}
+.chat-side { display: flex; flex-direction: column; gap: 10px; min-width: 0; position: sticky; top: 16px; }
+.chat-thread { min-width: 0; }
+.chat-project select,
+.chat-form select,
+.chat-form input[type="text"] {
+    width: 100%;
+    min-height: 36px;
+    padding: 4px 10px;
+    font: inherit;
+    color: var(--text);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+}
+.chat-list { display: flex; flex-direction: column; gap: 8px; }
+.chat-filters { display: flex; flex-wrap: wrap; gap: 6px; }
+.chat-filter {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 32px;
+    padding: 4px 12px;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-2);
+    text-decoration: none;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+}
+.chat-filter:hover { color: var(--text); border-color: var(--gray-300); }
+.chat-filter.is-active { color: var(--nav-active-text); background: var(--nav-active-bg); border-color: var(--accent-ring); }
+.chat-filter-count {
+    min-width: 20px;
+    padding: 0 6px;
+    font-size: 12px;
+    line-height: 18px;
+    text-align: center;
+    background: var(--divider);
+    border-radius: 999px;
+}
+.chat-filter.is-active .chat-filter-count { background: var(--surface); }
+
+.chat-rows {
+    list-style: none;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    overflow: hidden;
+}
+.chat-rows li + li { border-top: 1px solid var(--divider); }
+.chat-row {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding: 10px 12px 10px 13px;
+    color: var(--text);
+    text-decoration: none;
+    border-left: 3px solid transparent;
+}
+.chat-row:hover { background: var(--gray-50); }
+.chat-row.is-selected { background: #EEF2FF; border-left-color: var(--accent); }
+.chat-row-meta { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-2); }
+.chat-row-age { margin-left: auto; white-space: nowrap; }
+.chat-row-title { font-weight: 700; line-height: 1.45; overflow-wrap: anywhere; }
+.chat-row-sub { display: flex; flex-wrap: wrap; gap: 4px 10px; font-size: 12px; color: var(--text-2); }
+.chat-tid { font-family: var(--font-mono); font-size: 12px; color: var(--text-2); overflow-wrap: anywhere; }
+.chat-list-note, .chat-list-empty { font-size: 13px; padding: 4px 2px; }
+
+.next-chip {
+    display: inline-block;
+    padding: 0 8px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 20px;
+    white-space: nowrap;
+    color: var(--neutral-text);
+    background: var(--divider);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+}
+.next-chip.is-pending { color: var(--text-2); background: var(--surface); border-style: dashed; font-family: var(--font); }
+.next-chip.is-me { color: var(--nav-active-text); background: var(--nav-active-bg); border-color: var(--accent-ring); }
+
+.chat-thread-empty {
+    padding: 48px 16px;
+    text-align: center;
+    background: var(--surface);
+    border: 1px dashed var(--border);
+    border-radius: var(--radius);
+}
+.chat-pane {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    padding: 18px 20px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    min-width: 0;
+}
+.chat-head { display: flex; flex-direction: column; gap: 6px; padding-bottom: 12px; border-bottom: 1px solid var(--divider); }
+.chat-head-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; font-size: 13px; color: var(--text-2); }
+.chat-head-meta strong { color: var(--text); font-weight: 600; }
+.chat-head-link { margin-left: auto; font-size: 13px; }
+.chat-title { font-size: 18px; font-weight: 700; line-height: 1.45; overflow-wrap: anywhere; }
+.chat-title:focus { outline: none; }
+
+.chat-messages { display: flex; flex-direction: column; gap: 18px; }
+.msg-older { display: flex; align-items: center; gap: 10px; font-size: 13px; }
+.msg { display: flex; gap: 12px; min-width: 0; scroll-margin-top: 16px; }
+.msg:target .msg-main { box-shadow: 0 0 0 3px var(--accent-ring); border-radius: var(--radius-sm); }
+.msg-avatar {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 32px;
+    height: 32px;
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--text);
+    border-radius: 50%;
+}
+.tone-proposer { background: var(--tone-proposer); }
+.tone-implementer { background: var(--tone-implementer); }
+.tone-naysayer { background: var(--tone-naysayer); }
+.tone-human { background: var(--tone-human); }
+.tone-relay { background: var(--tone-relay); }
+.msg-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+.msg-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.msg-author { font-weight: 700; }
+.role-badge {
+    padding: 0 8px;
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 18px;
+    color: var(--text);
+    border-radius: 999px;
+}
+.msg-meta { display: inline-flex; flex-wrap: wrap; gap: 0 8px; font-size: 12px; color: var(--text-2); }
+.msg-meta > * + *::before { content: "·"; margin-right: 8px; }
+.msg-id { font-family: var(--font-mono); color: var(--text-2); text-decoration: none; }
+.msg-id:hover { text-decoration: underline; }
+.msg-reply { font-size: 12px; }
+.msg-reply a { font-family: var(--font-mono); }
+
+/* Markdown の本文 (HTML は通していない: 出るのは markdown-it の要素だけ) */
+.md { font-size: 14px; line-height: 1.7; overflow-wrap: anywhere; }
+.md > * + * { margin-top: 8px; }
+.md h1, .md h2, .md h3, .md h4 { font-size: 15px; font-weight: 700; margin-top: 14px; }
+.md ul, .md ol { padding-left: 1.5em; }
+.md li + li { margin-top: 2px; }
+.md blockquote { padding: 4px 12px; color: var(--text-2); border-left: 3px solid var(--border); }
+.md code { font-family: var(--font-mono); font-size: 12.5px; padding: 1px 4px; background: var(--divider); border-radius: 4px; }
+.md pre { padding: 10px 12px; overflow-x: auto; background: var(--gray-50); border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.md pre code { padding: 0; background: none; font-size: 12.5px; line-height: 1.55; }
+.md table { border-collapse: collapse; display: block; max-width: 100%; overflow-x: auto; font-size: 13px; }
+.md th, .md td { padding: 4px 10px; border: 1px solid var(--border); text-align: left; vertical-align: top; }
+.md th { background: var(--gray-50); font-weight: 600; }
+.md hr { border: 0; border-top: 1px solid var(--border); }
+
+.msg-objections { font-size: 13px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.msg-objections > summary {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 32px;
+    padding: 4px 12px;
+    font-weight: 600;
+    cursor: pointer;
+    list-style: none;
+}
+.msg-objections > summary::-webkit-details-marker { display: none; }
+.msg-objections > summary::after { content: "▸"; color: var(--text-2); transition: transform 0.15s; }
+.msg-objections[open] > summary::after { transform: rotate(90deg); }
+.objection-list { padding: 4px 14px 12px 32px; display: flex; flex-direction: column; gap: 10px; }
+.objection-head { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 2px; }
+.objection-class { font-family: var(--font-mono); font-size: 12px; font-weight: 600; color: var(--high-text); }
+.objection-where { font-weight: 600; }
+.objection-weight { font-size: 12px; color: var(--text-2); }
+.objection-fix { color: var(--text-2); }
+.objection-fix strong { color: var(--text); font-weight: 600; margin-right: 4px; }
+.objection-raw { margin: 0 12px 12px; padding: 8px; overflow-x: auto; font-size: 12px; background: var(--gray-50); }
+
+.msg-controls { display: flex; flex-wrap: wrap; gap: 6px; }
+.ctl-chip {
+    max-width: 100%;
+    padding: 1px 8px;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    line-height: 20px;
+    color: var(--neutral-text);
+    background: var(--gray-50);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    overflow-wrap: anywhere;
+}
+.ctl-key { font-weight: 700; }
+.ctl-next { color: var(--nav-active-text); background: var(--nav-active-bg); border-color: var(--accent-ring); }
+.ctl-human-task, .ctl-stop { color: var(--warn-text); background: var(--warn-bg); border-color: #FDE68A; }
+
+.chat-form {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding-top: 14px;
+    border-top: 1px solid var(--divider);
+}
+/* JS が出し分ける欄。display:flex の規則が hidden 属性に勝たないように。 */
+.chat-form [hidden] { display: none !important; }
+.chat-form-row { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 8px 10px; }
+.chat-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.chat-decide { display: flex; flex-direction: column; gap: 6px; font-size: 13px; }
+.chat-check { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; }
+.chat-check input { width: 16px; height: 16px; accent-color: var(--accent); }
+.chat-override > summary { cursor: pointer; color: var(--text-2); min-height: 28px; }
+.chat-override[open] { display: flex; flex-direction: column; gap: 8px; }
+.chat-form textarea {
+    width: 100%;
+    min-height: 110px;
+    padding: 8px 10px;
+    font: inherit;
+    line-height: 1.6;
+    color: var(--text);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    resize: vertical;
+}
+.chat-form textarea:focus, .chat-form select:focus, .chat-form input:focus {
+    outline: none;
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-ring);
+}
+.chat-form-actions { display: flex; align-items: center; justify-content: flex-end; gap: 12px; }
+.chat-form-actions .field-help { margin-right: auto; }
+.chat-flash:empty { display: none; }
+.chat-flash .alert { margin: 0; }
+/* gate の拒否は details (<pre>) を伴う ∴ 横並びにしない */
+.chat-flash .alert-error { display: block; }
+.chat-flash pre { margin-top: 6px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
+.chat-flash .alert-success { background: var(--ok-bg); color: var(--ok-text); }
+.chat-form-note { font-size: 13px; }
+
+@media (max-width: 768px) {
+    .chat { grid-template-columns: minmax(0, 1fr); }
+    .chat-side { position: static; }
+    .chat-thread { scroll-margin-top: 12px; }
+    .chat-pane { padding: 14px; }
+    .chat-head-link { margin-left: 0; }
+    .chat-form-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+    .msg-avatar { width: 28px; height: 28px; font-size: 13px; }
+    .msg { gap: 10px; }
+}

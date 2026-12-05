@@ -130,7 +130,7 @@ def test_connected_card_shows_state_counts_ledger_and_links_to_the_chatroom(env,
 
     html = client.get("/dashboard/projects/_body").text
 
-    assert 'href="/ui/projects/spirrow-magickit/threads"' in html
+    assert 'href="/dashboard/chatroom?project=spirrow-magickit"' in html
     assert '<span class="badge badge-ok">稼働中</span>' in html
     assert "open <strong>3</strong>" in html and "スレッド 14" in html and "発言 220" in html
     assert "タスク 2 / 4 完了" in html
@@ -177,7 +177,7 @@ def test_prismind_unreachable_is_said_not_shown_as_empty(env, client):
 
     assert "タスク台帳を読めませんでした（Prismind に届きません (connect timeout)）" in html
     # カードは出る (Conclair は読めている)
-    assert 'href="/ui/projects/p/threads"' in html
+    assert 'href="/dashboard/chatroom?project=p"' in html
 
 
 def test_one_ledger_failing_marks_that_card_only(env, client):
@@ -214,7 +214,7 @@ def test_unconnected_and_ledger_only_projects_are_listed_one_per_row(env, client
     html = client.get("/dashboard/projects/_body").text
 
     assert '<table class="table others-table">' in html
-    assert 'href="/ui/projects/old-scratch/threads"' in html
+    assert 'href="/dashboard/chatroom?project=old-scratch"' in html
     assert "チャットルームなし" in html  # x-operation
     assert html.count(">アーカイブ</button>") == 2
 
