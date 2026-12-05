@@ -1,0 +1,145 @@
+{% from "partials/icons.html" import icon, empty %}
+{#
+  Tasks の中身。project / phase / tab を替えるたびにこれごと描き直す。
+  読めない・台帳が無い・0 件 は別々の言い方にする (黙って空にしない)。
+#}
+{# 選ぶものが無い (一覧を読めず、URL にも無い) ときはセレクトを出さない。 #}
+{% if project_options or project %}
+<form class="task-pickers" hx-get="/dashboard/tasks/_body" hx-target="#tasks-body"
+      hx-swap="innerHTML" hx-trigger="change" hx-push-url="false">
+    <label class="picker">
+        <span>プロジェクト</span>
+        <select name="project" class="select-sm" id="task-project">
+            {% if project and project not in project_options | map(attribute=0) | list %}
+            <option value="{{ project }}" selected>{{ project }}</option>
+            {% endif %}
+            {% for value, name in project_options %}
+            <option value="{{ value }}"{% if value == project %} selected{% endif %}>{{ value }}</option>
+            {% endfor %}
+        </select>
+    </label>
+    <label class="picker">
+        <span>フェーズ</span>
+        <select name="phase" class="select-sm"{% if not phases %} disabled{% endif %}>
+            <option value="">すべてのフェーズ</option>
+            {% for name in phases %}
+            <option value="{{ name }}"{% if name == phase %} selected{% endif %}>{{ name }}{% if name == current_phase %}（現在）{% endif %}</option>
+            {% endfor %}
+        </select>
+    </label>
+    <input type="hidden" name="tab" value="{{ tab }}">
+</form>
+{% endif %}
+
+{% if registered_error and state != "unreadable" %}
+<p class="alert alert-warn">台帳を持つプロジェクトの一覧を読めませんでした（{{ registered_error }}）。選択肢が足りないかもしれません。</p>
+{% endif %}
+
+{% if state == "unreadable" %}
+<p class="alert alert-warn" role="alert">タスク台帳を読めませんでした{% if error %}（{{ error }}）{% endif %}。0 件ではなく、分からない状態です。次に開いたときに読み直します。</p>
+
+{% elif state == "no_projects" %}
+{{ empty("いまタスク台帳を持つプロジェクトはありません") }}
+
+{% elif state == "no_ledger" %}
+<p class="notice-box"><strong>{{ project }}</strong> はタスク台帳を持っていません（Prismind に登録がありません）。</p>
+
+{% elif state == "empty" %}
+{{ empty("いま " ~ project ~ " の台帳にタスクはありません") }}
+
+{% else %}
+<div class="progress-card">
+    <div class="progress-head">
+        <p class="progress-rate">{{ "%.0f" | format(percent) }}<span>%</span></p>
+        <p class="progress-text">{{ stats.total }} 件中 {{ stats.completed }} 件が完了{% if phase %}<span class="muted">（{{ phase }}）</span>{% endif %}</p>
+    </div>
+    <div class="stack-bar" role="img" aria-label="{% for key, label, count, pct in segments %}{{ label }} {{ count }} 件{% if not loop.last %}、{% endif %}{% endfor %}">
+        {% for key, label, count, pct in segments if count %}
+        <span class="seg seg-{{ key }}" style="width: {{ pct }}%" title="{{ label }} {{ count }} 件"></span>
+        {% endfor %}
+    </div>
+    <ul class="legend">
+        {% for key, label, count, pct in segments %}
+        {% if key == "blocked" and count %}
+        {# 押すと未着手タブの最初のブロック中のタスクへ (ブロック中はそこの一番上)。 #}
+        <li><button type="button" class="legend-link"
+                    hx-get="/dashboard/tasks/_body?project={{ project | urlencode }}&phase={{ phase | urlencode }}&tab=not_started&focus=blocked"
+                    hx-target="#tasks-body" hx-swap="innerHTML"
+                    title="未着手タブのブロック中のタスクへ"><span class="legend-swatch seg-{{ key }}" aria-hidden="true"></span>{{ label }} <strong>{{ count }}</strong></button></li>
+        {% else %}
+        <li><span class="legend-swatch seg-{{ key }}" aria-hidden="true"></span>{{ label }} <strong>{{ count }}</strong></li>
+        {% endif %}
+        {% endfor %}
+    </ul>
+</div>
+
+<p class="next-pick">
+    <span class="next-pick-label">次の候補</span>
+    {% if recommended %}
+    <span class="mono">{{ recommended.id }}</span>
+    <span class="next-pick-name" title="{{ recommended.name }}">{{ recommended.name }}</span>
+    <span class="badge {{ recommended.priority_label[1] }}">{{ recommended.priority_label[0] }}</span>
+    {% else %}
+    <span class="muted">いま着手できる未着手のタスクはありません</span>
+    {% endif %}
+</p>
+
+<div class="tabs" role="tablist" aria-label="状態">
+    {% for key, label, count in tabs %}
+    <button type="button" role="tab" class="tab{% if key == tab %} is-active{% endif %}"
+            aria-selected="{{ 'true' if key == tab else 'false' }}"
+            hx-get="/dashboard/tasks/_body?project={{ project | urlencode }}&phase={{ phase | urlencode }}&tab={{ key }}"
+            hx-target="#tasks-body" hx-swap="innerHTML">
+        {{ label }} <span class="tab-count">{{ count }}</span>
+    </button>
+    {% endfor %}
+</div>
+
+{% if not rows %}
+{% set tab_label = (tabs | selectattr(0, "equalto", tab) | first)[1] %}
+{{ empty("いま" ~ tab_label ~ "のタスクはありません") }}
+{% else %}
+<div class="table-wrap"{% if focus %} data-focus="{{ focus }}"{% endif %}>
+    <table class="table tasks-table">
+        <thead>
+            <tr>
+                <th scope="col">ID</th>
+                <th scope="col">タスク名</th>
+                <th scope="col">種類</th>
+                <th scope="col">優先度</th>
+                <th scope="col">依存</th>
+                <th scope="col">状態</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for t in rows %}
+            <tr class="task-row{% if t.status == 'blocked' %} is-blocked{% endif %}" data-task="{{ t.id }}">
+                <td class="nowrap mono">{{ t.id }}</td>
+                <td class="task-name-cell">
+                    <button type="button" class="task-toggle" aria-expanded="false" aria-controls="notes-{{ loop.index }}">
+                        {{ icon("back", 14) }}<span>{{ t.name }}</span>
+                    </button>
+                    {% if not phase and t.phase %}<span class="task-phase">{{ t.phase }}</span>{% endif %}
+                </td>
+                <td class="nowrap" {% if t.category_raw %}title="{{ t.category_raw }}"{% endif %}>{{ t.category }}</td>
+                <td class="nowrap"><span class="badge {{ t.priority_badge }}">{{ t.priority_label }}</span></td>
+                <td class="nowrap">
+                    {% for dep in t.deps %}
+                    {% if dep.done %}<span class="badge badge-warn" title="完了済みのタスクを指しています（依存が残ったまま）">{{ dep.id }}</span>
+                    {% else %}<span class="badge badge-low"{% if not dep.known %} title="台帳に無い ID です"{% endif %}>{{ dep.id }}</span>{% endif %}
+                    {% else %}<span class="muted">—</span>{% endfor %}
+                </td>
+                <td class="nowrap"><span class="badge {{ t.status_badge }}">{{ t.status_label }}</span></td>
+            </tr>
+            <tr class="task-notes-row" id="notes-{{ loop.index }}" hidden>
+                <td colspan="6">
+                    {% if t.notes %}<div class="task-notes">{{ t.notes }}</div>{% else %}<p class="muted">notes はありません。</p>{% endif %}
+                    {% if t.completed_at %}<p class="muted task-notes-meta">完了 {{ t.completed_at | jst }}</p>{% endif %}
+                </td>
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+</div>
+{% endif %}
+{% endif %}

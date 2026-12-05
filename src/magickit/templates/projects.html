@@ -5,41 +5,26 @@
 {% block content %}
 <div class="page-header">
     <h1>Projects</h1>
-    <p class="subtitle">Manage your projects and workspaces</p>
+    <p class="subtitle">チャットルームとタスク台帳を持つプロジェクトの一覧。</p>
 </div>
 
-<!-- Workspace Selector -->
-<div class="toolbar">
-    <select id="workspace-select" class="select"
-            hx-get="/dashboard/_projects"
-            hx-target="#projects-list"
-            hx-include="[name='workspace_id']"
-            name="workspace_id">
-        {% for workspace in workspaces %}
-        <option value="{{ workspace.id }}"
-                {% if workspace.id == selected_workspace %}selected{% endif %}>
-            {{ workspace.name }}
-        </option>
-        {% endfor %}
-    </select>
+{# 名前での絞り込み。fragment の外 (60 秒ごとの描き直しで入力が消えないように)。 #}
+<div class="page-tools">
+    <label class="search-box">
+        <span class="visually-hidden">名前で絞り込む</span>
+        <input type="search" id="project-filter" placeholder="名前で絞り込む" autocomplete="off">
+    </label>
 </div>
 
-{# No New Project control here. Projects are created through `init_project`,
-   which allocates the project_uid and registers the project with Prismind;
-   there is no path from this page that produces a project the rest of the
-   platform knows about. The button that used to sit here posted to
-   /dashboard/projects, which has never had a POST handler -- it opened a
-   modal and 405'd on submit. #}
-
-<!-- Projects List -->
-<div id="projects-list" class="projects-grid"
-     hx-get="/dashboard/_projects?workspace_id={{ selected_workspace }}"
-     hx-trigger="load"
-     hx-swap="innerHTML">
-    <p class="loading">Loading projects...</p>
-</div>
-
+<section id="projects-body"
+         hx-get="/dashboard/projects/_body"
+         hx-trigger="load, every 60s"
+         hx-target="this"
+         hx-swap="innerHTML">
+    <p class="loading">チャットルームとタスク台帳を読んでいます...</p>
+</section>
 {% endblock %}
 
-{# The scripts block held nothing but the wiring that copied the workspace
-   selection into the create form's hidden field. Both are gone. #}
+{% block scripts %}
+<script src="/static/js/ledger.js"></script>
+{% endblock %}

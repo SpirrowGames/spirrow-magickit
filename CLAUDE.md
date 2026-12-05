@@ -52,7 +52,8 @@ src/magickit/
 │                   lexora, cognilens, prismind, chatroom, unrealwise,
 │                   phanthand (開発PC・独立クラス)
 ├── web/            人間向け HTML。ops(稼働状況) / board(やること) /
-│                   stops_view(停止) / nav / decisions(判断ページ) / chatroom_dashboard /
+│                   stops_view(停止) / nav / ledger(Projects・Tasks) /
+│                   decisions(判断ページ) / chatroom_dashboard /
 │                   chatroom_proxy / chatroom_writes / chatroom_digest /
 │                   mojibake / deps
 ├── hosts/          ホスト作業の依頼 (手順 1): registry(host→targets) / probes /
@@ -575,6 +576,35 @@ Thread spirrow-mindwire/T-unified-stop-watchdog。stall ledger (sg-tomtebo-01 �
   見出しの横に一度だけ「止まったとは限りません。長いターンの途中でも出ます」
 - 「確認済み」は lane store の `loop:{project}` に fingerprint (状態+heartbeat) 付きで置く付箋。
   一度動いてまた止まると fingerprint が変わって外れる。ループは動かさない
+
+## Projects と Tasks (`web/ledger.py`)
+
+2026-12 の再設計 ③ で中身を差し替えた。以前は自前 SQLite の workspace / project / 実行キューを
+出していたが、そこには初期の「Default Project」と 2026-01〜05 の試験用タスクしか無かった。
+
+- **Projects** (`/dashboard/projects`) = Conclair のプロジェクト ∪ Prismind の台帳を持つプロジェクト。
+  状態は `stops_view.read_loops` (= `ops.classify`) ∴ 稼働状況と同じ判定。台帳のバーは
+  「ループにつながっている」カードの分だけ読む (1 件 1 往復の MCP なので同時 4 件まで)
+- **Tasks** (`/dashboard/tasks`) = `list_tasks_impl` (MCP の `list_tasks` と同じ実装) を
+  そのまま呼ぶ。フェーズを選んだときの「次の候補」は同じ `_find_recommended_task` を
+  そのフェーズの中で使う。**表示だけで台帳に書かない**
+- Tasks を開くプロジェクト: URL の `project` > 最後に開いたもの (cookie `magickit_tasks_project`、
+  台帳を開けたときだけ覚える) > 進行中のタスクが一番多いもの (同数は名前順) > 名前順の先頭。
+  ブロック中は未着手タブの一番上。凡例「ブロック N」→ `tab=not_started&focus=blocked` で最初の行へ
+- **「台帳がある」は Prismind の `list_projects` に載っているかで判定する。** `list_tasks` は
+  未登録の project にも `success` で 0 件を返す ∴ 「台帳が無い」と「0 件」を区別できない
+- 読めないときは「読めませんでした」と書く。Conclair を読めなければ Projects の両セクションの
+  件数は `—` (「ありません」とも「チャットルームなし」とも言わない)。失敗はキャッシュしない
+  (台帳 60 秒、プロジェクト一覧 300 秒)。Prismind への 1 回は `LEDGER_TIMEOUT` (20 秒) で打ち切る
+- 台帳を読む `user` は MCP と同じ `get_current_user()`。web と MCP のどちらの unit にも
+  `SPIRROW_USER` は無く、同じホスト・同じ作業ツリーの git email に落ちるので一致する。
+  片方にだけ `SPIRROW_USER` を足すと、Tasks が別の partition (空の台帳) を読む
+- **アーカイブ = Projects の一覧から隠すだけ** (`core/project_archive.py`、table `project_archive`)。
+  スレッドも台帳も消さない。「一覧に戻す」で行を消せば戻る。消す操作は作っていない。
+  Prismind の `status=archived` (台帳側の状態) とは別物で、そちらは書き込みになるので使っていない
+- 古い 2 ページと、その部品の HTMX 断片 (`/dashboard/_projects` `_tasks` `_task_stats`
+  `_tasks/{id}`) は外した。**自前 SQLite のデータと REST API (`/tasks` 系・`/workspaces` 系・
+  `/projects/{id}` 系・`/dashboard/stats`) は残してある**
 
 ## PR 一覧 (`web/prs.py`)
 

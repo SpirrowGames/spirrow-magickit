@@ -1659,3 +1659,221 @@ textarea {
     .stat-row-4 .stat .stat-value { font-size: 22px; }
     .pending-form, .pending-form input[type="text"] { width: 100%; }
 }
+
+/* ==========================================================================
+   Projects (/dashboard/projects) — 再設計 ③
+   ========================================================================== */
+.search-box input {
+    width: 220px;
+    min-height: 32px;
+    padding: 4px 10px;
+    font: inherit;
+    font-size: 13px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+}
+
+.project-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+    gap: 12px;
+}
+.project-tile {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+    padding: 14px 16px;
+    color: var(--text);
+    text-decoration: none;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    transition: border-color 0.15s, box-shadow 0.15s;
+}
+.project-tile[hidden] { display: none; }
+.project-tile:hover { border-color: #A1A1AA; }
+.project-tile:focus-visible { box-shadow: 0 0 0 3px var(--accent-ring); outline: none; border-color: var(--accent); }
+.project-tile-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.project-tile-name { font-weight: 700; overflow-wrap: anywhere; }
+.project-tile-sub { margin-top: -4px; font-size: 12px; color: var(--text-2); }
+.project-tile-counts { font-size: 13px; color: var(--text-2); }
+.project-tile-counts strong { color: var(--text); }
+.project-tile-counts .sep { margin: 0 2px; }
+.project-tile-ledger { display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
+.project-tile-foot { margin-top: auto; font-size: 12px; color: var(--text-2); }
+
+.mini-bar {
+    height: 6px;
+    overflow: hidden;
+    background: var(--border);
+    border-radius: 999px;
+}
+.mini-bar span { display: block; height: 100%; background: var(--accent); border-radius: 999px; }
+.mini-bar-text { color: var(--text-2); }
+
+.others-table tr[hidden] { display: none; }
+.others-table .badge { margin-left: 6px; }
+.badge-low { color: var(--text-2); background: var(--surface); box-shadow: inset 0 0 0 1px var(--border); }
+.badge-progress { color: #075985; background: #E0F2FE; }
+/* ブロック = 凡例・バーと同じ #F59E0B。文字 #451A03 で 6.97:1 (AA 4.5:1 以上)。
+   動きなし等の .badge-warn (淡い黄) とは塗りの濃さで分ける。 */
+.badge-blocked { color: #451A03; background: #F59E0B; }
+
+/* ==========================================================================
+   Tasks (/dashboard/tasks) — 再設計 ③
+   ========================================================================== */
+.task-pickers {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 16px;
+    margin-bottom: 16px;
+}
+.picker { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--text-2); }
+.picker span { font-weight: 600; }
+.picker .select-sm { max-width: 260px; }
+
+.notice-box {
+    padding: 14px 16px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+}
+
+.progress-card {
+    margin-bottom: 12px;
+    padding: 16px 20px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+}
+.progress-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 16px; margin-bottom: 10px; }
+.progress-rate { font-size: 40px; font-weight: 700; line-height: 1.1; }
+.progress-rate span { margin-left: 2px; font-size: 20px; color: var(--text-2); }
+.progress-text { color: var(--text-2); }
+
+.stack-bar {
+    display: flex;
+    height: 12px;
+    overflow: hidden;
+    background: #E4E4E7;
+    border-radius: 999px;
+}
+.seg { display: block; height: 100%; }
+.seg-completed   { background: #4F46E5; }
+.seg-in_progress { background: #0EA5E9; }
+.seg-not_started { background: #E4E4E7; }
+.seg-blocked     { background: #F59E0B; }
+
+.legend {
+    list-style: none;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 16px;
+    margin-top: 10px;
+    font-size: 13px;
+    color: var(--text-2);
+}
+.legend li { display: inline-flex; align-items: center; gap: 6px; }
+.legend strong { color: var(--text); }
+.legend-swatch { width: 10px; height: 10px; border-radius: 3px; }
+.legend-swatch.seg-not_started { box-shadow: inset 0 0 0 1px #A1A1AA; }
+
+.next-pick {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    margin-bottom: 16px;
+    padding: 10px 14px;
+    font-size: 13px;
+    background: var(--nav-active-bg);
+    border-radius: var(--radius-sm);
+}
+.next-pick-label { flex: none; font-weight: 700; color: var(--nav-active-text); }
+.next-pick-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.tabs { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 10px; }
+.tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 34px;
+    padding: 0 12px;
+    font: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-2);
+    background: transparent;
+    border: 0;
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+}
+.tab:hover { color: var(--text); background: var(--divider); }
+.tab.is-active { color: var(--nav-active-text); background: var(--nav-active-bg); }
+.tab-count {
+    min-width: 22px;
+    padding: 0 6px;
+    font-size: 12px;
+    line-height: 20px;
+    text-align: center;
+    background: var(--divider);
+    border-radius: 999px;
+}
+.tab.is-active .tab-count { background: var(--surface); }
+
+.tasks-table .task-row { cursor: pointer; }
+.tasks-table .task-row.is-blocked td:first-child { box-shadow: inset 3px 0 0 #F59E0B; }
+.tasks-table .task-row.is-flash td { background: #FEF3C7; transition: background 0.4s; }
+.legend-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0;
+    font: inherit;
+    color: inherit;
+    text-decoration: underline dotted;
+    text-underline-offset: 3px;
+    background: none;
+    border: 0;
+    cursor: pointer;
+}
+.legend-link:hover { color: var(--text); }
+.tasks-table .task-row.is-open td { background: var(--gray-50); border-bottom-color: transparent; }
+.task-name-cell { min-width: 280px; }
+.task-toggle {
+    display: inline-flex;
+    align-items: flex-start;
+    gap: 6px;
+    padding: 0;
+    font: inherit;
+    font-weight: 600;
+    text-align: left;
+    color: var(--text);
+    background: none;
+    border: 0;
+    cursor: pointer;
+}
+.task-toggle .icon { margin-top: 3px; color: var(--text-2); transform: rotate(180deg); transition: transform 0.15s; }
+.task-toggle[aria-expanded="true"] .icon { transform: rotate(270deg); }
+.task-phase { display: block; margin: 2px 0 0 20px; font-size: 12px; color: var(--text-2); }
+.task-notes-row td { background: var(--gray-50); }
+.task-notes {
+    max-width: 72em;
+    font-size: 13px;
+    line-height: 1.7;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+.task-notes-meta { margin-top: 6px; font-size: 12px; }
+.tasks-table td .badge + .badge { margin-left: 4px; }
+
+@media (max-width: 768px) {
+    .search-box input { width: 100%; }
+    .page-tools .search-box { flex: 1; }
+    .project-grid { grid-template-columns: minmax(0, 1fr); }
+    .picker { flex: 1 1 100%; }
+    .picker .select-sm { flex: 1; max-width: none; }
+    .progress-rate { font-size: 32px; }
+}

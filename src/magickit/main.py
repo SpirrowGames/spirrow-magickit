@@ -4,19 +4,16 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
-from html import escape
 from pathlib import Path
 from typing import AsyncGenerator
 
 import uvicorn
-from fastapi import FastAPI, Request
+from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from magickit import __version__
-from magickit.api.models import TaskStatus
 from magickit.api.routes import router, set_dependencies
 from magickit.api.routes_v2 import router as router_v2, set_v2_dependencies
 from magickit.api.websocket import router as ws_router, broadcast_to_project
@@ -49,6 +46,7 @@ from magickit.web import (
     decisions_router,
     deploys_router,
     escalation_labels_router,
+    ledger_router,
     ops_router,
     nav_router,
     prs_router,
@@ -365,6 +363,11 @@ def create_app() -> FastAPI:
     app.include_router(stops_view_router)
     # サイドバーの件数バッジ (全ページ)。
     app.include_router(nav_router)
+    # Projects / Tasks (再設計 ③): Conclair のプロジェクトと Prismind の
+    # タスク台帳。以前の 2 ページ (自前 SQLite の workspace / 実行キュー) の
+    # 置き換え。そのデータと REST API (`/tasks`, `/workspaces`, `/projects/{id}`,
+    # `/dashboard/stats`) は残してある。
+    app.include_router(ledger_router)
 
     # ADR-2026-10-09-23 unit 3: executor reports, turn requests, reservations.
     # INV-0: off (the default) means the router is not included -- every
@@ -402,275 +405,11 @@ def create_app() -> FastAPI:
     # decision on T-dashboard-system-page-retirement-unfiled (msg-741,
     # 2026-09-17). `/dashboard` itself is answered by `web/ops.py`.
 
-    @app.get("/dashboard/projects", response_class=HTMLResponse)
-    async def projects_page(request: Request) -> HTMLResponse:
-        """Render projects page."""
-        if templates is None:
-            return HTMLResponse("<h1>Templates not configured</h1>", status_code=500)
-
-        # Get workspaces for selector
-        state_manager = request.app.state.state_manager
-        workspaces = []
-        selected_workspace = "default"
-
-        # Try to get user's workspaces (if authenticated)
-        # For now, just return default workspace
-        try:
-            workspace = await state_manager.get_workspace("default")
-            if workspace:
-                workspaces = [workspace]
-        except Exception:
-            pass
-
-        return templates.TemplateResponse(
-            "projects.html",
-            {
-                "request": request,
-                "active_page": "projects",
-                "workspaces": workspaces,
-                "selected_workspace": selected_workspace,
-            },
-        )
-
-    @app.get("/dashboard/tasks", response_class=HTMLResponse)
-    async def tasks_page(request: Request) -> HTMLResponse:
-        """Render tasks page."""
-        if templates is None:
-            return HTMLResponse("<h1>Templates not configured</h1>", status_code=500)
-
-        # Get projects for selector
-        state_manager = request.app.state.state_manager
-        projects = []
-        selected_project = None
-
-        try:
-            projects = await state_manager.get_projects_in_workspace("default")
-        except Exception:
-            pass
-
-        return templates.TemplateResponse(
-            "tasks.html",
-            {
-                "request": request,
-                "active_page": "tasks",
-                "projects": projects,
-                "selected_project": selected_project,
-            },
-        )
-
-    # Dashboard API endpoints for HTMX
-    #
-    # `/dashboard/_stats`: retired with `/dashboard/system` — see the
-    # decision note on `include_router(ops_router)` above. The JSON
-    # DashboardStats API at `/dashboard/stats` (routes_v2) is unchanged.
-
-    # `_projects`, not `projects`: the same split as `_tasks` below, for a
-    # different cause. Nothing collided here -- there was simply no fragment
-    # handler at all, so projects.html pointed its `#projects-list` at its
-    # own page URL and HTMX swapped the whole page into the grid inside it.
-    # Each copy brought another `#projects-list` with `hx-trigger="load"`,
-    # so it fed itself: measured at 250 nested copies of the page and a
-    # 137,870px document before it stopped, plus a burst of requests at the
-    # server for each one.
-    #
-    # A page and a fragment of that page cannot share a URL: HTMX asks the
-    # same path a full navigation asks, and only one of the two answers can
-    # be right.
-    @app.get("/dashboard/_projects")
-    async def dashboard_projects_html(
-        request: Request, workspace_id: str = "default"
-    ) -> HTMLResponse:
-        """Return project cards HTML for HTMX."""
-        state_manager = request.app.state.state_manager
-
-        try:
-            projects = await state_manager.get_projects_in_workspace(workspace_id)
-        except Exception:
-            # Sibling fragments answer with their empty state rather than an
-            # error; a 500 into an innerHTML swap shows as a blank panel.
-            projects = []
-
-        if not projects:
-            return HTMLResponse('<p class="empty-state">No projects yet</p>')
-
-        # escape(): these are user-supplied names and descriptions going into
-        # an f-string. The sibling fragments interpolate their own values raw,
-        # which is a pre-existing question for the ones carrying user input --
-        # not a reason to add another.
-        html = ""
-        for project in projects:
-            created = project.created_at.strftime("%Y-%m-%d")
-            html += f"""
-            <div class="project-card">
-                <h3>{escape(project.name)}</h3>
-                <p>{escape(project.description or "No description")}</p>
-                <div class="project-meta">
-                    <span class="status-badge {escape(project.status.value)}">
-                        {escape(project.status.value)}
-                    </span>
-                    <span>Created {created}</span>
-                </div>
-            </div>
-            """
-        return HTMLResponse(html)
-
-    # tasks.html had the same self-nesting as projects.html, in four places
-    # -- both filter selects, the refresh button and the `#tasks-list` tbody
-    # all pointed at /dashboard/tasks, the page. Measured at 121 nested
-    # copies and a 64,284px document. This is the fragment they meant.
-    @app.get("/dashboard/_tasks")
-    async def dashboard_tasks_html(
-        request: Request, project_id: str = "", status: str = ""
-    ) -> HTMLResponse:
-        """Return task table rows HTML for HTMX."""
-        state_manager = request.app.state.state_manager
-
-        # An unrecognised status filters nothing rather than 500ing into a
-        # table body; the select cannot produce one, but the URL can.
-        wanted: TaskStatus | None = None
-        if status:
-            try:
-                wanted = TaskStatus(status)
-            except ValueError:
-                wanted = None
-
-        try:
-            if project_id:
-                tasks = await state_manager.get_tasks_by_project(project_id, wanted)
-            elif wanted is not None:
-                tasks = await state_manager.get_tasks_by_status(wanted)
-            else:
-                tasks = await state_manager.get_all_tasks()
-        except Exception:
-            tasks = []
-
-        if not tasks:
-            return HTMLResponse(
-                '<tr><td colspan="7" class="empty-state">No tasks</td></tr>'
-            )
-
-        # Bounded because this table is not paginated and the fragment
-        # re-fetches every 5s. The cap is visible in the table rather than
-        # silent -- a list that stops at a round number with no explanation
-        # reads as data loss.
-        capped = tasks[:100]
-
-        html = ""
-        for task in capped:
-            html += f"""
-            <tr>
-                <td>{escape(task.id[:8])}...</td>
-                <td>{escape(task.name)}</td>
-                <td>{escape(task.service.value)}</td>
-                <td>{task.priority}</td>
-                <td><span class="status-badge {escape(task.status.value)}">{escape(task.status.value)}</span></td>
-                <td>{task.created_at.strftime('%Y-%m-%d %H:%M')}</td>
-                <td>
-                    <button class="btn btn-sm" onclick="showTaskDetail('{escape(task.id)}')">
-                        Details
-                    </button>
-                </td>
-            </tr>
-            """
-
-        if len(tasks) > len(capped):
-            html += (
-                f'<tr><td colspan="7" class="empty-state">'
-                f"showing {len(capped)} of {len(tasks)} tasks"
-                f"</td></tr>"
-            )
-        return HTMLResponse(html)
-
-    # `/dashboard/task-stats` never existed: tasks.html polled it every 10s
-    # and took a 404 each time, so the four pills sat at their placeholder
-    # "-" forever while the console filled up. Same data the stat cards use.
-    @app.get("/dashboard/_task_stats")
-    async def dashboard_task_stats_html(request: Request) -> HTMLResponse:
-        """Return task stat pills HTML for HTMX."""
-        state_manager = request.app.state.state_manager
-
-        try:
-            stats = await state_manager.get_dashboard_stats()
-            by_status = stats.get("tasks_by_status", {})
-        except Exception:
-            by_status = {}
-
-        pills = ""
-        for key, label in (
-            ("pending", "Pending"),
-            ("running", "Running"),
-            ("completed", "Completed"),
-            ("failed", "Failed"),
-        ):
-            pills += f"""
-            <div class="stat-pill {key}">
-                <span class="count">{by_status.get(key, 0)}</span>
-                <span class="label">{label}</span>
-            </div>
-            """
-        return HTMLResponse(pills)
-
-    # The Details button in each task row opened the modal and left it on
-    # "Loading..." -- tasks.html asks for the task here and nothing served
-    # it. Under `_tasks/` rather than `tasks/{id}` so the fragment prefix
-    # stays the thing that marks a fragment: a real task *page* is a
-    # plausible thing to add later, and it would want /dashboard/tasks/{id}.
-    @app.get("/dashboard/_tasks/{task_id}")
-    async def dashboard_task_detail_html(
-        request: Request, task_id: str
-    ) -> HTMLResponse:
-        """Return one task's detail HTML for the modal."""
-        state_manager = request.app.state.state_manager
-
-        try:
-            task = await state_manager.get_task(task_id)
-        except Exception:
-            task = None
-
-        if task is None:
-            return HTMLResponse(
-                '<p class="empty-state">Task not found</p>', status_code=404
-            )
-
-        def row(label: str, value: str) -> str:
-            return (
-                f'<div class="detail-row"><span class="detail-label">{label}'
-                f'</span><span class="detail-value">{value}</span></div>'
-            )
-
-        rows = [
-            row("ID", escape(task.id)),
-            row("Name", escape(task.name)),
-            row("Description", escape(task.description or "—")),
-            row("Service", escape(task.service.value)),
-            row("Priority", str(task.priority)),
-            row(
-                "Status",
-                f'<span class="status-badge {escape(task.status.value)}">'
-                f"{escape(task.status.value)}</span>",
-            ),
-            row("Created", task.created_at.strftime("%Y-%m-%d %H:%M:%S")),
-        ]
-        if task.started_at:
-            rows.append(row("Started", task.started_at.strftime("%Y-%m-%d %H:%M:%S")))
-        if task.completed_at:
-            rows.append(
-                row("Completed", task.completed_at.strftime("%Y-%m-%d %H:%M:%S"))
-            )
-        if task.retry_count:
-            rows.append(row("Retries", str(task.retry_count)))
-        if task.dependencies:
-            rows.append(
-                row("Depends on", escape(", ".join(task.dependencies)))
-            )
-        if task.error:
-            rows.append(row("Error", f'<pre class="detail-pre">{escape(task.error)}</pre>'))
-        if task.result:
-            rows.append(
-                row("Result", f'<pre class="detail-pre">{escape(str(task.result))}</pre>')
-            )
-
-        return HTMLResponse("".join(rows))
+    # `/dashboard/projects` と `/dashboard/tasks` は `web/ledger.py` (再設計 ③)。
+    # 以前ここにあった 2 ページと、その部品の HTMX 断片 (`_projects` /
+    # `_tasks` / `_task_stats` / `_tasks/{id}`) は外した。どれも古い 2 ページ
+    # からしか呼ばれていなかった。自前 SQLite の workspace / project /
+    # 実行キューのデータと REST API は残してある。
 
     # `/dashboard/events`, `/dashboard/locks`, `/dashboard/queue`: retired
     # with `/dashboard/system` — see the note above the ops router include.

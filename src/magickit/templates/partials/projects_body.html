@@ -1,0 +1,133 @@
+{% from "partials/icons.html" import icon, empty %}
+{#
+  Projects の中身 (60 秒の poll とアーカイブの POST の両方がこれを描く)。
+  状態は稼働状況ページと同じ判定 (ops.classify)。台帳はカードの分だけ読む。
+  読めないものは 0 件と言わない。
+#}
+{% if flash_error %}
+<div class="alert alert-error" role="alert">{{ flash_error }}</div>
+{% endif %}
+{% for notice in notices %}
+<div class="alert alert-warn">{{ notice }}</div>
+{% endfor %}
+{% if loops_error %}
+<p class="alert alert-warn">チャットルームを読めませんでした（{{ loops_error }}）。動いているかどうかは分かりません。</p>
+{% endif %}
+{% if ledger_error %}
+<p class="alert alert-warn">タスク台帳を読めませんでした（{{ ledger_error }}）。台帳を持つかどうか・進み具合は分かりません。</p>
+{% endif %}
+
+{% macro last_move(row) -%}
+{% if row and row.heartbeat_at %}<span title="{{ row.heartbeat_at | jst }}">{{ row.idle_text }}</span>{% else %}<span class="muted">—</span>{% endif %}
+{%- endmacro %}
+
+<section class="section">
+    <h2 class="section-title">ループにつながっている <span class="count">{% if loops_error %}—{% else %}{{ connected | length }}{% endif %}</span></h2>
+    {% if not connected %}
+    {% if loops_error %}
+    <p class="muted">チャットルームを読めないので、ここに何を並べるか分かりません。</p>
+    {% else %}
+    {{ empty("いまループにつながっているプロジェクトはありません") }}
+    {% endif %}
+    {% else %}
+    <div class="project-grid">
+        {% for p in connected %}
+        <a class="project-tile" href="/ui/projects/{{ p.project }}/threads" data-name="{{ p.project }} {{ p.display_name or '' }}">
+            <div class="project-tile-head">
+                <span class="project-tile-name">{{ p.project }}</span>
+                <span class="badge {{ p.state_badge }}">{{ p.state_label }}</span>
+            </div>
+            {% if p.display_name and p.display_name != p.project %}<p class="project-tile-sub">{{ p.display_name }}</p>{% endif %}
+            <p class="project-tile-counts">
+                open <strong>{{ p.row.open_threads }}</strong>
+                <span class="sep">·</span> スレッド {{ p.row.thread_count }}
+                <span class="sep">·</span> 発言 {{ p.row.message_count }}
+            </p>
+            {% if p.ledger %}
+            {% if p.ledger.error %}
+            <p class="project-tile-ledger muted">台帳を読めませんでした</p>
+            {% elif p.ledger.total %}
+            <div class="project-tile-ledger">
+                <div class="mini-bar" role="img" aria-label="タスク {{ p.ledger.total }} 件中 {{ p.ledger.completed }} 件が完了">
+                    <span style="width: {{ p.ledger.percent }}%"></span>
+                </div>
+                <span class="mini-bar-text">タスク {{ p.ledger.completed }} / {{ p.ledger.total }} 完了</span>
+            </div>
+            {% else %}
+            <p class="project-tile-ledger muted">台帳にタスクはありません</p>
+            {% endif %}
+            {% endif %}
+            <p class="project-tile-foot">最後の動き {{ last_move(p.row) }}</p>
+        </a>
+        {% endfor %}
+    </div>
+    {% endif %}
+    <p class="filter-empty muted" hidden>この名前に当たるプロジェクトはありません。</p>
+</section>
+
+<section class="section">
+    <h2 class="section-title">ループにつながっていない <span class="count">{% if loops_error %}—{% else %}{{ others | length }}{% endif %}</span></h2>
+    {#
+      チャットルームを読めないときは、どれがつながっていないかも、どれが
+      チャットルームを持たないかも分からない ∴ 並べない (「ありません」とも言わない)。
+    #}
+    {% if loops_error %}
+    <p class="muted">チャットルームを読めないので、ここに何を並べるか分かりません。</p>
+    {% elif not others %}
+    {{ empty("いまループにつながっていないプロジェクトはありません") }}
+    {% else %}
+    <div class="table-wrap">
+        <table class="table others-table">
+            <thead>
+                <tr>
+                    <th scope="col">名前</th>
+                    <th scope="col">スレッド</th>
+                    <th scope="col">最後の動き</th>
+                    <th scope="col"><span class="visually-hidden">操作</span></th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for p in others %}
+                <tr data-name="{{ p.project }} {{ p.display_name or '' }}">
+                    <td>
+                        {% if p.has_chatroom %}<a href="/ui/projects/{{ p.project }}/threads">{{ p.project }}</a>{% else %}<span>{{ p.project }}</span>{% endif %}
+                        {% if not p.has_chatroom %}<span class="badge badge-neutral">チャットルームなし</span>{% endif %}
+                        {% if p.has_ledger %}<span class="badge badge-low">台帳あり</span>{% endif %}
+                    </td>
+                    <td class="nowrap">{% if p.row %}{{ p.row.thread_count }}{% else %}<span class="muted">—</span>{% endif %}</td>
+                    <td class="nowrap">{{ last_move(p.row) }}</td>
+                    <td class="nowrap">
+                        <button type="button" class="btn btn-sm"
+                                hx-post="/dashboard/projects/_archive"
+                                hx-vals='{"project": {{ p.project | tojson }}}'
+                                hx-target="#projects-body" hx-swap="innerHTML"
+                                title="一覧から隠します。スレッドも台帳も消えません">アーカイブ</button>
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% endif %}
+</section>
+
+{% if hidden %}
+<details class="fold">
+    <summary>アーカイブしたプロジェクト {{ hidden | length }} 件</summary>
+    <p class="muted fold-note">一覧から隠しているだけです。スレッドも台帳も残っています。</p>
+    <ul class="plain-list">
+        {% for p in hidden %}
+        <li data-name="{{ p.project }}">
+            <span>{{ p.project }}</span>
+            <span class="muted">{{ p.archived.archived_at | jst }}</span>
+            <button type="button" class="link-btn"
+                    hx-post="/dashboard/projects/_archive"
+                    hx-vals='{"project": {{ p.project | tojson }}, "undo": "1"}'
+                    hx-target="#projects-body" hx-swap="innerHTML">一覧に戻す</button>
+        </li>
+        {% endfor %}
+    </ul>
+</details>
+{% endif %}
+
+<p class="muted page-foot">{{ checked_at | jst }} 時点。状態は稼働状況と同じ判定です。</p>
