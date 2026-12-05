@@ -63,6 +63,14 @@ stops:
   # 「停止監視の報告元」と出る。
   source_roles: {}
 
+# Chatroom (/dashboard/chatroom) の一覧に出す NEXT。Conclair の一覧には次の担当が
+# 無いので、open のスレッドの最後の発言を読む (last_msg_id が変わるまでキャッシュ)。
+# キャッシュが空のとき (再起動の直後) に Conclair へ一度に押し寄せないための上限。
+chatroom_view:
+  next_concurrency: 6        # 同時に読む本数
+  next_initial: 40           # 一覧を出す前に読む本数 (最近動いた順)。残りはスクロールで読む
+  next_budget_seconds: 8     # 一覧を出す前に待つ上限 (秒)
+
 # PR 一覧 (/dashboard/prs)
 # org の open PR 全部から「マージ待ち（次: merge クリック）」と「停滞」を出す。
 prs:

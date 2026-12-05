@@ -593,7 +593,7 @@ async def test_fragment_renders_the_state_and_the_elapsed_time():
 
     assert "動きなし" in body
     assert "2時間" in body
-    assert "/ui/projects/spirrow-voxelworld/threads" in body
+    assert "/dashboard/chatroom?project=spirrow-voxelworld" in body
 
 
 @pytest.mark.asyncio

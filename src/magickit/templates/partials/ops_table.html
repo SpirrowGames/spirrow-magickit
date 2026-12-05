@@ -91,7 +91,7 @@
                 <tr class="ops-row ops-row-{{ row.status }}" data-status="{{ row.status }}"
                     {% if row.desired_actor %}data-actor="{{ row.desired_actor }}"{% endif %}>
                     <td>
-                        <a class="ops-project" href="/ui/projects/{{ row.project }}/threads">{{ row.project }}</a>
+                        <a class="ops-project" href="/dashboard/chatroom?project={{ row.project | urlencode }}">{{ row.project }}</a>
                         <div class="ops-sub" title="{{ row.thread_count }} thread / {{ row.message_count }} msg">open のスレッド {{ row.open_threads }}</div>
                     </td>
 
@@ -118,7 +118,7 @@
 
                     <td class="ops-thread-cell">
                         {% if row.last_event.thread_id %}
-                        <a class="mono" href="/ui/projects/{{ row.project }}/threads/{{ row.last_event.thread_id }}"
+                        <a class="mono" href="/dashboard/chatroom?project={{ row.project | urlencode }}&thread={{ row.last_event.thread_id | urlencode }}"
                            title="{{ row.last_event.actor }} / {{ row.last_event.action }} / {{ row.last_event.timestamp | jst }}">{{ row.last_event.thread_id }}</a>
                         {#
                           要約は説明対象の thread_id の真下に。他スレッドの要約では代替しない。
@@ -178,7 +178,7 @@
     <p class="muted fold-note">ループからの報告が一度もないもの。conductor の付かない古い project はここに入ります。</p>
     <ul class="name-list">
         {% for row in unmanaged %}
-        <li><a href="/ui/projects/{{ row.project }}/threads">{{ row.project }}</a></li>
+        <li><a href="/dashboard/chatroom?project={{ row.project | urlencode }}">{{ row.project }}</a></li>
         {% endfor %}
     </ul>
 </details>

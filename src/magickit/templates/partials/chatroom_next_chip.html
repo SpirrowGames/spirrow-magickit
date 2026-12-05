@@ -1,0 +1,16 @@
+{#
+  一覧の 1 行の NEXT。``next_state``:
+  - known: 読めた (NEXT が無いスレッドは何も出さない)
+  - pending: まだ読んでいない。行が見えたとき (revealed) に /_next で 1 本読み、この要素を差し替える
+  - failed: 読みに行ったが読めなかった
+#}
+{% if t.next_state == "known" %}
+{% if t.next %}<span class="next-chip{% if t.mine %} is-me{% endif %}">NEXT {{ t.next }}</span>{% endif %}
+{% elif t.next_state == "pending" %}
+<span class="next-chip is-pending"
+      hx-get="/dashboard/chatroom/_next?project={{ project | urlencode }}&thread={{ t.thread_id | urlencode }}&last={{ (t.last_msg_id or '') | urlencode }}"
+      hx-trigger="revealed"
+      hx-swap="outerHTML">NEXT 未取得</span>
+{% else %}
+<span class="next-chip is-pending" title="最後の発言を読めませんでした">NEXT ?</span>
+{% endif %}

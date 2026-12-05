@@ -31,6 +31,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -41,6 +42,7 @@ from markupsafe import Markup
 
 from magickit.adapters.chatroom import ChatroomAdapter
 from magickit.config import Settings, get_settings
+from magickit.core.identity_normalize import normalize_identity_key
 from magickit.mcp.tools import chatroom as chatroom_tools
 from magickit.utils.logging import get_logger
 from magickit.web import decisions
@@ -64,6 +66,11 @@ CONTROL_KEYS = (
     "VERDICT",
     "DECIDED",
     "BLOCKED-ON",
+    "MERGE-WAIT",
+    "CONTINUE",
+    "ASK",
+    "TIER-C-RESOLVED",
+    "OPERATOR-TASK",
 )
 _CONTROL_RE = re.compile(
     r"^(?P<key>"
@@ -334,13 +341,20 @@ STATUS_LABELS = {
 MSG_TYPES = ("report", "question", "answer", "handoff", "ack", "decide")
 EMBODIMENTS = ("terminal_coding_agent", "web_ai_chat", "unknown")
 
-#: スレッド 1 本の読み取り結果。``last_msg_id`` が同じ間は読み直さない
-#: (一覧の NEXT を出すために open のスレッドを全部読むので)。
+#: スレッド 1 本の読み取り結果 (右のペイン・「前の N 件」用)。``last_msg_id`` が
+#: 変わるまで読み直さない。全文を持つので本数は小さく抑える。
 _THREAD_CACHE: dict[tuple[str, str], tuple[str, dict[str, Any]]] = {}
-_THREAD_CACHE_MAX = 600
-#: 一覧の NEXT を読むときの並列数と全体の締め切り (秒)。
-_NEXT_CONCURRENCY = 6
-_NEXT_BUDGET_S = 8.0
+_THREAD_CACHE_MAX = 40
+#: 一覧の NEXT だけ (``(project, thread_id) -> (last_msg_id, next)``)。open の全
+#: スレッドぶん持つので、全文ではなく名前だけにする。
+_NEXT_CACHE: dict[tuple[str, str], tuple[str, str | None]] = {}
+_NEXT_CACHE_MAX = 5000
+#: NEXT の名前が「人」かどうか (``name -> bool``)。確定した答えだけを持つ。
+_HUMAN_TARGET_CACHE: dict[str, tuple[float, bool]] = {}
+_HUMAN_TARGET_TTL_S = 600.0
+#: 同時に Conclair を読む本数の上限。一覧の読み込みとスクロールで来る 1 本ずつの
+#: 読み込みで共有する (イベントループごとに作る: テストはループを作り直す)。
+_FETCH_SEM: tuple[asyncio.AbstractEventLoop, asyncio.Semaphore] | None = None
 
 
 def _adapter(settings: Settings | None = None) -> ChatroomAdapter:
@@ -349,7 +363,25 @@ def _adapter(settings: Settings | None = None) -> ChatroomAdapter:
 
 
 def clear_caches() -> None:
+    global _FETCH_SEM
     _THREAD_CACHE.clear()
+    _NEXT_CACHE.clear()
+    _HUMAN_TARGET_CACHE.clear()
+    _FETCH_SEM = None
+
+
+def _fetch_sem(settings: Settings) -> asyncio.Semaphore:
+    global _FETCH_SEM
+    loop = asyncio.get_running_loop()
+    if _FETCH_SEM is None or _FETCH_SEM[0] is not loop:
+        _FETCH_SEM = (loop, asyncio.Semaphore(settings.chatroom_view_next_concurrency))
+    return _FETCH_SEM[1]
+
+
+def _remember(cache: dict, key: Any, value: Any, limit: int) -> None:
+    if key not in cache and len(cache) >= limit:
+        cache.pop(next(iter(cache)))
+    cache[key] = value
 
 
 def _is_error(result: Any) -> bool:
@@ -365,7 +397,10 @@ def _error_text(result: Any) -> str:
 async def _get_thread(
     adapter: ChatroomAdapter, project: str, thread_id: str, last_msg_id: str | None = None
 ) -> dict[str, Any]:
-    """スレッドを読む。``last_msg_id`` が分かっていて変わっていなければキャッシュ。"""
+    """スレッドを読む。``last_msg_id`` が分かっていて変わっていなければキャッシュ。
+
+    読めたら一覧用の NEXT も覚える (ペインを開いたスレッドは一覧でも読み直さない)。
+    """
     key = (project, thread_id)
     cached = _THREAD_CACHE.get(key)
     if cached and last_msg_id and cached[0] == last_msg_id:
@@ -377,10 +412,100 @@ async def _get_thread(
     if not _is_error(result):
         latest = str((result.get("thread") or {}).get("last_msg_id") or "")
         if latest:
-            if len(_THREAD_CACHE) >= _THREAD_CACHE_MAX:
-                _THREAD_CACHE.pop(next(iter(_THREAD_CACHE)))
-            _THREAD_CACHE[key] = (latest, result)
+            _remember(_THREAD_CACHE, key, (latest, result), _THREAD_CACHE_MAX)
+            messages = result.get("messages") or []
+            _remember(
+                _NEXT_CACHE,
+                key,
+                (latest, next_of(messages[-1]) if messages else None),
+                _NEXT_CACHE_MAX,
+            )
     return result
+
+
+def cached_next(project: str, thread_id: str, last_msg_id: str | None) -> tuple[bool, str | None]:
+    """一覧用の NEXT がキャッシュにあるか。``(ある, 名前)``。"""
+    hit = _NEXT_CACHE.get((project, thread_id))
+    if hit and last_msg_id and hit[0] == last_msg_id:
+        return True, hit[1]
+    return False, None
+
+
+async def fetch_next(
+    adapter: ChatroomAdapter, settings: Settings, project: str, thread_id: str, last_msg_id: str
+) -> tuple[bool, str | None]:
+    """1 本読んで NEXT を返す。同時に読む本数は設定の上限まで。``(読めた, 名前)``。
+
+    構造化された ``next_participant`` があればそれ、無ければ本文末尾の
+    ``NEXT:`` 行 (:func:`next_of`)。全文は一覧用には持たない。
+    """
+    known, name = cached_next(project, thread_id, last_msg_id)
+    if known:
+        return True, name
+    async with _fetch_sem(settings):
+        try:
+            result = await adapter.get_thread(project=project, thread_id=thread_id, mode="full")
+        except Exception:  # noqa: BLE001 - 未取得のまま
+            return False, None
+    if _is_error(result):
+        return False, None
+    messages = result.get("messages") or []
+    latest = str((result.get("thread") or {}).get("last_msg_id") or last_msg_id or "")
+    name = next_of(messages[-1]) if messages else None
+    if latest:
+        _remember(_NEXT_CACHE, (project, thread_id), (latest, name), _NEXT_CACHE_MAX)
+    return True, name
+
+
+async def _lookup_next_identity(name: str) -> Any:
+    """NEXT の名前の identity 記録 (表記揺れは ADR-11 の正規化で 2 回目を引く)。"""
+    return await chatroom_tools._lookup_identity_normalized(name)
+
+
+async def human_targets(names: set[str]) -> tuple[set[str], set[str]]:
+    """NEXT の名前のうち「人」に当たるものと、判定できなかったもの。
+
+    人 = ``HUMAN_IDENTITY_NAMES`` (正規化して比べる)、または identity 記録の
+    ``independence_class`` が ``human`` のもの。後者は close の保護
+    (``_human_protection_keys``) が人の印として読むのと同じ欄で、Fermi が
+    これに当たる (Conductor は spawn できない Fermi を ``NEXT: human`` と同じ
+    停止として扱う)。名前は直書きしない。
+
+    確認できなかった名前は人とも人でないとも言わず、2 つ目の集合に入れる。
+    """
+    mine: set[str] = set()
+    unknown: set[str] = set()
+    now = time.monotonic()
+    pending: list[str] = []
+    for name in names:
+        if normalize_identity_key(name) in chatroom_tools.HUMAN_IDENTITY_NAMES:
+            mine.add(name)
+            continue
+        hit = _HUMAN_TARGET_CACHE.get(name)
+        if hit and now - hit[0] < _HUMAN_TARGET_TTL_S:
+            if hit[1]:
+                mine.add(name)
+            continue
+        pending.append(name)
+
+    async def one(name: str) -> None:
+        try:
+            lookup = await asyncio.wait_for(_lookup_next_identity(name), timeout=2.0)
+        except Exception:  # noqa: BLE001 - timeout / transport
+            unknown.add(name)
+            return
+        if lookup.is_unavailable:
+            unknown.add(name)
+            return
+        is_human = bool(
+            lookup.found and lookup.independence_class == chatroom_tools.HUMAN_INDEPENDENCE_CLASS
+        )
+        _HUMAN_TARGET_CACHE[name] = (time.monotonic(), is_human)
+        if is_human:
+            mine.add(name)
+
+    await asyncio.gather(*(one(n) for n in pending))
+    return mine, unknown
 
 
 async def read_projects(settings: Settings) -> tuple[list[str], str | None]:
@@ -415,29 +540,44 @@ def pick_project(projects: list[str], requested: str, remembered: str) -> str:
 
 
 async def _attach_next(
-    adapter: ChatroomAdapter, project: str, threads: list[dict[str, Any]]
-) -> int:
-    """open のスレッドに最後の発言の NEXT を付ける。読めなかった本数を返す。"""
-    sem = asyncio.Semaphore(_NEXT_CONCURRENCY)
+    adapter: ChatroomAdapter,
+    settings: Settings,
+    project: str,
+    threads: list[dict[str, Any]],
+    *,
+    read_all: bool,
+) -> None:
+    """各行に NEXT を付ける。``row["next_state"]`` は known / pending。
+
+    キャッシュにあるものはそのまま。無いものは、``read_all`` でなければ
+    最近動いた順の先頭 ``chatroom_view_next_initial`` 本だけ読み、残りは pending
+    (画面で見えたときに 1 本ずつ読む)。どちらも同時に読む本数は設定の上限まで、
+    待つのは ``chatroom_view_next_budget_seconds`` まで。
+    """
+    to_read: list[dict[str, Any]] = []
+    for row in threads:
+        known, name = cached_next(project, row["thread_id"], row.get("last_msg_id"))
+        row["next"] = name
+        row["next_state"] = "known" if known else "pending"
+        if not known:
+            to_read.append(row)
+    if not read_all:
+        to_read = to_read[: settings.chatroom_view_next_initial]
+    if not to_read:
+        return
 
     async def one(row: dict[str, Any]) -> None:
-        async with sem:
-            result = await _get_thread(adapter, project, row["thread_id"], row.get("last_msg_id"))
-        if _is_error(result):
-            return
-        messages = result.get("messages") or []
-        row["next"] = next_of(messages[-1]) if messages else None
-        row["next_known"] = True
+        ok, name = await fetch_next(
+            adapter, settings, project, row["thread_id"], str(row.get("last_msg_id") or "")
+        )
+        if ok:
+            row["next"] = name
+            row["next_state"] = "known"
 
-    for row in threads:
-        row["next"] = None
-        row["next_known"] = False
-    tasks = [asyncio.create_task(one(row)) for row in threads]
-    if tasks:
-        _done, pending = await asyncio.wait(tasks, timeout=_NEXT_BUDGET_S)
-        for task in pending:
-            task.cancel()
-    return sum(1 for row in threads if not row["next_known"])
+    tasks = [asyncio.create_task(one(row)) for row in to_read]
+    _done, pending = await asyncio.wait(tasks, timeout=settings.chatroom_view_next_budget_seconds)
+    for task in pending:
+        task.cancel()
 
 
 async def collect_threads(settings: Settings, *, project: str, filter_: str) -> dict[str, Any]:
@@ -449,10 +589,12 @@ async def collect_threads(settings: Settings, *, project: str, filter_: str) -> 
         "filters": FILTERS,
         "threads": [],
         "error": None,
-        "next_unknown": 0,
+        "next_pending": 0,
+        "human_unknown": [],
         "truncated": False,
         "me": ME,
         "counts": {},
+        "mine_partial": False,
     }
     if not project:
         return out
@@ -472,8 +614,16 @@ async def collect_threads(settings: Settings, *, project: str, filter_: str) -> 
         threads = [dict(t) for t in listed.get("items") or [] if t.get("thread_id")]
         out["truncated"] = int(listed.get("total") or 0) > len(threads)
         if filter_ != "closed":
-            out["next_unknown"] = await _attach_next(adapter, project, threads)
-            mine = [t for t in threads if (t.get("next") or "").lower() == ME]
+            await _attach_next(adapter, settings, project, threads, read_all=filter_ == "mine")
+            names = {t["next"] for t in threads if t.get("next")}
+            mine_names, unknown_names = await human_targets(names)
+            for t in threads:
+                t["mine"] = bool(t.get("next")) and t["next"] in mine_names
+            mine = [t for t in threads if t["mine"]]
+            pending = sum(1 for t in threads if t["next_state"] == "pending")
+            out["next_pending"] = pending
+            out["human_unknown"] = sorted(unknown_names)
+            out["mine_partial"] = bool(pending or unknown_names)
             out["counts"] = {"open": len(threads), "mine": len(mine)}
             if filter_ == "mine":
                 threads = mine
@@ -520,7 +670,14 @@ async def author_choices() -> tuple[list[AuthorChoice], bool]:
             continue
         if not lookup.found:
             continue
-        choices.append(AuthorChoice(name, list(lookup.allowed_roles)))
+        # role ``human`` は identity ``human`` だけが名乗れる (gate が必ず拒む) ∴ 出さない。
+        roles = [
+            r
+            for r in lookup.allowed_roles
+            if r != chatroom_tools.HUMAN_ROLE
+            or normalize_identity_key(name) in chatroom_tools.HUMAN_IDENTITY_NAMES
+        ]
+        choices.append(AuthorChoice(name, roles))
     choices.sort(key=lambda c: c.name != ME)
     return choices, unknown
 
@@ -566,6 +723,7 @@ async def collect_thread(
         else None,
         "last_msg_id": "",
         "next": None,
+        "next_mine": False,
     }
     adapter = _adapter(settings)
     try:
@@ -583,6 +741,9 @@ async def collect_thread(
     if messages:
         out["last_msg_id"] = str(messages[-1].get("msg_id") or "")
         out["next"] = next_of(messages[-1])
+    if out["next"]:
+        mine_names, _unknown = await human_targets({out["next"]})
+        out["next_mine"] = out["next"] in mine_names
     if not with_form:
         return out
     state = decisions._thread_write_state(out["thread"])
@@ -682,6 +843,38 @@ async def chatroom_threads(
         request,
         "partials/chatroom_threads.html",
         context,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@router.get("/dashboard/chatroom/_next", response_class=HTMLResponse)
+async def chatroom_next(
+    request: Request, project: str = "", thread: str = "", last: str = ""
+) -> HTMLResponse:
+    """一覧の「NEXT 未取得」の行が見えたときに、その 1 本の NEXT を返す。"""
+    settings = get_settings()
+    adapter = _adapter(settings)
+    try:
+        ok, name = await fetch_next(adapter, settings, project, thread, last)
+    finally:
+        await adapter.close()
+    mine = False
+    if ok and name:
+        mine_names, _unknown = await human_targets({name})
+        mine = name in mine_names
+    return templates.TemplateResponse(
+        request,
+        "partials/chatroom_next_chip.html",
+        {
+            "t": {
+                "thread_id": thread,
+                "last_msg_id": last,
+                "next": name,
+                "mine": mine,
+                "next_state": "known" if ok else "failed",
+            },
+            "project": project,
+        },
         headers={"Cache-Control": "no-store"},
     )
 

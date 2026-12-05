@@ -1978,6 +1978,7 @@ textarea {
     border: 1px solid var(--border);
     border-radius: 999px;
 }
+.next-chip.is-pending { color: var(--text-2); background: var(--surface); border-style: dashed; font-family: var(--font); }
 .next-chip.is-me { color: var(--nav-active-text); background: var(--nav-active-bg); border-color: var(--accent-ring); }
 
 .chat-thread-empty {

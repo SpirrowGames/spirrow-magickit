@@ -32,7 +32,7 @@
     {% else %}
     <div class="project-grid">
         {% for p in connected %}
-        <a class="project-tile" href="/ui/projects/{{ p.project }}/threads" data-name="{{ p.project }} {{ p.display_name or '' }}">
+        <a class="project-tile" href="/dashboard/chatroom?project={{ p.project | urlencode }}" data-name="{{ p.project }} {{ p.display_name or '' }}">
             <div class="project-tile-head">
                 <span class="project-tile-name">{{ p.project }}</span>
                 <span class="badge {{ p.state_badge }}">{{ p.state_label }}</span>
@@ -90,7 +90,7 @@
                 {% for p in others %}
                 <tr data-name="{{ p.project }} {{ p.display_name or '' }}">
                     <td>
-                        {% if p.has_chatroom %}<a href="/ui/projects/{{ p.project }}/threads">{{ p.project }}</a>{% else %}<span>{{ p.project }}</span>{% endif %}
+                        {% if p.has_chatroom %}<a href="/dashboard/chatroom?project={{ p.project | urlencode }}">{{ p.project }}</a>{% else %}<span>{{ p.project }}</span>{% endif %}
                         {% if not p.has_chatroom %}<span class="badge badge-neutral">チャットルームなし</span>{% endif %}
                         {% if p.has_ledger %}<span class="badge badge-low">台帳あり</span>{% endif %}
                     </td>

@@ -7,6 +7,7 @@ identity は ``decisions._resolve_identity``。本文の分解・Markdown・テ�
 
 from __future__ import annotations
 
+import asyncio
 import re
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -250,6 +251,10 @@ class FakeConclair:
         }
         self.closed = [_thread("T-z", "閉じた", 9, 9, status="resolved")]
         self.get_calls = 0
+        self.get_ids: list[str] = []
+        self.in_flight = 0
+        self.max_in_flight = 0
+        self.delay = 0.0
         self.fail = False
 
     async def list_project_summaries(self) -> dict:
@@ -274,6 +279,14 @@ class FakeConclair:
 
     async def get_thread(self, *, project: str, thread_id: str, mode: str = "full") -> dict:
         self.get_calls += 1
+        self.get_ids.append(thread_id)
+        self.in_flight += 1
+        self.max_in_flight = max(self.max_in_flight, self.in_flight)
+        try:
+            if self.delay:
+                await asyncio.sleep(self.delay)
+        finally:
+            self.in_flight -= 1
         if thread_id not in self.threads:
             return {"error_type": "ThreadNotFound", "error": thread_id}
         meta, messages = self.threads[thread_id]
@@ -283,23 +296,32 @@ class FakeConclair:
         return None
 
 
-def _lookup(roles: tuple[str, ...]) -> chatroom_tools._IdentityLookup:
+def _lookup(roles: tuple[str, ...], klass: str | None = None) -> chatroom_tools._IdentityLookup:
     return chatroom_tools._IdentityLookup(
-        unavailable_reason=None, found=True, allowed_roles=roles, independence_class=None
+        unavailable_reason=None, found=True, allowed_roles=roles, independence_class=klass
     )
 
 
+#: name -> (allowed_roles, independence_class)。Fermi と Curie は independence_class=human
+#: (Curie はどの設定にも無い名前: 「人」の判定が名前の直書きでないことを確かめる)。
 IDENTITIES = {
-    "human": ("human",),
-    "Bohr": ("proposer",),
-    "Heisenberg": ("implementer", "integrator"),
-    "Einstein": ("naysayer",),
+    "human": (("human",), "human"),
+    "Bohr": (("proposer",), "main-chain"),
+    "Heisenberg": (("implementer", "integrator"), "main-chain"),
+    "Einstein": (("naysayer",), "independent"),
+    "Fermi": (("proposer", "reviewer", "human"), "human"),
+    "Curie": (("proposer",), "human"),
 }
+UNAVAILABLE: set[str] = set()
 
 
 async def _resolve(name: str):
+    if name in UNAVAILABLE:
+        return chatroom_tools._IdentityLookup(
+            unavailable_reason="prismind down", found=False, allowed_roles=()
+        )
     if name in IDENTITIES:
-        return _lookup(IDENTITIES[name])
+        return _lookup(*IDENTITIES[name])
     return chatroom_tools._IdentityLookup(
         unavailable_reason=None, found=False, allowed_roles=(), independence_class=None
     )
@@ -313,8 +335,10 @@ def conclair():
     with (
         patch.object(chatroom_view, "_adapter", return_value=fake),
         patch.object(decisions, "_resolve_identity", side_effect=_resolve),
+        patch.object(chatroom_view, "_lookup_next_identity", side_effect=_resolve),
     ):
         yield fake
+    UNAVAILABLE.clear()
     chatroom_tools._settings = None
     chatroom_view.clear_caches()
 
@@ -430,11 +454,12 @@ async def test_post_form_goes_through_the_gated_route_with_registered_identities
     assert f'hx-post="/ui/projects/{PROJECT}/threads/T-a/messages"' in form
     assert 'hx-target="#chat-flash"' in form
     assert 'name="reply_to" value="msg-45"' in form
-    # 投稿者: 登録のある名前だけ、human が先頭 (既定)。Fermi は未登録なので出ない
+    # 投稿者: 登録のある名前だけ、human が先頭 (既定)
     authors = re.findall(r'<option value="([^"]+)" data-roles="([^"]*)"', form)
     assert authors[0] == ("human", "human")
     assert ("Heisenberg", "implementer,integrator") in authors
-    assert "Fermi" not in [a for a, _ in authors]
+    # role human は identity human だけ (gate が必ず拒む役割は選択肢に出さない)
+    assert ("Fermi", "proposer,reviewer") in authors
     # 種類に propose は無い (スレッドを開くときだけのもの)
     assert '<option value="propose"' not in form
     assert 'value="T-a" id="chat-closes"' in form
@@ -537,3 +562,220 @@ def test_chatroom_js_shows_server_rejections_and_reloads_only_on_success():
     assert "htmx:responseError" in js and "htmx:sendError" in js
     # 本文を消すのは messagePosted の中だけ
     assert js.count('getElementById("chat-content").value = ""') == 1
+
+
+# --- 手直し: 制御行のキーの追加 -----------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "key", ["MERGE-WAIT", "CONTINUE", "ASK", "TIER-C-RESOLVED", "OPERATOR-TASK"]
+)
+def test_added_control_keys_are_extracted_only_at_the_end(key):
+    tail = split_body(f"本文\n\n{key}: 値\nNEXT: Bohr")
+    assert tail.controls == [(key, "値"), ("NEXT", "Bohr")]
+    assert tail.markdown == "本文"
+    middle = split_body(f"{key}: 途中の行\n\n本文の続き\n\nNEXT: Bohr")
+    assert middle.controls == [("NEXT", "Bohr")]
+    assert f"{key}: 途中の行" in middle.markdown
+
+
+def test_tier_c_and_tier_c_resolved_are_different_keys():
+    parsed = split_body("x\n\nTIER-C: yes\nTIER-C-RESOLVED: msg-9")
+    assert parsed.controls == [("TIER-C", "yes"), ("TIER-C-RESOLVED", "msg-9")]
+
+
+# --- 手直し: 「自分宛て」は人扱いの identity 全部 ---------------------------------
+
+
+def _add_thread(fake: FakeConclair, tid: str, last: int, **msg_kw: Any) -> None:
+    fake.threads[tid] = (
+        _thread(tid, f"題 {tid}", last, 1),
+        [_msg(last, thread_id=tid, **msg_kw)],
+    )
+
+
+@pytest.mark.asyncio
+async def test_mine_includes_identities_recorded_as_human(conclair):
+    _add_thread(conclair, "T-fermi", 50, content="x\n\nNEXT: Fermi")
+    _add_thread(conclair, "T-curie", 51, content="x\n\nNEXT: Curie")
+    _add_thread(conclair, "T-lower", 52, content="x\n\nNEXT: Human")
+    mine = (await _get(f"/dashboard/chatroom/_threads?project={PROJECT}&filter=mine")).text
+    for tid in ("T-a", "T-fermi", "T-curie", "T-lower"):
+        assert f'data-thread="{tid}"' in mine
+    assert 'data-thread="T-b"' not in mine  # NEXT Bohr (main-chain)
+    assert 'class="next-chip is-me">NEXT Fermi' in mine
+    assert re.search(r'自分宛て<span class="chat-filter-count">4</span>', mine)
+
+
+@pytest.mark.asyncio
+async def test_human_judgement_does_not_hardcode_names(conclair):
+    """``Fermi`` という文字列はコードに無い。判定は identity 記録から来る。"""
+    from pathlib import Path
+
+    source = Path(chatroom_view.__file__).read_text(encoding="utf-8")
+    code = "\n".join(line for line in source.splitlines() if not line.lstrip().startswith("#"))
+    assert '"Fermi"' not in code and "'Fermi'" not in code
+
+
+@pytest.mark.asyncio
+async def test_unverifiable_next_target_is_reported_not_guessed(conclair):
+    _add_thread(conclair, "T-fermi", 50, content="x\n\nNEXT: Fermi")
+    UNAVAILABLE.add("Fermi")
+    text = (await _get(f"/dashboard/chatroom/_threads?project={PROJECT}&filter=mine")).text
+    assert 'data-thread="T-fermi"' not in text
+    assert "Fermi が人かどうかを確認できませんでした" in text
+    assert re.search(r'自分宛て<span class="chat-filter-count"[^>]*>1\+</span>', text)
+
+
+@pytest.mark.asyncio
+async def test_thread_pane_marks_a_human_recorded_next_as_mine(conclair):
+    _add_thread(conclair, "T-fermi", 50, content="x\n\nNEXT: Fermi")
+    text = (await _get(f"/dashboard/chatroom/_thread?project={PROJECT}&thread=T-fermi")).text
+    assert 'class="next-chip is-me">NEXT Fermi' in text
+
+
+# --- 手直し: 一覧の NEXT の取り方 --------------------------------------------------
+
+
+def test_structured_next_participant_wins_over_the_body_line():
+    msg = {"next_participant": "Fermi", "content": "x\n\nNEXT: Bohr"}
+    assert chatroom_view.next_of(msg) == "Fermi"
+
+
+@pytest.mark.asyncio
+async def test_list_uses_structured_next_participant(conclair):
+    _add_thread(conclair, "T-s", 60, content="x\n\nNEXT: Bohr", next_participant="Heisenberg")
+    text = (await _get(f"/dashboard/chatroom/_threads?project={PROJECT}")).text
+    row = text[text.index('data-thread="T-s"') :]
+    assert "NEXT Heisenberg" in row[:600]
+
+
+def _many(fake: FakeConclair, n: int) -> list[str]:
+    """最近動いた順に並ぶ n 本 (Conclair の一覧の順)。"""
+    fake.threads.clear()
+    ids = []
+    for i in range(n):
+        tid = f"T-{i:03d}"
+        _add_thread(fake, tid, 1000 - i, content="x\n\nNEXT: Bohr")
+        ids.append(tid)
+    return ids
+
+
+def _settings(**kw: Any) -> Settings:
+    return Settings(**kw)
+
+
+@pytest.mark.asyncio
+async def test_cold_cache_reads_only_the_first_n_most_recent(conclair):
+    ids = _many(conclair, 12)
+    with patch.object(
+        chatroom_view, "get_settings", return_value=_settings(chatroom_view_next_initial=5)
+    ):
+        text = (await _get(f"/dashboard/chatroom/_threads?project={PROJECT}")).text
+    assert conclair.get_ids == ids[:5]
+    assert text.count("NEXT 未取得") == 7
+    assert "7 本は NEXT を未取得です" in text
+    # 未取得の行は、見えたときに 1 本だけ読む口を持つ
+    assert (
+        f'hx-get="/dashboard/chatroom/_next?project={PROJECT}&thread=T-011&last=msg-989"'
+        in text
+    )
+    assert 'hx-trigger="revealed"' in text
+
+
+@pytest.mark.asyncio
+async def test_revealed_row_reads_one_thread_and_is_then_cached(conclair):
+    _many(conclair, 12)
+    with patch.object(
+        chatroom_view, "get_settings", return_value=_settings(chatroom_view_next_initial=0)
+    ):
+        chip = (
+            await _get(f"/dashboard/chatroom/_next?project={PROJECT}&thread=T-007&last=msg-993")
+        ).text
+        assert "NEXT Bohr" in chip and "未取得" not in chip
+        assert conclair.get_ids == ["T-007"]
+        text = (await _get(f"/dashboard/chatroom/_threads?project={PROJECT}")).text
+    assert conclair.get_ids == ["T-007"]  # 一覧は読み直さない
+    assert text.count("NEXT 未取得") == 11
+
+
+@pytest.mark.asyncio
+async def test_next_chip_for_an_unreadable_thread_says_so(conclair):
+    chip = (
+        await _get(f"/dashboard/chatroom/_next?project={PROJECT}&thread=T-nope&last=msg-1")
+    ).text
+    assert "NEXT ?" in chip
+
+
+@pytest.mark.asyncio
+async def test_mine_filter_reads_every_thread(conclair):
+    ids = _many(conclair, 12)
+    _add_thread(conclair, "T-last", 1, content="x\n\nNEXT: human")
+    with patch.object(
+        chatroom_view, "get_settings", return_value=_settings(chatroom_view_next_initial=2)
+    ):
+        text = (await _get(f"/dashboard/chatroom/_threads?project={PROJECT}&filter=mine")).text
+    assert sorted(conclair.get_ids) == sorted(ids + ["T-last"])
+    assert 'data-thread="T-last"' in text
+    assert "未取得" not in text
+
+
+@pytest.mark.asyncio
+async def test_concurrent_reads_are_capped(conclair):
+    _many(conclair, 20)
+    conclair.delay = 0.02
+    settings = _settings(chatroom_view_next_initial=20, chatroom_view_next_concurrency=3)
+    with patch.object(chatroom_view, "get_settings", return_value=settings):
+        await _get(f"/dashboard/chatroom/_threads?project={PROJECT}")
+    assert conclair.get_calls == 20
+    assert conclair.max_in_flight == 3
+
+
+@pytest.mark.asyncio
+async def test_reads_past_the_budget_are_left_pending(conclair):
+    _many(conclair, 6)
+    conclair.delay = 0.5
+    settings = _settings(
+        chatroom_view_next_initial=6,
+        chatroom_view_next_concurrency=1,
+        chatroom_view_next_budget_seconds=0.3,
+    )
+    with patch.object(chatroom_view, "get_settings", return_value=settings):
+        text = (await _get(f"/dashboard/chatroom/_threads?project={PROJECT}")).text
+    assert text.count("NEXT 未取得") == 6
+
+
+def test_settings_come_from_yaml(tmp_path):
+    from magickit import config as config_module
+
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text(
+        "chatroom_view:\n  next_concurrency: 2\n  next_initial: 15\n  next_budget_seconds: 3\n",
+        encoding="utf-8",
+    )
+    loaded = config_module.Settings.from_yaml(str(cfg))
+    assert loaded.chatroom_view_next_concurrency == 2
+    assert loaded.chatroom_view_next_initial == 15
+    assert loaded.chatroom_view_next_budget_seconds == 3
+
+
+# --- 手直し: 稼働状況・Projects からのリンク ------------------------------------------
+
+
+def test_ops_and_projects_link_into_the_new_page():
+    from pathlib import Path
+
+    root = Path(chatroom_view.__file__).parent.parent / "templates" / "partials"
+    ops = (root / "ops_table.html").read_text(encoding="utf-8")
+    projects = (root / "projects_body.html").read_text(encoding="utf-8")
+    for text in (ops, projects):
+        assert "/ui/" not in text
+        assert "/dashboard/chatroom?project={{" in text
+    assert "&thread={{ row.last_event.thread_id | urlencode }}" in ops
+
+
+@pytest.mark.asyncio
+async def test_a_thread_link_opens_with_that_thread_loaded(conclair):
+    text = (await _get(f"/dashboard/chatroom?project={PROJECT}&thread=T-b")).text
+    assert f'hx-get="/dashboard/chatroom/_thread?project={PROJECT}&thread=T-b"' in text
+    assert '<input type="hidden" name="thread" value="T-b">' in text

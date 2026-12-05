@@ -22,7 +22,7 @@
             <span class="badge {{ st[1] }}">{{ st[0] }}</span>
             {% if thread.owner %}<span>owner <strong>{{ thread.owner }}</strong></span>{% endif %}
             <span>{{ thread.msg_count or messages | length }} 件</span>
-            {% if next %}<span class="next-chip{% if next | lower == human_names[0] %} is-me{% endif %}">NEXT {{ next }}</span>{% endif %}
+            {% if next %}<span class="next-chip{% if next_mine %} is-me{% endif %}">NEXT {{ next }}</span>{% endif %}
             {% if conclair_url %}<a class="chat-head-link" href="{{ conclair_url }}">Conclair UI で開く</a>{% endif %}
         </div>
         <h2 class="chat-title" id="chat-title" tabindex="-1">{{ thread.title or thread_id }}</h2>

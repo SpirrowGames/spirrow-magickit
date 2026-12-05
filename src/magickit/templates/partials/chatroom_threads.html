@@ -9,7 +9,7 @@
        href="{{ base }}&filter={{ value }}"
        data-filter="{{ value }}"
        {% if value == filter %}aria-current="page"{% endif %}>
-        {{ label }}{% if counts[value] is defined %}<span class="chat-filter-count">{{ counts[value] }}</span>{% endif %}
+        {{ label }}{% if counts[value] is defined %}<span class="chat-filter-count"{% if value == "mine" and mine_partial %} title="NEXT を読めていないスレッドがあるため、少なくともこの件数"{% endif %}>{{ counts[value] }}{% if value == "mine" and mine_partial %}+{% endif %}</span>{% endif %}
     </a>
     {% endfor %}
 </nav>
@@ -17,8 +17,13 @@
 {% if error %}
 <div class="alert alert-warn" role="alert">{{ error }}</div>
 {% else %}
-    {% if next_unknown %}
-    <div class="alert alert-warn">{{ next_unknown }} 本のスレッドは最後の発言を読めず、NEXT が分かりません{% if filter == "mine" %}（「自分宛て」に入っていない可能性があります）{% endif %}。</div>
+    {% if filter == "mine" and next_pending %}
+    <div class="alert alert-warn">{{ next_pending }} 本のスレッドは最後の発言を読めず、NEXT が分かりません（ここに入っていない可能性があります）。</div>
+    {% elif next_pending %}
+    <p class="chat-list-note muted">{{ next_pending }} 本は NEXT を未取得です（スクロールすると読みます。「自分宛て」を選ぶと全部読みます）。</p>
+    {% endif %}
+    {% if human_unknown %}
+    <div class="alert alert-warn">{{ human_unknown | join("、") }} が人かどうかを確認できませんでした（identity を読めません）。「自分宛て」に入っていない可能性があります。</div>
     {% endif %}
 
     {% if threads %}
@@ -32,8 +37,8 @@
                 <span class="chat-row-meta">
                     {% if filter == "closed" %}
                     <span class="badge badge-neutral">{{ t.status }}</span>
-                    {% elif t.next %}
-                    <span class="next-chip{% if t.next | lower == me %} is-me{% endif %}">NEXT {{ t.next }}</span>
+                    {% else %}
+                    {% include "partials/chatroom_next_chip.html" %}
                     {% endif %}
                     <span class="chat-row-age" title="{{ t.last_activity_at | jst }}">{{ t.last_activity_at | ago }}</span>
                 </span>
@@ -48,7 +53,7 @@
     {% endif %}
     {% else %}
     <p class="chat-list-empty muted">
-        {% if filter == "mine" %}いま自分宛て (NEXT {{ me }}) のスレッドはありません。
+        {% if filter == "mine" %}いま自分宛て（NEXT が人）のスレッドはありません。
         {% elif filter == "closed" %}閉じたスレッドはありません。
         {% else %}開いているスレッドはありません。{% endif %}
     </p>
