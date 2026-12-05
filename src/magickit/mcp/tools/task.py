@@ -2019,9 +2019,15 @@ async def complete_task_impl(
     learnings: str = "",
     project: str = "",
     user: str = "",
-    auto_unblock: bool = False,
+    auto_unblock: bool = True,
 ) -> dict[str, Any]:
-    """Complete a task under the task write lock; optionally release dependents.
+    """Complete a task under the task write lock; by default release dependents.
+
+    ``auto_unblock`` defaults to True (P-4', thread T-magickit-conditional-
+    task-update-atomic-append-blocked-by-release, v0.7); pass False to keep
+    ``blocked_by`` untouched. Pinned by
+    tests/unit/test_task_write_lock.py::test_auto_unblock_default_true_releases_dependents
+    and ::test_auto_unblock_false_leaves_blocked_by.
 
     With ``auto_unblock=True`` and an explicit ``project``, the completed
     task's id is removed from the ``blocked_by`` of the tasks that list it,
@@ -2793,7 +2799,7 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
         learnings: str = "",
         project: str = "",
         user: str = "",
-        auto_unblock: bool = False,
+        auto_unblock: bool = True,
     ) -> dict[str, Any]:
         """Complete a task with knowledge recording.
 
@@ -2809,11 +2815,21 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
             phase: Phase name (required; pass empty string to auto-resolve when task_id is unique across all phases)
             notes: Completion notes
             learnings: Key learnings to record as knowledge
-            project: Project ID (empty for current; auto_unblock needs it explicit)
+            project: Project ID (empty for current). Dependents are released
+                ONLY when project is given explicitly.
             user: User identifier for multi-user support (auto-detected if empty)
             auto_unblock: Also remove this task's id from dependents' blocked_by
-                (status is not changed). Default False. With project="" the
-                release is skipped and reported as unblock_skipped.
+                (status is not changed; an id that occurs in more than one
+                phase is kept and reported as ambiguous_dependencies).
+                Default True; pass False to leave blocked_by untouched.
+                With project="" the task is completed, the release is skipped
+                and reported as unblock_skipped. A failed release never
+                fails the completion.
+                Call release_satisfied_dependencies explicitly for:
+                (a) dependencies on tasks that were already completed before
+                (no new completion will happen for them), (b) a completion
+                that returned unblock_skipped or a failed unblock, and
+                (c) completions written to Prismind directly, not via Magickit.
 
         Returns:
             Dict with completion status, unblocked tasks, and next recommendation

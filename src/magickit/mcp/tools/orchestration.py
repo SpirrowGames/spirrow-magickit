@@ -15,6 +15,7 @@ from magickit.adapters.cognilens import CognilensAdapter
 from magickit.adapters.prismind import PrismindAdapter
 from magickit.adapters.lexora import LexoraAdapter
 from magickit.config import Settings
+from magickit.mcp.tools import task as task_tools
 from magickit.mcp.tools.document import smart_create_document_impl
 from magickit.utils.logging import get_logger
 from magickit.utils.user import get_current_user
@@ -549,55 +550,8 @@ async def _call_service(
                 user=user,
             )
 
-        elif action == "add_task":
-            return await adapter.add_task(
-                phase=params.get("phase", ""),
-                task_id=params.get("task_id", ""),
-                name=params.get("name", ""),
-                description=params.get("description", ""),
-                project=params.get("project", ""),
-                priority=params.get("priority", "medium"),
-                category=params.get("category", ""),
-                blocked_by=params.get("blocked_by"),
-                user=user,
-            )
-
-        elif action == "complete_task":
-            return await adapter.complete_task(
-                task_id=params.get("task_id", ""),
-                phase=params.get("phase", ""),
-                project=params.get("project", ""),
-                notes=params.get("notes", ""),
-                user=user,
-            )
-
-        elif action == "update_task_status":
-            return await adapter.update_task_status(
-                task_id=params.get("task_id", ""),
-                status=params.get("status", ""),
-                phase=params.get("phase", ""),
-                project=params.get("project", ""),
-                notes=params.get("notes", ""),
-                user=user,
-            )
-
-        elif action == "start_task":
-            return await adapter.start_task(
-                task_id=params.get("task_id", ""),
-                phase=params.get("phase", ""),
-                project=params.get("project", ""),
-                notes=params.get("notes", ""),
-                user=user,
-            )
-
-        elif action == "block_task":
-            return await adapter.block_task(
-                task_id=params.get("task_id", ""),
-                reason=params.get("reason", ""),
-                phase=params.get("phase", ""),
-                project=params.get("project", ""),
-                user=user,
-            )
+        elif action in _TASK_WRITE_ACTIONS:
+            return await _call_task_write(action, params, settings, user)
 
         # Project management actions
         elif action == "setup_project":
@@ -847,3 +801,98 @@ async def _call_service(
 
     else:
         raise ValueError(f"Unknown service: {service}")
+
+
+# Task writes from a workflow step (P-1', thread T-magickit-conditional-task-
+# update-atomic-append-blocked-by-release, v0.7). Each action is handed to the
+# same public entry point the MCP task tools call; that entry point takes the
+# process-wide task write lock exactly once for the whole operation (for
+# complete_task: the completion and the default auto_unblock release). This
+# module takes no lock itself -- asyncio.Lock is not re-entrant, so taking it
+# here too would deadlock -- and never calls the lock-free ``*_unlocked`` /
+# ``*_locked`` bodies. The entry point's result is returned unchanged.
+# Pinned by tests/unit/test_orchestration_task_lock.py::
+# test_orchestration_task_writes_wait_for_the_lock,
+# ::test_orchestration_complete_releases_dependents_by_default and
+# ::test_orchestration_never_references_lock_free_bodies.
+#
+# Arguments that the entry points have no counterpart for (add_task's
+# caller-chosen task_id -- the id is generated under the lock --, notes on
+# start_task and update_task_status) are refused, not silently dropped.
+# Pinned by ::test_orchestration_refuses_unmapped_task_arguments.
+_TASK_WRITE_ACTIONS = frozenset(
+    {"add_task", "start_task", "complete_task", "block_task", "update_task_status"}
+)
+
+
+def _unmapped_task_argument(action: str, params: dict[str, Any]) -> str | None:
+    if action == "add_task" and params.get("task_id"):
+        return "add_task does not accept task_id (it is generated under the task write lock)"
+    if action in ("start_task", "update_task_status") and params.get("notes"):
+        return f"{action} does not accept notes"
+    return None
+
+
+async def _call_task_write(
+    action: str,
+    params: dict[str, Any],
+    settings: Settings,
+    user: str,
+) -> dict[str, Any]:
+    """Hand a workflow task write to the lock-taking task entry point."""
+    refused = _unmapped_task_argument(action, params)
+    if refused is not None:
+        return {"success": False, "error": refused}
+
+    if action == "add_task":
+        return await task_tools.add_task_impl(
+            settings=settings,
+            name=params.get("name", ""),
+            description=params.get("description", ""),
+            phase=params.get("phase", ""),
+            priority=params.get("priority", "medium"),
+            category=params.get("category", ""),
+            blocked_by=params.get("blocked_by"),
+            project=params.get("project", ""),
+            user=user,
+        )
+    if action == "start_task":
+        return await task_tools.start_task_impl(
+            settings=settings,
+            task_id=params.get("task_id", ""),
+            phase=params.get("phase", ""),
+            project=params.get("project", ""),
+            force=params.get("force", False),
+            refresh_attachments=params.get("refresh_attachments", True),
+            user=user,
+        )
+    if action == "complete_task":
+        return await task_tools.complete_task_impl(
+            settings=settings,
+            task_id=params.get("task_id", ""),
+            phase=params.get("phase", ""),
+            notes=params.get("notes", ""),
+            learnings=params.get("learnings", ""),
+            project=params.get("project", ""),
+            user=user,
+            auto_unblock=params.get("auto_unblock", True),
+        )
+    if action == "block_task":
+        return await task_tools.block_task_impl(
+            settings=settings,
+            task_id=params.get("task_id", ""),
+            reason=params.get("reason", ""),
+            phase=params.get("phase", ""),
+            blocked_by=params.get("blocked_by"),
+            project=params.get("project", ""),
+            user=user,
+        )
+    # update_task_status
+    return await task_tools.update_task_impl(
+        settings=settings,
+        task_id=params.get("task_id", ""),
+        phase=params.get("phase", ""),
+        status=params.get("status", ""),
+        project=params.get("project", ""),
+        user=user,
+    )

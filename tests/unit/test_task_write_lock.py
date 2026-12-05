@@ -283,10 +283,33 @@ async def test_append_expected_status_mismatch_writes_nothing(settings, fake):
 
 
 @pytest.mark.asyncio
-async def test_auto_unblock_default_false_leaves_blocked_by(settings, fake):
-    r = await task.complete_task_impl(settings=settings, task_id="T01", project=PROJECT)
+async def test_auto_unblock_false_leaves_blocked_by(settings, fake):
+    r = await task.complete_task_impl(settings=settings, task_id="T01", project=PROJECT,
+                                      auto_unblock=False)
     assert r["success"] is True
     assert "unblock" not in r and "unblock_skipped" not in r
+    assert fake._find("T02")["blocked_by"] == ["T01"]
+
+
+@pytest.mark.asyncio
+async def test_auto_unblock_default_true_releases_dependents(settings, fake):
+    """P-4' (v0.7): with no auto_unblock argument the dependents are released."""
+    r = await asyncio.wait_for(
+        task.complete_task_impl(settings=settings, task_id="T01", project=PROJECT),
+        timeout=5,
+    )
+    assert r["success"] is True
+    assert r["unblock"]["success"] is True
+    assert fake._find("T02")["blocked_by"] == []
+    assert fake._find("T03")["blocked_by"] == ["T04"]
+    assert fake._find("T02")["status"] == "blocked"
+
+
+@pytest.mark.asyncio
+async def test_auto_unblock_default_with_empty_project_completes_and_skips(settings, fake):
+    r = await task.complete_task_impl(settings=settings, task_id="T01")
+    assert r["success"] is True
+    assert r["unblock_skipped"] == "project is required for auto_unblock"
     assert fake._find("T02")["blocked_by"] == ["T01"]
 
 
