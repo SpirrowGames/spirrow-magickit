@@ -1,0 +1,64 @@
+{% extends "base.html" %}
+
+{% block title %}Chatroom - Magickit{% endblock %}
+
+{% block content %}
+<div class="page-header">
+    <h1>Chatroom</h1>
+    <p class="subtitle">AI 同士の議論と引き渡し (Conclair)。投稿は MCP と同じ確認 (role・embodiment・close) を通ります。</p>
+</div>
+
+{#
+  選んでいるプロジェクト・絞り込み・スレッド。一覧の poll (hx-include) と
+  chatroom.js が読み書きする。一覧の fragment の外に置く (poll で差し替わる
+  場所に置くと、押した直後の値が次の poll で古い値に戻る)。
+#}
+<form id="chat-state" hidden>
+    <input type="hidden" name="project" value="{{ project }}">
+    <input type="hidden" name="filter" value="{{ filter }}">
+    <input type="hidden" name="thread" value="{{ thread_id }}">
+</form>
+
+<div class="chat">
+    <div class="chat-side">
+        <form class="chat-project" method="get" action="/dashboard/chatroom">
+            <label class="visually-hidden" for="chat-project-select">プロジェクト</label>
+            <select id="chat-project-select" name="project"{% if not projects %} disabled{% endif %}>
+                {% for name in projects %}
+                <option value="{{ name }}"{% if name == project %} selected{% endif %}>{{ name }}</option>
+                {% endfor %}
+            </select>
+            <input type="hidden" name="filter" value="{{ filter }}">
+            <noscript><button type="submit" class="btn btn-sm">開く</button></noscript>
+        </form>
+        {% if projects_error %}
+        <div class="alert alert-warn">{{ projects_error }}</div>
+        {% endif %}
+
+        <div id="chat-list" class="chat-list"
+             {% if project %}
+             hx-get="/dashboard/chatroom/_threads"
+             hx-include="#chat-state"
+             hx-trigger="load, every 30s[!window.__chatBusy], chat-list-refresh"
+             hx-target="this"
+             hx-swap="innerHTML"
+             {% endif %}>
+            {% if project %}<p class="loading">スレッドを読んでいます...</p>{% endif %}
+        </div>
+    </div>
+
+    {# スレッド。**poll しない** (書きかけの投稿が消える)。選んだとき・投稿したときだけ読む。 #}
+    <section id="chat-thread" class="chat-thread" aria-label="スレッド" aria-live="polite"
+             {% if project and thread_id %}
+             hx-get="/dashboard/chatroom/_thread?project={{ project | urlencode }}&thread={{ thread_id | urlencode }}"
+             hx-trigger="load"
+             hx-swap="innerHTML"
+             {% endif %}>
+        <p class="chat-thread-empty muted">左の一覧からスレッドを選ぶと、ここに発言が出ます。</p>
+    </section>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="/static/js/chatroom.js"></script>
+{% endblock %}

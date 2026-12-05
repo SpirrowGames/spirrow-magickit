@@ -21,6 +21,7 @@ dependencies = [
     "aiosqlite>=0.19.0",
     "structlog>=24.1.0",
     "pyyaml>=6.0.1",
+    "markdown-it-py>=3.0.0",
     # MCP Client SDK for Cognilens/Prismind
     "mcp>=1.0.0",
     # MCP Server SDK for exposing Magickit as MCP server

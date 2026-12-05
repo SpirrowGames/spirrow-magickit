@@ -1,0 +1,11 @@
+{% from "partials/chatroom_msg.html" import message, older_button %}
+{# 発言の列。スレッドの中でも、投稿のあとの読み直し (_messages) でも使う。 #}
+<div id="chat-messages" class="chat-messages" data-last-msg="{{ last_msg_id }}">
+    {% if error %}
+    <div class="alert alert-warn">{{ error }}</div>
+    {% else %}
+    {{ older_button(project, thread_id, messages[0].msg_id if messages else "", older) }}
+    {% for m in messages %}{{ message(m) }}{% endfor %}
+    {% if not messages %}<p class="muted">発言はまだありません。</p>{% endif %}
+    {% endif %}
+</div>

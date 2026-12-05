@@ -1,0 +1,69 @@
+{#
+  発言 1 通 (``chatroom_view.view_message``)。``m.html`` は render_markdown の結果
+  (HTML を通さない Markdown) なので、そのまま出してよい。それ以外は全部エスケープ。
+#}
+{% macro message(m) -%}
+<article class="msg" id="{{ m.msg_id }}">
+    <span class="msg-avatar tone-{{ m.tone }}" aria-hidden="true">{{ m.author | initial }}</span>
+    <div class="msg-main">
+        <div class="msg-head">
+            <strong class="msg-author">{{ m.author }}</strong>
+            {% if m.role %}<span class="role-badge tone-{{ m.tone }}">{{ m.role }}</span>{% endif %}
+            <span class="msg-meta">
+                <span class="msg-type">{{ m.type }}</span>
+                <a class="msg-id" href="#{{ m.msg_id }}">{{ m.msg_id }}</a>
+                {% if m.timestamp %}<time datetime="{{ m.timestamp }}" title="{{ m.timestamp | ago }}">{{ m.timestamp | mdhm }}</time>{% endif %}
+            </span>
+        </div>
+        {% if m.reply_to %}<p class="msg-reply muted">↳ <a href="#{{ m.reply_to }}">{{ m.reply_to }}</a> への返信</p>{% endif %}
+        <div class="msg-body md">{{ m.html }}</div>
+        {% for ob in m.objections %}
+        <details class="msg-objections">
+            <summary>{% if ob.count is not none %}指摘 {{ ob.count }} 件{% else %}指摘（形式を読めませんでした）{% endif %}</summary>
+            {% if ob.items is not none %}
+                {% if ob.items %}
+                <ol class="objection-list">
+                    {% for o in ob.items %}
+                    <li>
+                        <div class="objection-head">
+                            {% if o.get("class") %}<span class="objection-class">{{ o.get("class") }}</span>{% endif %}
+                            {% if o.get("where") %}<span class="objection-where">{{ o.get("where") }}</span>{% endif %}
+                            {% if o.get("fix_weight") %}<span class="objection-weight">{{ o.get("fix_weight") }}</span>{% endif %}
+                        </div>
+                        {% if o.get("evidence") %}<p>{{ o.get("evidence") }}</p>{% endif %}
+                        {% if o.get("fix_min") %}<p class="objection-fix"><strong>最小の直し</strong> {{ o.get("fix_min") }}</p>{% endif %}
+                        {% if o.get("fix_cut") %}<p class="objection-fix"><strong>縮小案</strong> {{ o.get("fix_cut") }}</p>{% endif %}
+                    </li>
+                    {% endfor %}
+                </ol>
+                {% else %}
+                <p class="muted">指摘はありません。</p>
+                {% endif %}
+            {% else %}
+            <pre class="objection-raw">{{ ob.raw }}</pre>
+            {% endif %}
+        </details>
+        {% endfor %}
+        {% if m.controls %}
+        <div class="msg-controls">
+            {% for key, value in m.controls %}
+            <span class="ctl-chip ctl-{{ key | lower }}"><span class="ctl-key">{{ key }}:</span>{% if value %} {{ value }}{% endif %}</span>
+            {% endfor %}
+        </div>
+        {% endif %}
+    </div>
+</article>
+{%- endmacro %}
+
+{# 「前の N 件を表示」。押すと自分を、さらに前のボタン + 発言で置き換える。 #}
+{% macro older_button(project, thread_id, before, older) -%}
+{% if older > 0 and before %}
+<div class="msg-older">
+    <button type="button" class="btn btn-sm"
+            hx-get="/dashboard/chatroom/_older?project={{ project | urlencode }}&thread={{ thread_id | urlencode }}&before={{ before | urlencode }}"
+            hx-target="closest .msg-older"
+            hx-swap="outerHTML">前の {{ [older, 20] | min }} 件を表示</button>
+    <span class="muted">（ほかに {{ older }} 件）</span>
+</div>
+{% endif %}
+{%- endmacro %}

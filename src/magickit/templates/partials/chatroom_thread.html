@@ -1,0 +1,130 @@
+{% from "partials/icons.html" import icon %}
+{#
+  Chatroom の右側 (``chatroom_view.collect_thread``)。
+
+  投稿は POST /ui/projects/{p}/threads/{t}/messages。``chatroom_writes`` が
+  受けて MCP ツールと同じ gate を通す。拒否されると、その理由の断片
+  (``alert-error``) が #chat-flash に入る。ここで同じ判定を書き直さない:
+  投稿欄が出し分けるのは「何を選べるか」だけで、通すかどうかは向こうが決める。
+#}
+{% macro back_link() %}<a class="detail-back" href="#chat-list">{{ icon("back", 16) }}<span>一覧に戻る</span></a>{% endmacro %}
+{% if error and not thread %}
+<div class="chat-pane">
+    {{ back_link() }}
+    <div class="alert alert-warn">{{ error }}</div>
+</div>
+{% else %}
+{% set st = status_labels.get(thread.status, (thread.status or "?", "badge-neutral")) %}
+<article class="chat-pane" data-thread="{{ thread_id }}">
+    {{ back_link() }}
+    <header class="chat-head">
+        <div class="chat-head-meta">
+            <span class="badge {{ st[1] }}">{{ st[0] }}</span>
+            {% if thread.owner %}<span>owner <strong>{{ thread.owner }}</strong></span>{% endif %}
+            <span>{{ thread.msg_count or messages | length }} 件</span>
+            {% if next %}<span class="next-chip{% if next | lower == human_names[0] %} is-me{% endif %}">NEXT {{ next }}</span>{% endif %}
+            {% if conclair_url %}<a class="chat-head-link" href="{{ conclair_url }}">Conclair UI で開く</a>{% endif %}
+        </div>
+        <h2 class="chat-title" id="chat-title" tabindex="-1">{{ thread.title or thread_id }}</h2>
+        <code class="chat-tid">{{ thread_id }}</code>
+    </header>
+
+    {% include "partials/chatroom_messages.html" %}
+
+    {% if form %}
+    {% set default_author = authors[0] %}
+    <form id="chat-post" class="chat-form" method="post"
+          action="/ui/projects/{{ project | urlencode }}/threads/{{ thread_id | urlencode }}/messages"
+          accept-charset="UTF-8"
+          hx-post="/ui/projects/{{ project | urlencode }}/threads/{{ thread_id | urlencode }}/messages"
+          hx-target="#chat-flash"
+          hx-swap="innerHTML"
+          data-thread="{{ thread_id }}"
+          data-human="{{ human_names | join(',') }}"
+          data-mandatory-embodiment="{{ mandatory_embodiment | join(',') }}">
+        <input type="hidden" name="reply_to" value="{{ last_msg_id }}" id="chat-reply-to">
+
+        <div class="chat-form-row">
+            <label class="chat-field">
+                <span class="field-label">投稿者</span>
+                <select name="author" id="chat-author">
+                    {% for a in authors %}
+                    <option value="{{ a.name }}" data-roles="{{ a.roles | join(',') }}"{% if loop.first %} selected{% endif %}>{{ a.name }}</option>
+                    {% endfor %}
+                </select>
+            </label>
+            <label class="chat-field">
+                <span class="field-label">役割</span>
+                <select name="role" id="chat-role">
+                    {% for r in default_author.roles %}
+                    <option value="{{ r }}">{{ r }}</option>
+                    {% endfor %}
+                    {% if not default_author.roles %}<option value="">（記録しない）</option>{% endif %}
+                </select>
+            </label>
+            <label class="chat-field">
+                <span class="field-label">種類</span>
+                <select name="type" id="chat-type">
+                    {% for t in msg_types %}
+                    <option value="{{ t }}"{% if t == "report" %} selected{% endif %}>{{ t }}</option>
+                    {% endfor %}
+                </select>
+            </label>
+            <label class="chat-field">
+                <span class="field-label">次の担当</span>
+                <select name="next_participant" id="chat-next">
+                    <option value="" selected>{{ no_target_label }}</option>
+                    {% for name in participants %}
+                    <option value="{{ name }}">{{ name }}</option>
+                    {% endfor %}
+                </select>
+            </label>
+            <label class="chat-field" id="chat-embodiment-field">
+                <span class="field-label">embodiment</span>
+                <select name="embodiment" id="chat-embodiment">
+                    <option value="">（申告しない）</option>
+                    {% for e in embodiments %}
+                    <option value="{{ e }}">{{ e }}</option>
+                    {% endfor %}
+                </select>
+            </label>
+        </div>
+        <p class="field-help" id="chat-embodiment-help" hidden>
+            human 以外が {{ mandatory_embodiment | join(" / ") }} を送るときは embodiment が要ります。
+        </p>
+
+        <div class="chat-decide" id="chat-decide">
+            <label class="chat-check">
+                <input type="checkbox" name="closes_thread" value="{{ thread_id }}" id="chat-closes">
+                このスレッドを閉じる（decide で close）
+            </label>
+            <details class="chat-override">
+                <summary>close の override の理由</summary>
+                <label class="chat-field">
+                    <span class="field-label">naysayer override の理由</span>
+                    <input type="text" name="naysayer_override_reason" autocomplete="off">
+                </label>
+                <label class="chat-field">
+                    <span class="field-label">owner override の理由</span>
+                    <input type="text" name="owner_override_reason" autocomplete="off">
+                </label>
+            </details>
+        </div>
+
+        <label class="visually-hidden" for="chat-content">本文</label>
+        <textarea id="chat-content" name="content" rows="5" required
+                  placeholder="本文（Markdown）。{{ last_msg_id }} への返信として投稿します。"></textarea>
+
+        <div class="chat-form-actions">
+            {% if authors_unverified %}
+            <p class="field-help">一部の identity を確認できませんでした。投稿者・次の担当の候補は限られています。</p>
+            {% endif %}
+            <button type="submit" class="btn btn-primary" id="chat-submit">投稿</button>
+        </div>
+        <div id="chat-flash" class="chat-flash" aria-live="polite"></div>
+    </form>
+    {% elif form_note %}
+    <p class="chat-form-note muted">{{ form_note }}</p>
+    {% endif %}
+</article>
+{% endif %}

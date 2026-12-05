@@ -42,6 +42,7 @@ from magickit.web import close_client as close_chatroom_ui_client
 from magickit.web import digest_router as chatroom_digest_router
 from magickit.web import (
     board_router,
+    chatroom_view_router,
     decision_summary_router,
     decisions_router,
     deploys_router,
@@ -368,6 +369,9 @@ def create_app() -> FastAPI:
     # 置き換え。そのデータと REST API (`/tasks`, `/workspaces`, `/projects/{id}`,
     # `/dashboard/stats`) は残してある。
     app.include_router(ledger_router)
+    # Chatroom (再設計 ④): Conclair のスレッドを Magickit の見た目で読む・書く。
+    # 書き込みはフォームから /ui/.../messages (chatroom_writes の gate) に送る。
+    app.include_router(chatroom_view_router)
 
     # ADR-2026-10-09-23 unit 3: executor reports, turn requests, reservations.
     # INV-0: off (the default) means the router is not included -- every

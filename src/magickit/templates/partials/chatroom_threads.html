@@ -1,0 +1,56 @@
+{#
+  Chatroom の左の一覧 (``chatroom_view.collect_threads``)。poll でも絞り込みでも
+  この 1 ファイルが描かれる。リンクはすべて実 URL: JS が無くても同じ画面が開く。
+#}
+{% set base = "/dashboard/chatroom?project=" ~ (project | urlencode) %}
+<nav class="chat-filters" aria-label="絞り込み">
+    {% for value, label in filters %}
+    <a class="chat-filter{% if value == filter %} is-active{% endif %}"
+       href="{{ base }}&filter={{ value }}"
+       data-filter="{{ value }}"
+       {% if value == filter %}aria-current="page"{% endif %}>
+        {{ label }}{% if counts[value] is defined %}<span class="chat-filter-count">{{ counts[value] }}</span>{% endif %}
+    </a>
+    {% endfor %}
+</nav>
+
+{% if error %}
+<div class="alert alert-warn" role="alert">{{ error }}</div>
+{% else %}
+    {% if next_unknown %}
+    <div class="alert alert-warn">{{ next_unknown }} 本のスレッドは最後の発言を読めず、NEXT が分かりません{% if filter == "mine" %}（「自分宛て」に入っていない可能性があります）{% endif %}。</div>
+    {% endif %}
+
+    {% if threads %}
+    <ul class="chat-rows" role="list">
+        {% for t in threads %}
+        <li>
+            <a class="chat-row{% if t.thread_id == selected %} is-selected{% endif %}"
+               href="{{ base }}&filter={{ filter }}&thread={{ t.thread_id | urlencode }}"
+               data-thread="{{ t.thread_id }}"
+               {% if t.thread_id == selected %}aria-current="true"{% endif %}>
+                <span class="chat-row-meta">
+                    {% if filter == "closed" %}
+                    <span class="badge badge-neutral">{{ t.status }}</span>
+                    {% elif t.next %}
+                    <span class="next-chip{% if t.next | lower == me %} is-me{% endif %}">NEXT {{ t.next }}</span>
+                    {% endif %}
+                    <span class="chat-row-age" title="{{ t.last_activity_at | jst }}">{{ t.last_activity_at | ago }}</span>
+                </span>
+                <span class="chat-row-title">{{ t.title }}</span>
+                <span class="chat-row-sub"><code class="chat-tid">{{ t.thread_id }}</code><span>{{ t.msg_count or 0 }} 件</span></span>
+            </a>
+        </li>
+        {% endfor %}
+    </ul>
+    {% if truncated %}
+    <p class="chat-list-note muted">最近動いた {{ threads | length }} 本だけを出しています。</p>
+    {% endif %}
+    {% else %}
+    <p class="chat-list-empty muted">
+        {% if filter == "mine" %}いま自分宛て (NEXT {{ me }}) のスレッドはありません。
+        {% elif filter == "closed" %}閉じたスレッドはありません。
+        {% else %}開いているスレッドはありません。{% endif %}
+    </p>
+    {% endif %}
+{% endif %}
