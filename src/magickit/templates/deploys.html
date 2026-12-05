@@ -1,135 +1,189 @@
 {% extends "base.html" %}
+{% from "partials/icons.html" import icon, empty %}
 
 {% block title %}Deploys - Magickit{% endblock %}
+
+{#
+  要求・承認の長い説明文は表では短く切り、全文は title に置く。
+#}
+{% macro short(text, title_text=none) -%}
+<span class="trunc" title="{{ title_text or text }}">{{ text }}</span>
+{%- endmacro %}
 
 {% block content %}
 <div class="page-header">
     <h1>Deploys</h1>
-    <p class="subtitle">
-        何が、どの commit で live になったか。
-        <span class="muted">
-            {% if can_approve %}
-            承認者として認識されています（tailnet identity: <code>{{ viewer_login }}</code>）。
-            ref override と migration 解除はここには置いていません — 理由を書かせる必要があるので
-            MCP / host CLI のままです。
-            {% elif not approvers_configured %}
-            読み取り専用 — 承認者リスト（<code>deploy.approver_logins</code>）が空です。
-            {% elif viewer_login %}
-            読み取り専用 — <code>{{ viewer_login }}</code> は承認者リストにありません。
-            {% else %}
-            読み取り専用 — tailnet identity が付いていません。承認するには
-            <code>:8443</code>（tailscale serve 経由）で開いてください。
-            {% endif %}
-        </span>
+    <p class="subtitle">何が、どの commit で live になったか。</p>
+    {% if not can_approve %}
+    <p class="muted deploy-readonly">
+        {% if not approvers_configured %}
+        読み取り専用 — 承認者リスト（<code>deploy.approver_logins</code>）が空です。
+        {% elif viewer_login %}
+        読み取り専用 — <code>{{ viewer_login }}</code> は承認者リストにありません。
+        {% else %}
+        読み取り専用 — tailnet identity が付いていません。承認するには
+        <code>:8443</code>（tailscale serve 経由）で開いてください。
+        {% endif %}
     </p>
+    {% endif %}
     {% if flash %}
-    <p class="flash {{ 'flash-ok' if flash_ok else 'flash-error' }}">{{ flash }}</p>
+    <p class="flash {{ 'flash-ok' if flash_ok else 'flash-error' }}" role="status">{{ flash }}</p>
     {% endif %}
 </div>
 
-<section class="card">
-    <h2>デプロイ可能な対象</h2>
-    <p class="muted">この集合だけが対象。追加は magickit への PR。</p>
-    <ul class="target-list">
-        {% for target in targets %}
-        <li>
-            <code>{{ target.name }}</code>
-            <span class="muted">
-                {{ target.services | join(", ") }}
-                {% if target.health_url %} · health: {{ target.health_url }}{% endif %}
-                {% if target.has_backup %} · backup あり{% endif %}
-            </span>
-        </li>
-        {% endfor %}
-    </ul>
-</section>
-
-<section class="card">
-    <h2>直近の要求</h2>
-    {% if not requests %}
-    <p class="muted">まだ 1 件も要求されていません。</p>
+<div class="page-tools">
+    {% if can_approve %}
+    <span class="chip chip-ok" title="tailnet identity で承認者として認識されています">
+        <span class="status-dot dot-ok dot-sm" aria-hidden="true"></span>承認者 {{ viewer_login }}（tailnet）
+    </span>
     {% else %}
-    <table class="data-table">
-        <thead>
-            <tr>
-                <th>いつ</th>
-                <th>対象</th>
-                <th>状態</th>
-                <th>要求</th>
-                <th>承認</th>
-                <th>deployed sha</th>
-                <th>サービス</th>
-                {% if can_approve %}<th>承認</th>{% endif %}
-            </tr>
-        </thead>
-        <tbody>
-            {% for row in requests %}
-            {# やること board の承認カードがこの行を名指して飛んでくる。 #}
-            <tr id="deploy-{{ row.request_id }}">
-                <td class="nowrap">{{ row.created_at }}</td>
-                <td><code>{{ row.target }}</code></td>
-                <td><span class="status status-{{ row.status_class }}">{{ row.status }}</span></td>
-                <td>
-                    {{ row.requested_by }}
-                    {% if row.is_rollback %}<span class="tag">rollback</span>{% endif %}
-                    {% if row.override_ref %}<span class="tag tag-warn">override</span>{% endif %}
-                </td>
-                <td>
-                    {{ row.approved_by or "—" }}
-                    {% if row.approved_via %}<span class="muted">({{ row.approved_via }})</span>{% endif %}
-                </td>
-                <td class="nowrap"><code>{{ row.deployed_sha or "—" }}</code></td>
-                <td>{{ row.service_state or "—" }}</td>
-                {% if can_approve %}
-                <td>
-                    {% if row.is_pending %}
-                    <form method="post"
-                          action="/dashboard/deploys/{{ row.request_id }}/approve"
-                          onsubmit="return confirm('{{ row.target }} を deploy します。よろしいですか？');">
-                        <input type="text" name="note" placeholder="note (任意)" class="inline-input">
-                        <button type="submit" class="btn btn-danger btn-sm">承認して開始</button>
-                    </form>
-                    {% else %}
-                    <span class="muted">—</span>
-                    {% endif %}
-                </td>
-                {% endif %}
-            </tr>
-            {% if row.error %}
-            <tr class="detail-row">
-                <td colspan="{{ 8 if can_approve else 7 }}" class="error-detail">{{ row.error }}</td>
-            </tr>
+    <span class="chip" title="この画面からは承認できません">読み取り専用</span>
+    {% endif %}
+</div>
+
+{# やること の承認カードは #deploy-{id} を名指して飛んでくる ∴ 待ちの行も同じ id を持つ。 #}
+<section class="section">
+    <h2 class="section-title">承認を待っている要求 <span class="count">{{ pending | length }}</span></h2>
+    {% if not pending %}
+    {{ empty("いま承認を待っている要求はありません") }}
+    {% else %}
+    <div class="pending-list">
+        {% for row in pending %}
+        <div class="pending-card" id="deploy-{{ row.request_id }}">
+            <div class="pending-main">
+                <p class="pending-title">
+                    <span class="mono">{{ row.target }}</span>
+                    {% if row.is_rollback %}<span class="badge badge-neutral tag">rollback</span>{% endif %}
+                    {% if row.override_ref %}<span class="badge badge-warn tag tag-warn">override</span>{% endif %}
+                </p>
+                <p class="pending-meta">
+                    {{ row.created_at | mdhm }} に {{ short(row.requested_by) }} が要求
+                    {% if row.reason %}・{{ short(row.reason) }}{% endif %}
+                </p>
+            </div>
+            {% if can_approve %}
+            <form class="pending-form" method="post"
+                  action="/dashboard/deploys/{{ row.request_id }}/approve"
+                  onsubmit="return confirm('{{ row.target }} を deploy します。よろしいですか？');">
+                <input type="text" name="note" placeholder="note（任意）" class="inline-input" aria-label="承認の note（任意）">
+                <button type="submit" class="btn btn-danger btn-sm">承認して開始</button>
+            </form>
+            {% else %}
+            <span class="muted">この画面からは承認できません</span>
             {% endif %}
-            {% endfor %}
-        </tbody>
-    </table>
+        </div>
+        {% endfor %}
+    </div>
     {% endif %}
 </section>
 
-<section class="card">
-    <h2>監査ログ</h2>
-    <p class="muted">
-        append-only。<code>data/deploy/audit.jsonl</code> の末尾 {{ events | length }} 件。
-    </p>
-    {% if not events %}
-    <p class="muted">まだ何も記録されていません。</p>
+<section class="section">
+    <h2 class="section-title">deploy できる対象 <span class="count">{{ targets | length }}</span>
+        <span class="section-note">この集合だけが対象。追加は magickit への PR</span></h2>
+    {% if not targets %}
+    {{ empty("いま deploy できる対象はありません") }}
     {% else %}
-    <table class="data-table">
-        <thead>
-            <tr><th>いつ</th><th>できごと</th><th>対象</th><th>誰</th><th>詳細</th></tr>
-        </thead>
-        <tbody>
-            {% for event in events %}
-            <tr>
-                <td class="nowrap">{{ event.at }}</td>
-                <td><code>{{ event.event }}</code></td>
-                <td>{{ event.target or "—" }}</td>
-                <td>{{ event.actor or event.approved_by or "—" }}</td>
-                <td class="muted">{{ event.detail }}</td>
-            </tr>
-            {% endfor %}
-        </tbody>
-    </table>
+    <div class="target-grid">
+        {% for target in targets %}
+        <div class="target-card">
+            <div class="target-head">
+                <span class="target-name">{{ target.name }}</span>
+                {% if target.has_backup %}<span class="badge badge-ok">backup あり</span>{% else %}<span class="badge badge-neutral">backup なし</span>{% endif %}
+            </div>
+            <p class="target-units" {% if target.health_url %}title="health: {{ target.health_url }}"{% endif %}>
+                {{ target.services | join(", ") }}{% if target.port %} · :{{ target.port }}{% endif %}
+            </p>
+            <p class="target-last">
+                {% if target.last %}
+                最後の deploy <span class="mono" title="{{ target.last.deployed_sha or '' }}">{{ (target.last.deployed_sha or "—")[:7] }}</span>
+                · {{ (target.last.finished_at or target.last.created_at) | mdhm }}
+                {% else %}
+                <span class="muted">直近 30 件に成功した deploy はありません</span>
+                {% endif %}
+            </p>
+        </div>
+        {% endfor %}
+    </div>
     {% endif %}
 </section>
+
+<section class="section">
+    <h2 class="section-title">履歴 <span class="count">{{ history | length }}</span>
+        <span class="section-note">新しい順・直近 30 件まで</span></h2>
+    {% if not requests %}
+    {{ empty("いま deploy の履歴はありません（まだ 1 件も要求されていません）") }}
+    {% elif not history %}
+    {{ empty("いま終わった deploy はありません") }}
+    {% else %}
+    <div class="table-wrap">
+        <table class="table deploys-table">
+            <thead>
+                <tr>
+                    <th scope="col">日時</th>
+                    <th scope="col">対象</th>
+                    <th scope="col">結果</th>
+                    <th scope="col">commit</th>
+                    <th scope="col">要求</th>
+                    <th scope="col">承認</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for row in history %}
+                <tr id="deploy-{{ row.request_id }}">
+                    <td class="nowrap" title="{{ row.created_at | jst }}">{{ row.created_at | mdhm }}</td>
+                    <td class="nowrap">
+                        <span class="mono">{{ row.target }}</span>
+                        {% if row.is_rollback %}<span class="badge badge-neutral tag">rollback</span>{% endif %}
+                        {% if row.override_ref %}<span class="badge badge-warn tag tag-warn" title="{{ row.override_ref }}{% if row.override_reason %} — {{ row.override_reason }}{% endif %}">override</span>{% endif %}
+                    </td>
+                    <td>
+                        <span class="result result-{{ row.status_class }} status-{{ row.status_class }}" title="{{ row.status }}{% if row.service_state %} / サービス: {{ row.service_state }}{% endif %}">
+                            <span class="status-dot {% if row.status_class == 'ok' %}dot-ok{% elif row.status_class == 'bad' %}dot-bad{% elif row.status_class == 'busy' %}dot-busy{% else %}dot-neutral{% endif %}" aria-hidden="true"></span>{{ row.status_label }}
+                        </span>
+                        {% if row.service_state and row.status_class != 'ok' %}<div class="ops-sub">サービス: {{ row.service_state }}</div>{% endif %}
+                        {% if row.error %}<div class="error-line">{{ row.error }}</div>{% endif %}
+                    </td>
+                    <td class="nowrap"><span class="mono" title="{{ row.deployed_sha or '' }}">{{ (row.deployed_sha or "—")[:7] }}</span></td>
+                    <td>{{ short(row.requested_by, row.requested_by ~ (" — " ~ row.reason if row.reason else "")) }}</td>
+                    <td>
+                        {% if row.approved_by %}
+                        {{ short(row.approved_by ~ (" (" ~ row.approved_via ~ ")" if row.approved_via else ""),
+                                 row.approved_by ~ (" (" ~ row.approved_via ~ ")" if row.approved_via else "") ~ (" — " ~ row.approval_note if row.approval_note else "")) }}
+                        {% else %}<span class="muted">—</span>{% endif %}
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% endif %}
+    <p class="muted page-foot">ref の上書きと migration の解除はここに置いていません — 理由を書かせる必要があるので MCP / host CLI のままです。</p>
+</section>
+
+<details class="fold">
+    <summary>監査ログ（末尾 {{ events | length }} 件）</summary>
+    <p class="muted fold-note">append-only。<code>data/deploy/audit.jsonl</code> の末尾。</p>
+    {% if not events %}
+    {{ empty("いま監査ログに記録はありません") }}
+    {% else %}
+    <div class="table-wrap">
+        <table class="table">
+            <thead>
+                <tr><th scope="col">日時</th><th scope="col">できごと</th><th scope="col">対象</th><th scope="col">誰</th><th scope="col">詳細</th></tr>
+            </thead>
+            <tbody>
+                {% for event in events %}
+                <tr>
+                    <td class="nowrap" title="{{ event.at | jst }}">{{ event.at | mdhm }}</td>
+                    <td><code>{{ event.event }}</code></td>
+                    <td>{{ event.target or "—" }}</td>
+                    <td>{{ event.actor or event.approved_by or "—" }}</td>
+                    <td class="muted">{{ event.detail }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% endif %}
+</details>
 {% endblock %}

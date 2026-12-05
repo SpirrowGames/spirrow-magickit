@@ -142,8 +142,10 @@ _REACHES_PRODUCTION_SEAM: frozenset[str] = frozenset(
         "test_fragment_renders_the_state_and_the_elapsed_time",
         "test_project_name_is_escaped",
         "test_outage_notice_does_not_read_as_a_verdict",
-        "test_labels_match_headers",
-        "test_table_opts_into_stacking",
+        "test_table_scrolls_sideways_on_a_narrow_screen",
+        "test_count_cards_filter_by_the_row_status",
+        "test_unmanaged_projects_leave_the_table_for_the_fold",
+        "test_the_control_switch_posts_the_same_request_as_before",
         "test_the_digest_is_escaped_in_the_rendered_page",
         # `_post_control` -> POST .../control -> collect(settings) after the
         # write, same read.
@@ -403,17 +405,28 @@ def test_parse_ts_returns_none_rather_than_raising(value):
 # --- collect(): degradation ----------------------------------------------
 
 
+UNMANAGED_CONTROL = {
+    "desired_state": "run",
+    "configured": False,
+    "observed_state": None,
+    "observed_at": None,
+}
+
+
 def _adapter(summaries, *, control=None, events=None, digest=None):
     adapter = AsyncMock()
     if isinstance(summaries, BaseException):
         adapter.list_project_summaries.side_effect = summaries
     else:
         adapter.list_project_summaries.return_value = summaries
+    # 既定はループにつながっている project (heartbeat あり)。未接続は表から
+    # 外れて折りたたみに名前だけ出るので、表の中身を見るテストは接続側で組む。
+    # 未接続を見たいテストは UNMANAGED_CONTROL を渡す。
     adapter.get_loop_control.return_value = control or {
         "desired_state": "run",
         "configured": False,
-        "observed_state": None,
-        "observed_at": None,
+        "observed_state": "run",
+        "observed_at": NOW.isoformat(),
     }
     adapter.list_events.return_value = events or {"items": []}
     # Explicit rather than left to AsyncMock's auto-attribute, so a test that
@@ -578,7 +591,7 @@ async def test_fragment_renders_the_state_and_the_elapsed_time():
 
     body = (await _get("/dashboard/_ops", adapter)).text
 
-    assert "停止疑い" in body
+    assert "動きなし" in body
     assert "2時間" in body
     assert "/ui/projects/spirrow-voxelworld/threads" in body
 
@@ -804,33 +817,96 @@ async def test_a_hanging_probe_is_capped():
     assert "確認不可" in response.text
 
 
-# --- phone layout ---------------------------------------------------------
-#
-# The stacked table renders each cell's label from `data-label`, so a
-# column's name lives twice. Drift is invisible in a browser: the desktop
-# table stays correct while the phone view labels values wrongly.
-
-_TH_RE = re.compile(r"<th(?:\s[^>]*)?>(.*?)</th>", re.DOTALL)
-_LABEL_RE = re.compile(r'<td[^>]*\bdata-label="([^"]*)"')
+# --- layout (再設計 ②) ------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_labels_match_headers():
+async def test_table_scrolls_sideways_on_a_narrow_screen():
+    """390px 幅では表をカードに積まず、枠ごと横にスクロールさせる (再設計 ②)。"""
     adapter = _adapter({"items": [_summary()], "total": 1})
 
     body = (await _get("/dashboard/_ops", adapter)).text
 
-    headers = [re.sub(r"\s+", " ", h).strip() for h in _TH_RE.findall(body)]
-    assert _LABEL_RE.findall(body) == headers
+    assert '<div class="table-wrap">' in body
+    assert "table-stack" not in body
 
 
 @pytest.mark.asyncio
-async def test_table_opts_into_stacking():
+async def test_count_cards_filter_by_the_row_status():
+    """件数カードの data-filter と行の data-status が同じ語彙であること
+    (static/js/ops.js がこの 2 つを突き合わせて絞り込む)。"""
     adapter = _adapter({"items": [_summary()], "total": 1})
 
     body = (await _get("/dashboard/_ops", adapter)).text
 
-    assert "table-stack" in body
+    filters = re.findall(r'data-filter="([^"]+)"', body)
+    assert filters == ["running", "stalled", "held", "unmanaged"]
+    assert 'data-status="running"' in body
+    assert "長いターンの途中でもこう見えます" in body
+    # 行ごとには出さない: 件数カードに 1 回だけ
+    assert body.count("長いターンの途中でもこう見えます") == 1
+
+
+@pytest.mark.asyncio
+async def test_unmanaged_projects_leave_the_table_for_the_fold():
+    adapter = _adapter(
+        {"items": [_summary(project="old-scratch")], "total": 1},
+        control=UNMANAGED_CONTROL,
+    )
+
+    context = await _collect(adapter)
+    body = (await _get("/dashboard/_ops", adapter)).text
+
+    assert context["rows"] == []
+    assert [r.project for r in context["unmanaged"]] == ["old-scratch"]
+    assert "ループにつながっていないプロジェクト 1 件" in body
+    assert "ops-control-btn" not in body
+    assert "いまループにつながっているプロジェクトはありません" in body
+
+
+@pytest.mark.asyncio
+async def test_table_puts_the_slowest_project_first():
+    """「動きが遅いものを上に」: 最後の動きからの経過が長い順。"""
+    summaries = {
+        "items": [
+            _summary(project="fresh", last_activity_at=None),
+            _summary(project="slow", last_activity_at=None),
+        ],
+        "total": 2,
+    }
+    adapter = _adapter(summaries)
+    controls = {
+        "fresh": NOW - timedelta(minutes=1),
+        "slow": NOW - timedelta(hours=5),
+    }
+
+    async def control_for(*, project):
+        return {
+            "desired_state": "run",
+            "configured": True,
+            "observed_state": "run",
+            "observed_at": controls[project].isoformat(),
+        }
+
+    adapter.get_loop_control.side_effect = control_for
+    context = await _collect(adapter)
+
+    assert [r.project for r in context["rows"]] == ["slow", "fresh"]
+
+
+@pytest.mark.asyncio
+async def test_the_control_switch_posts_the_same_request_as_before():
+    """3 択の見た目になっても、押したときの操作は今までと同じ
+    (POST /dashboard/_ops/{p}/control に state と #ops-actor の値)。"""
+    adapter = _adapter({"items": [_summary(project="p")], "total": 1})
+
+    body = (await _get("/dashboard/_ops", adapter)).text
+
+    for state in ("run", "supervised", "hold"):
+        assert "hx-vals='{\"state\": \"" + state + "\"}'" in body
+    assert body.count('hx-post="/dashboard/_ops/p/control"') == 3
+    assert body.count('hx-include="#ops-actor"') == 3
+    assert body.count('hx-target="#ops-table"') == 3
 
 
 # --- the digest sub-line --------------------------------------------------

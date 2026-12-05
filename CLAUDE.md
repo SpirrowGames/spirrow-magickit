@@ -655,6 +655,21 @@ gate 数・最終メッセージ時刻) / `GET /v1/projects/{p}/control` (`desir
 HOLD / RESUME ボタンは Conclair の `PUT /control` をそのまま叩く。`actor` は `conclair.author` の
 localStorage を共有する — proxy 越しで同一 origin だから。記録であって認証ではない点も同じ。
 
+**再設計 ② (2026-12) の並べ方** — データの取り方は変えていない:
+
+- 表に出すのは**ループにつながっているもの**だけ (`ProjectOps.status != unmanaged`)。未接続は
+  下の折りたたみに名前だけ ∴ **未接続の project のループ制御はこのページに無い** (Conclair `/ui` の
+  ウィジェットで操作する)
+- 表の並びは「最後の動きから長い順」(`_slowest_first_key`)。`_sort_key` (重い順) はそのまま残し、
+  同じ経過のときの順に効く。`MAX_ROWS` は接続側にだけ掛かる
+- 件数カードの絞り込みと操作者のセレクトは `static/js/ops.js` (ページ側の状態 ∴ 20 秒の
+  差し替えをまたいで保たれる)。操作者の `<select id="ops-actor" name="actor">` を切り替えが
+  `hx-include` で拾う — 送る request は以前と同じ
+- バッジの言い方 (動きなし / HOLD …) はテンプレート側の表示だけ。`STATUS_LABELS` (停止ページも使う) は変えていない
+- 表は 390px でカードに積まず `.table-wrap` ごと横にスクロールする。枠の中の表には狭い幅用の
+  `.table:not(.table-stack)` (表自身をスクロール箱にする) を当てない — 当てると 2 重スクロールになる。
+  `.table-wrap` は `position: relative` を持つ (中の `visually-hidden` が枠の外へ出てページを広げるため)
+
 backend ヘルス帯は別 fragment・別 poll (60s)。`PROBE_TIMEOUT` (10s) で頭打ちにしてある:
 adapter 側の timeout は実作業向けに 240〜360s あり、それを継ぐと自分の poll 間隔より長生きする。
 **Lexora の `/health` は断続的に 20〜40s ブロックする** — 原因は Lexora の

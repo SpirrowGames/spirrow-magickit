@@ -150,6 +150,7 @@ def test_the_page_says_which_door_an_approval_came_through(client, state_root):
     questions, and the page answers both or neither."""
     store = records.DeployStore(state_root)
     request = store.create(target="spirrow-conclair", requested_by="loop", reason="r")
+    request.status = records.STATUS_APPROVED
     request.approved_by = "Takahito"
     request.approved_via = "host-cli"
     store.save(request)
@@ -350,3 +351,85 @@ def test_the_form_cannot_smuggle_a_ref_override(client, pending, state_root, app
     stored = records.DeployStore(state_root).load(pending.request_id)
     assert stored.override_ref is None
     assert stored.override_allows_migration is False
+
+
+# --- 再設計 ② の並べ方 -------------------------------------------------------
+
+
+def test_no_pending_request_says_so_in_words(client):
+    body = client.get("/dashboard/deploys").text
+
+    assert "いま承認を待っている要求はありません" in body
+
+
+def test_a_pending_request_sits_above_the_history(client, pending):
+    body = client.get("/dashboard/deploys").text
+
+    assert "いま承認を待っている要求はありません" not in body
+    # やること の承認カードはこの id を名指して飛んでくる
+    assert f'id="deploy-{pending.request_id}"' in body
+    assert body.index(f'id="deploy-{pending.request_id}"') < body.index("deploy できる対象")
+
+
+def test_the_target_card_shows_the_last_deployed_commit(client, state_root):
+    store = records.DeployStore(state_root)
+    request = store.create(target="spirrow-conclair", requested_by="loop", reason="r")
+    request.status = records.STATUS_SUCCEEDED
+    request.finished_at = "2026-12-05T05:03:00Z"
+    request.result = {"deployed_sha": "abcdef1234567890", "service_state": records.SERVICE_UP_NEW}
+    store.save(request)
+
+    body = client.get("/dashboard/deploys").text
+
+    card = body[body.index('<span class="target-name">spirrow-conclair</span>'):]
+    end = card.find('<div class="target-card">')
+    card = card if end == -1 else card[:end]
+    assert ">abcdef1<" in card
+    assert "12/05 14:03" in card  # 日本時間
+
+
+def test_history_shows_japan_time_and_a_short_sha(client, state_root):
+    store = records.DeployStore(state_root)
+    request = store.create(target="spirrow-lexora", requested_by="loop", reason="r")
+    request.created_at = "2026-12-04T23:30:00Z"
+    request.status = records.STATUS_FAILED
+    request.result = {"deployed_sha": "1234567abcdef", "error": "boom"}
+    store.save(request)
+
+    body = client.get("/dashboard/deploys").text
+
+    assert "12/05 08:30" in body
+    assert ">1234567<" in body
+    assert "失敗" in body and "dot-bad" in body
+
+
+def test_long_request_text_is_shortened_with_the_full_text_in_a_tooltip(client, state_root):
+    store = records.DeployStore(state_root)
+    reason = "とても長い理由 " * 20
+    request = store.create(target="spirrow-lexora", requested_by="Bohr", reason=reason)
+    request.status = records.STATUS_SUCCEEDED
+    store.save(request)
+
+    body = client.get("/dashboard/deploys").text
+
+    assert 'class="trunc" title="Bohr — ' + reason + '"' in body
+
+
+def test_history_scrolls_sideways_on_a_narrow_screen(client, state_root):
+    store = records.DeployStore(state_root)
+    request = store.create(target="spirrow-lexora", requested_by="loop", reason="r")
+    request.status = records.STATUS_SUCCEEDED
+    store.save(request)
+
+    body = client.get("/dashboard/deploys").text
+
+    assert '<div class="table-wrap">' in body
+    assert "table-stack" not in body
+
+
+def test_the_approver_chip_names_the_tailnet_login(client, approvers):
+    approvers(APPROVER)
+
+    body = client.get("/dashboard/deploys", headers=_approver_headers()).text
+
+    assert f"承認者 {APPROVER}（tailnet）" in body

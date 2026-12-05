@@ -1,16 +1,15 @@
 {#
-  Backend health strip. Three states, not two: `None` means the probe
-  itself failed, which is not the same claim as "the service answered and
-  said it was unhealthy" -- and on a page whose job is to explain why
-  nothing is moving, the difference is the difference between "restart
-  the service" and "the check is broken".
+  サービスの状態を丸印のチップで横に並べる。3 状態: None は「確認そのものが
+  失敗した」で、「答えた上で不調と言った」とは別の主張 —— 前者なら確認を、
+  後者ならサービスを直す。
 #}
-<div class="ops-health-strip">
-    <span class="muted">backend:</span>
+<ul class="health-chips">
     {% for name, ok in services.items() %}
-    <span class="ops-health-item ops-health-{{ 'up' if ok is true else ('down' if ok is false else 'unknown') }}">
-        {{ name }}
-        {% if ok is true %}up{% elif ok is false %}down{% else %}確認不可{% endif %}
-    </span>
+    {% set state = 'up' if ok is true else ('down' if ok is false else 'unknown') %}
+    <li class="health-chip ops-health-{{ state }}">
+        <span class="status-dot {% if state == 'up' %}dot-ok{% elif state == 'down' %}dot-bad{% else %}dot-unknown{% endif %}" aria-hidden="true"></span>
+        <span class="health-name">{{ name }}</span>
+        <span class="health-state">{% if ok is true %}正常{% elif ok is false %}停止 (down){% else %}確認不可{% endif %}</span>
+    </li>
     {% endfor %}
-</div>
+</ul>

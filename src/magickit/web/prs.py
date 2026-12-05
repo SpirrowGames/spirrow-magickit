@@ -475,6 +475,10 @@ def merge_reasons(
     return reasons
 
 
+#: 「止まっている」の表で注意の色にする日数 (最終更新からの経過)。表示だけの区切り。
+LONG_STALE_DAYS = 7
+
+
 def build_context(
     overview: Overview | None,
     failure_notices: list[str],
@@ -490,6 +494,7 @@ def build_context(
         "excluded": excluded,
         "stale_hours": settings.prs_stale_hours,
         "stale_label": _hours_label(settings.prs_stale_hours),
+        "long_stale_days": LONG_STALE_DAYS,
         # The protected bases as configured (GITHUB_PROTECTED_BASE_BRANCHES),
         # so the loop-merge heading names the real set instead of assuming
         # the default ``main``.
