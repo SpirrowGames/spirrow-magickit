@@ -600,6 +600,10 @@ async def test_the_detail_has_a_back_link_shown_only_when_stacked(
 def test_a_row_click_scrolls_to_the_detail_only_when_stacked():
     js = (STATIC / "js" / "inbox.js").read_text(encoding="utf-8")
     assert 'var STACKED = "(max-width: 768px)";' in js
+    # 宣言は IIFE の先頭に 1 組だけ (#140 で change / focusout の中にも
+    # 複製が紛れ込んでいた)。
+    for decl in ("var STACKED", "var scrollToDetail", "function stacked(", "function scrollTo("):
+        assert js.count(decl) == 1, decl
     assert "scrollToDetail = stacked();" in js  # 行を押したときだけ立てる
     after = js[js.index('if (target.id === "inbox-detail")'):]
     assert "if (scrollToDetail)" in after.split("return;")[0]
