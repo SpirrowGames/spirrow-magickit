@@ -49,16 +49,19 @@ def _dotenv_names(tmp: Path, text: str) -> set[str]:
 
 def test_the_files_exercise_the_disagreements():
     # A corpus the readers agree on would prove nothing about the boundary.
-    differ = sum(
-        set(envfile.dotenv_scan(t).keys) != set(envfile.systemd_scan(t).keys) for t in FILES
-    )
+    differ = sum(envfile.dotenv_scan(t).sets != envfile.systemd_scan(t).sets for t in FILES)
     assert differ >= len(FILES) // 2
+    # ... and a name undone by a later bare NAME line (msg-1986).
+    undone = sum(
+        bool(set(envfile.dotenv_scan(t).keys) - envfile.dotenv_scan(t).sets) for t in FILES
+    )
+    assert undone >= 20
 
 
 def test_the_dotenv_port_matches_python_dotenv(tmp_path):
-    for text in FILES + MORE:
+    for text in FILES + MORE + ["ZQ_A=1\nZQ_A\n", "ZQ_A=1\nZQ_A\nZQ_A=2\n"]:
         port = envfile.dotenv_scan(text)
-        assert set(port.keys) == _dotenv_names(tmp_path, text), repr(text)
+        assert port.sets == _dotenv_names(tmp_path, text), repr(text)
         # Order and repeats too, which the dict above cannot show.
         normalised = text.replace("\r\n", "\n").replace("\r", "\n")
         bindings = parse_stream(io.StringIO(normalised))
@@ -69,7 +72,7 @@ def test_the_systemd_port_matches_the_record():
     record = corpus.read_record()
     assert len(record) == len(FILES) == corpus.COUNT
     for text, names in zip(FILES, record, strict=True):
-        assert sorted(set(envfile.systemd_scan(text).keys)) == names, repr(text)
+        assert sorted(envfile.systemd_scan(text).sets) == names, repr(text)
 
 
 def test_env_keys_returns_exactly_the_names_both_real_readers_set(tmp_path):
@@ -80,6 +83,19 @@ def test_env_keys_returns_exactly_the_names_both_real_readers_set(tmp_path):
         keys = probes.parse_env_keys(text.encode(), omitted)["keys"]
         agreed = _dotenv_names(tmp_path, text) & set(systemd)
         assert keys == sorted(k for k in agreed if fields.env_key(k)), repr(text)
+
+
+def test_a_bare_name_undoes_an_earlier_assignment_for_dotenv_only():
+    # msg-1986, measured 2026-12-05: python-dotenv gives a later bare NAME
+    # None (pydantic-settings: not set); systemd ignores the bare line.
+    text = "ZQ_A=1\nZQ_A\nZQ_B=1\nZQ_B\nZQ_B=2\nZQ_C=1\nZQ_C # c\n"
+    assert envfile.dotenv_scan(text).sets == {"ZQ_B"}
+    assert envfile.systemd_scan(text).sets == {"ZQ_A", "ZQ_B", "ZQ_C"}
+    omitted: Counter[str] = Counter()
+    result = probes.parse_env_keys(text.encode(), omitted)
+    assert result["keys"] == ["ZQ_B"]
+    assert result["duplicate_keys"] == 1
+    assert omitted["env_keys.one_reader_only"] == 2
 
 
 def test_a_nul_byte_makes_systemd_refuse_the_file():

@@ -47,14 +47,20 @@ class Scan:
     """One reader's view of a file.
 
     Attributes:
-        keys: the keys this reader would set, in file order (duplicates
-            kept). Used to check the port against the real reader.
+        sets: the names this reader ends up setting. For python-dotenv a
+            later bare ``NAME`` line (no ``=``) undoes an earlier
+            assignment: ``dotenv_values`` gives it ``None`` and
+            pydantic-settings reads ``None`` as not set (PR-gate #143
+            msg-1986; measured 2026-12-05). systemd ignores such a line.
+        keys: the assignments, in file order (repeats kept), for counting
+            duplicates and for checking the order against the real reader.
         key_lines: indexes (into :func:`line_starts`) of the lines those
-            keys were set from.
+            assignments start on.
         inside: indexes of the lines that start inside a value.
         unterminated: a quoted value was never closed.
     """
 
+    sets: set[str] = field(default_factory=set)
     keys: list[str] = field(default_factory=list)
     key_lines: set[int] = field(default_factory=set)
     inside: set[int] = field(default_factory=set)
@@ -142,6 +148,9 @@ def dotenv_scan(text: str) -> Scan:
             if key is not None and assigned:
                 out.keys.append(key)
                 out.key_lines.add(key_line)
+                out.sets.add(key)
+            elif key is not None:
+                out.sets.discard(key)  # a bare NAME: dotenv_values gives it None
         except _NoMatchError:
             pos = _de_match(_DE_REST, text, pos).end()
     return out
@@ -251,4 +260,5 @@ def systemd_scan(text: str) -> Scan:
     if state in (_PRE_VALUE, _VALUE, _VALUE_ESCAPE) or state in _SD_QUOTED:
         push()  # end of file ends the last assignment too
     out.unterminated = state in _SD_QUOTED
+    out.sets = set(out.keys)
     return out

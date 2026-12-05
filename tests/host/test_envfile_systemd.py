@@ -28,4 +28,4 @@ def test_systemd_sets_what_was_recorded(tmp_path):
         path.write_text(text, encoding="utf-8", newline="")
         live = corpus.systemd_names(path)
         assert live == names, repr(text)
-        assert sorted(set(envfile.systemd_scan(text).keys)) == live, repr(text)
+        assert sorted(envfile.systemd_scan(text).sets) == live, repr(text)

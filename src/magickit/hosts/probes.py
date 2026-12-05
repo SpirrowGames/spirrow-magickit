@@ -580,7 +580,7 @@ def parse_env_keys(data: bytes, omitted: Counter[str]) -> dict[str, Any]:
         }
     dotenv = envfile.dotenv_scan(text)
     systemd = envfile.systemd_scan(text)
-    both = set(dotenv.keys) & set(systemd.keys)
+    both = dotenv.sets & systemd.sets
     keys = sorted(k for k in both if fields.env_key(k) is not None)
     inside = dotenv.inside | systemd.inside
     taken = dotenv.key_lines | systemd.key_lines
@@ -590,7 +590,7 @@ def parse_env_keys(data: bytes, omitted: Counter[str]) -> dict[str, Any]:
         if i not in inside and i not in taken and line.strip()[:1] not in ("", "#", ";")
     )
     counts = {
-        "env_keys.one_reader_only": len(set(dotenv.keys) ^ set(systemd.keys)),
+        "env_keys.one_reader_only": len(dotenv.sets ^ systemd.sets),
         "env_keys.invalid_name": len(both) - len(keys),
         "env_keys.non_key_line": non_key,
     }

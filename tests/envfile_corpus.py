@@ -2,9 +2,10 @@
 
 ``generate()`` builds small env files out of the pieces the readers disagree
 on: quotes, backslashes before quotes and line ends, ``export``, quoted keys,
-comments, ``\\r``. The same seed gives the same files on every Python
-(``random.Random`` with ``random`` / ``randrange`` / ``choice`` is stable),
-so systemd's answers can be recorded once on the host and checked in CI:
+comments, ``\\r``, a name set and then unset or set again. The same seed
+gives the same files on every Python (``random.Random`` with ``random`` /
+``randrange`` / ``choice`` is stable), so systemd's answers can be recorded
+once on the host and checked in CI:
 
 - python-dotenv is checked live (``tests/unit/test_host_envfile.py``);
 - systemd is checked against ``RECORD`` in the unit tests, and live on the
@@ -70,7 +71,26 @@ _BITS = (
     "\r",
     "$X",
 )
-_OTHER = ("", "# note", "# note \\", "; note", "just text", "'", '"', "=x", "  ", "ZQ{n}")
+_OTHER = (
+    "",
+    "# note",
+    "# note \\",
+    "; note",
+    "just text",
+    "'",
+    '"',
+    "=x",
+    "  ",
+    "ZQ{n}",
+    "ZQ{n}",
+    "ZQ{n}",
+    "export ZQ{n}",
+    "'ZQ{n}'",
+    "ZQ{n} # c",
+    "ZQ{n}=v",
+    "ZQ{n}=",
+    "export ZQ{n}=v",
+)
 _TAILS = ("", "", "", " # c", " junk", "'", '"')
 _BREAKS = ("\n",) * 6 + ("\r\n", "\r")
 
@@ -80,19 +100,28 @@ def generate(count: int = COUNT, *, seed: int = SEED) -> list[str]:
     rng = random.Random(seed)
     files = []
     for _ in range(count):
-        names = iter(range(1, 1000))
+        used: list[int] = []
+
+        def name(reuse: float) -> int:
+            # Reuse names: a later line can undo or repeat an earlier one
+            # (msg-1986: a bare NAME after NAME=1).
+            if used and rng.random() < reuse:
+                return rng.choice(used)
+            used.append(len(used) + 1)
+            return used[-1]
+
         lines = []
-        for _ in range(rng.randrange(1, 6)):
-            if rng.random() < 0.3:
-                line = rng.choice(_OTHER).format(n=next(names))
+        for _ in range(rng.randrange(1, 9)):
+            if rng.random() < 0.4:
+                line = rng.choice(_OTHER).format(n=name(0.9))
             else:
                 quote = rng.choice(("", "", "'", '"'))
                 bits = "".join(
-                    rng.choice(_BITS).format(n=next(names)) for _ in range(rng.randrange(0, 4))
+                    rng.choice(_BITS).format(n=name(0.3)) for _ in range(rng.randrange(0, 4))
                 )
                 close = quote if rng.random() < 0.7 else ""
                 line = (
-                    rng.choice(_KEY_FORMS).format(n=next(names))
+                    rng.choice(_KEY_FORMS).format(n=name(0.4))
                     + rng.choice(_SEPARATORS)
                     + quote
                     + bits
