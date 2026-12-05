@@ -345,6 +345,12 @@ async def test_env_keys_returns_names_only():
             ["SAFE", "TOKEN"],
             "PRIVATE_ACCOUNT_CODE",
         ),
+        # msg-1983: three backslashes. Still an escaped quote for python-dotenv.
+        (
+            b"TOKEN='a\\\\\\'\nHIDDEN_THREE=x\n'\nSAFE=1\n",
+            ["SAFE", "TOKEN"],
+            "HIDDEN_THREE",
+        ),
         # The other way round: systemd keeps B's quote open over SECRET's
         # line. python-dotenv closes A's quote at B's and then gives up on
         # that statement, so it sets neither A nor B, but does set SECRET.
