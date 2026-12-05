@@ -91,7 +91,7 @@ host_probe(host, probe, target, params)    固定のプローブを 1 つ。承�
 |---|---|---|
 | 全プローブ | 30 回/分・300 回/時（プロセスごと） | 暴走した呼び出し元を CPU 1 コアのごく一部に抑える |
 | `journal_summary` | 上に加えて 6 回/分・60 回/時 | 一番重い。2 万件の走査で 1 秒前後（実測） |
-| `health` | 12 回/分 | lexora の `/health` は 20〜30 秒止まることがある |
+| `health` | 12 回/分。1 回は要求全体で 30 秒 | lexora の `/health` は 20〜30 秒止まることがある。httpx の timeout は読み取り 1 回ごとなので、ヘッダを少しずつ送られると延びる。全体を `asyncio.wait_for` で切り、超えたら `DeadlineExceeded`（PR gate #143 Obj-1-3） |
 | 同時実行 | 2 | |
 | `journal_summary` の走査 | 1 unit あたり新しい順に 20,000 件、20 秒 | 一番多い unit で約 30,000 件 / 52 時間（実測）。超えたら `partial: true` |
 | 期間 | 最大 72 時間 | journal は 4G 上限で約 52 時間しか残っていない（実測） |
@@ -119,6 +119,7 @@ host_probe(host, probe, target, params)    固定のプローブを 1 つ。承�
 - **M5**（env ファイルの消費者の突き合わせ）: conclair の `.env` は systemd の `EnvironmentFile=` と、アプリの
   pydantic-settings `env_file` の **2 つのパーサ**が読む（実測）。キーを変更可能にする前に、
   msg-1759 Obj-1-2 の型で両方が同じ値を得ることを確かめる。registry の `EnvFile.consumers` に記録済み。
+  **読み取り側（`env_keys`）は対応済み**（PR gate #143 Obj-1-1、実測 2026-12-05）：単一引用符の中の `\'` を、python-dotenv はエスケープとして読み、systemd 255 は読まない。そのため、片方がキーと読む行を、もう片方は値の一部と読むことがある。`env_keys` は両方の読み方で走査し、どちらでもキーになる名前だけを返す。食い違った行は `omitted` の `env_keys.ambiguous_line` に数える。
 - **M6**（restart 対象が system unit か）: 登録した 5 つはすべて system unit。restart には deploy runner と
   同じ sudo の経路が要る（手順 3 で実測）。
 - 登録した env ファイルは今のところ conclair の 1 つだけ。lexora の環境は `/etc` の `EnvironmentFile`

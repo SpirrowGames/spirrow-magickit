@@ -1322,11 +1322,11 @@ service_health()
 |---|---|---|---|
 | `unit_state` | 要 | — | `systemctl show` の固定プロパティ（ActiveState / SubState / MainPID / NRestarts / 終了コード / 時刻 / メモリ / CPU / tasks） |
 | `journal_summary` | 要 | `since_minutes` (1〜4320, 既定 60), `limit` (0〜200, 既定 50) | priority 別・時間別の件数と、新しい順の `{ts, priority, pid, message_id, exit_status}` |
-| `env_keys` | 要 | `file`（登録名） | キー名・重複数・継続行数。値は伏せ字でもハッシュでも返さない |
+| `env_keys` | 要 | `file`（登録名） | キー名・重複数・継続行数。値は伏せ字でもハッシュでも返さない。キー名は、登録ファイルの読み手（systemd と python-dotenv）の両方でキーになるものだけ |
 | `deployed_sha` | 要（deploy 対象のみ） | — | live tree の commit と live の slot（a / b） |
-| `health` | 要 | — | loopback の health URL のステータスコード（ステータス行だけ読む） |
-| `listening` | 要 | — | 登録ポートが LISTEN かどうか |
-| `resources` | 不要 | — | メモリ・load average・登録ファイルシステムの空き・GPU |
+| `health` | 要 | — | loopback の health URL のステータスコード（ステータス行だけ読む）。要求全体で 30 秒、超えたら `error: "DeadlineExceeded"` |
+| `listening` | 要 | — | 登録ポートが LISTEN かどうか。socket の表が読めず決められないときは `null` |
+| `resources` | 不要 | — | メモリ・load average・登録ファイルシステムの空き（論理名で。パスは出さない）・GPU |
 
 ```python
 host_task_targets()

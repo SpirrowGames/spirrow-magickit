@@ -155,6 +155,7 @@ _HTTP_ERRORS = frozenset(
         "PoolTimeout",
         "RemoteProtocolError",
         "ReadError",
+        "DeadlineExceeded",  # the whole request overran HEALTH_TIMEOUT_S
     }
 )
 
@@ -224,13 +225,24 @@ class HostIO:
         return await asyncio.to_thread(os.statvfs, path)
 
     async def http_status(self, url: str, *, timeout_s: float) -> tuple[int | None, str | None]:
-        """Status code of ``url`` (headers only), or the exception's class name."""
+        """Status code of ``url`` (headers only), or the exception's class name.
+
+        ``timeout_s`` bounds the whole request, not each network wait
+        (PR-gate #143 Obj-1-3): httpx's timeout applies per read, so a
+        service trickling header bytes would otherwise hold a probe slot
+        for as long as it liked. Overrunning it is ``DeadlineExceeded``.
+        """
         import httpx
 
-        try:
+        async def _status() -> tuple[int | None, str | None]:
             async with httpx.AsyncClient(trust_env=False, follow_redirects=False) as client:
                 async with client.stream("GET", url, timeout=timeout_s) as response:
                     return response.status_code, None
+
+        try:
+            return await asyncio.wait_for(_status(), timeout=timeout_s)
+        except TimeoutError:
+            return None, "DeadlineExceeded"
         except httpx.HTTPError as exc:
             return None, type(exc).__name__
 
@@ -544,30 +556,29 @@ async def _journal_summary(ctx: ProbeContext) -> dict[str, Any]:
 _ASSIGN_RE = re.compile(r"^(?:export\s+)?([^=\s]+)\s*=(.*)$")
 
 
-def parse_env_keys(data: bytes, omitted: Counter[str]) -> dict[str, Any]:
-    """Key names of an env file. Values are split off and dropped unread.
+@dataclass
+class _EnvScan:
+    keys: list[str] = field(default_factory=list)
+    duplicates: int = 0
+    non_key: int = 0
+    continuation: int = 0
+    unterminated: bool = False
 
-    Quoted values that continue over lines, and backslash continuations,
-    are skipped as continuations: otherwise a ``foo=bar`` inside a
-    multi-line value would come back as a key name -- that is, part of a
-    value would come back.
-    """
-    text = data.decode("utf-8", "replace")
-    keys: list[str] = []
+
+def _scan_env(text: str, *, single_quote_escapes: bool) -> _EnvScan:
+    """One reading of an env file: which lines start an assignment, and of what key."""
+    out = _EnvScan()
     seen: set[str] = set()
-    duplicates = 0
-    non_key = 0
-    continuation = 0
     open_quote: str | None = None
     backslash = False
     for line in text.splitlines():
         if open_quote is not None:
-            continuation += 1
-            if _closes(line, open_quote):
+            out.continuation += 1
+            if _closes(line, open_quote, single_quote_escapes=single_quote_escapes):
                 open_quote = None
             continue
         if backslash:
-            continuation += 1
+            out.continuation += 1
             backslash = line.endswith("\\")
             continue
         stripped = line.strip()
@@ -575,39 +586,75 @@ def parse_env_keys(data: bytes, omitted: Counter[str]) -> dict[str, Any]:
             continue
         m = _ASSIGN_RE.match(stripped)
         if not m:
-            non_key += 1
+            out.non_key += 1
             continue
         key = fields.env_key(m.group(1))
         value = m.group(2).lstrip()
-        if value[:1] in ("'", '"') and not _closes(value[1:], value[0]):
+        if value[:1] in ("'", '"') and not _closes(
+            value[1:], value[0], single_quote_escapes=single_quote_escapes
+        ):
             open_quote = value[0]
         elif value.endswith("\\"):
             backslash = True
         if key is None:
-            non_key += 1
+            out.non_key += 1
             continue
         if key in seen:
-            duplicates += 1
+            out.duplicates += 1
             continue
         seen.add(key)
-        keys.append(key)
+        out.keys.append(key)
+    out.unterminated = open_quote is not None
+    return out
+
+
+def parse_env_keys(data: bytes, omitted: Counter[str]) -> dict[str, Any]:
+    """Key names of an env file. Values are split off and dropped unread.
+
+    Quoted values that continue over lines, and backslash continuations,
+    are skipped as continuations: otherwise a ``foo=bar`` inside a
+    multi-line value would come back as a key name -- that is, part of a
+    value would come back.
+
+    Where a line is a key or part of a value depends on who reads the file,
+    and the readers of a registered file disagree (PR-gate #143 Obj-1-1,
+    measured 2026-12-05): python-dotenv (pydantic-settings) treats ``\\'``
+    inside single quotes as an escaped quote, systemd's ``EnvironmentFile=``
+    (255) does not. Each makes a line the other reads as a key into part of a
+    value. So the file is read both ways, and only names that are keys in
+    *both* readings come back; lines the readings disagree on are counted in
+    ``omitted`` as ``env_keys.ambiguous_line``.
+    """
+    text = data.decode("utf-8", "replace")
+    dotenv = _scan_env(text, single_quote_escapes=True)
+    systemd = _scan_env(text, single_quote_escapes=False)
+    agreed = set(dotenv.keys) & set(systemd.keys)
+    ambiguous = len(set(dotenv.keys) ^ set(systemd.keys))
+    non_key = max(dotenv.non_key, systemd.non_key)
     if non_key:
         omitted["env_keys.non_key_line"] += non_key
+    if ambiguous:
+        omitted["env_keys.ambiguous_line"] += ambiguous
     return {
-        "keys": sorted(keys),
-        "duplicate_keys": duplicates,
-        "continuation_lines": continuation,
-        "unterminated_quote": open_quote is not None,
+        "keys": sorted(agreed),
+        "duplicate_keys": max(dotenv.duplicates, systemd.duplicates),
+        "continuation_lines": max(dotenv.continuation, systemd.continuation),
+        "unterminated_quote": dotenv.unterminated or systemd.unterminated,
     }
 
 
-def _closes(text: str, quote: str) -> bool:
-    """Does ``text`` contain an unescaped ``quote``?"""
+def _closes(text: str, quote: str, *, single_quote_escapes: bool) -> bool:
+    """Does ``text`` contain the quote that closes a value opened with ``quote``?
+
+    A backslash escapes the next character inside double quotes for every
+    reader, and inside single quotes only when ``single_quote_escapes``.
+    """
+    escapes = quote == '"' or single_quote_escapes
     escaped = False
     for ch in text:
         if escaped:
             escaped = False
-        elif ch == "\\" and quote == '"':
+        elif ch == "\\" and escapes:
             escaped = True
         elif ch == quote:
             return True
@@ -688,12 +735,23 @@ def parse_listening_ports(text: str) -> set[int]:
 async def _listening(ctx: ProbeContext) -> dict[str, Any]:
     assert ctx.target is not None
     listening: set[int] = set()
+    complete = True
     for name in ("net/tcp", "net/tcp6"):
         try:
             listening |= parse_listening_ports(await ctx.io.read_proc(name))
         except OSError:
             ctx.omitted[f"listening.{name}"] += 1
-    return {"ports": [{"port": p, "listening": p in listening} for p in ctx.target.ports]}
+            complete = False
+    # A port found in a table that was read is listening. A port not found
+    # is "not listening" only if every table was read; otherwise it may be
+    # in the one that was not, and the answer is unknown (PR-gate #143
+    # Obj-1-2) -- a definite "no" there would be made up.
+    return {
+        "ports": [
+            {"port": p, "listening": True if p in listening else (False if complete else None)}
+            for p in ctx.target.ports
+        ]
+    }
 
 
 def parse_meminfo(text: str) -> dict[str, int | None]:
@@ -744,12 +802,14 @@ async def _resources(ctx: ProbeContext) -> dict[str, Any]:
         out["loadavg"] = None
         ctx.omitted["resources.loadavg"] += 1
     disks = []
-    for path in ctx.host.disk_paths:
+    # Logical names, not mount points: no paths in probe output (PR-gate
+    # #143 Obj-1-4).
+    for disk_name, path in ctx.host.disks.items():
         try:
             st = await ctx.io.statvfs(path)
             disks.append(
                 {
-                    "path": path,
+                    "name": disk_name,
                     "total_bytes": st.f_blocks * st.f_frsize,
                     "available_bytes": st.f_bavail * st.f_frsize,
                 }

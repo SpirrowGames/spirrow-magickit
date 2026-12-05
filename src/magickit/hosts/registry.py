@@ -140,14 +140,15 @@ class Host:
             work from magickit; no new inbound path), which v1 does not
             implement.
         targets: by name.
-        disk_paths: filesystems the ``resources`` probe reports on.
+        disks: filesystems the ``resources`` probe reports on, by logical
+            name. The probe returns the name, never the mount point.
     """
 
     name: str
     kind: str
     executor: str
     targets: Mapping[str, HostTarget]
-    disk_paths: tuple[str, ...] = ("/",)
+    disks: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({"root": "/"}))
 
 
 def _from_deploy(name: str, **extra: object) -> HostTarget:
@@ -211,7 +212,7 @@ _HOSTS: dict[str, Host] = {
         kind="linux-systemd",
         executor="local",
         targets=MappingProxyType(_SERVICES_TARGETS),
-        disk_paths=("/",),
+        disks=MappingProxyType({"root": "/"}),
     ),
 }
 
@@ -273,7 +274,11 @@ def validate_host(host: Host) -> None:
             if fname != env.name or not _NAME_RE.fullmatch(fname):
                 raise HostRegistryError(f"target {name}: file {fname!r} is mis-keyed")
             _check_path(env.path)
-    for disk in host.disk_paths:
+    for disk_name, disk in host.disks.items():
+        if not _NAME_RE.fullmatch(disk_name):
+            raise HostRegistryError(
+                f"host {host.name}: disk name {disk_name!r} is not a logical name"
+            )
         _check_path(PurePosixPath(disk))
 
 

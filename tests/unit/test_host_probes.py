@@ -322,6 +322,33 @@ async def test_env_keys_returns_names_only():
     assert "SMUGGLED" not in json.dumps(r) and "NOT_A_KEY" not in json.dumps(r)
 
 
+@pytest.mark.parametrize(
+    "data,keys,hidden",
+    [
+        # python-dotenv reads \' as an escaped quote, so the middle line is part
+        # of TOKEN's value; systemd (255) closes the quote there instead.
+        (
+            b"TOKEN='first\\'part\nPRIVATE_FRAGMENT=value\nlast'\nAFTER=1\n",
+            ["AFTER", "TOKEN"],
+            "PRIVATE_FRAGMENT",
+        ),
+        # The other way round: systemd keeps B's quote open over SECRET's
+        # line, while python-dotenv's still-open A quote is closed by B's.
+        (b"A='x\\'\nB='abc\nSECRET=v\nend'\nZ=1\n", ["A", "Z"], "SECRET"),
+    ],
+)
+async def test_env_keys_returns_only_names_both_readers_see_as_keys(data, keys, hidden):
+    # PR-gate #143 Obj-1-1. Each line marked `hidden` is part of a value for
+    # one of the registered file's readers (measured 2026-12-05 with
+    # python-dotenv and systemd 255's EnvironmentFile=), so it must not come
+    # back as a key name.
+    r = await probe(FakeIO(env=data), "env_keys", target="spirrow-conclair", params={"file": "env"})
+    assert r["ok"], r
+    assert r["result"]["keys"] == keys
+    assert hidden not in json.dumps(r)
+    assert r["omitted"]["env_keys.ambiguous_line"] >= 1
+
+
 async def test_env_keys_needs_a_registered_file():
     r = await probe(FakeIO(), "env_keys", target="spirrow-conclair")
     assert r["error_type"] == "invalid_param"
@@ -399,6 +426,61 @@ async def test_listening_reports_registered_ports_only():
     assert r["result"] == {"ports": [{"port": 8110, "listening": True}]}
 
 
+@pytest.mark.parametrize("broken", ["net/tcp", "net/tcp6"])
+async def test_listening_is_unknown_when_a_socket_table_cannot_be_read(broken):
+    # PR-gate #143 Obj-1-2: a port missing from the tables that *were* read
+    # used to come back as listening=false.
+    class Unreadable(FakeIO):
+        async def read_proc(self, name):
+            if name == broken:
+                raise PermissionError(13, "denied")
+            return await super().read_proc(name)
+
+    io = Unreadable()
+    r = await probe(io, "listening", target="spirrow-lexora")  # 8110 = 0x1FAE
+    assert r["result"] == {"ports": [{"port": 8110, "listening": None}]}
+    assert r["omitted"][f"listening.{broken}"] == 1
+    if broken == "net/tcp6":  # a positive from the table that was read stands
+        io.proc["net/tcp"] = io.proc["net/tcp"].replace("1FBB", "1FAE")
+        r = await probe(io, "listening", target="spirrow-lexora")
+        assert r["result"] == {"ports": [{"port": 8110, "listening": True}]}
+
+
+async def test_health_has_an_overall_deadline():
+    # PR-gate #143 Obj-1-3: httpx's timeout is per read, so a server that
+    # trickles header bytes faster than that never times out. Real HostIO,
+    # real socket.
+    import asyncio
+    import time
+
+    async def trickle(reader, writer):
+        await reader.readuntil(b"\r\n\r\n")
+        writer.write(b"HTTP/1.1 200 OK\r\n")
+        try:
+            for i in range(100):
+                writer.write(f"X-Slow-{i}: x\r\n".encode())
+                await writer.drain()
+                await asyncio.sleep(0.1)
+        except (ConnectionError, asyncio.CancelledError):
+            pass
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(trickle, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    try:
+        started = time.monotonic()
+        status, error = await probes.HostIO().http_status(
+            f"http://127.0.0.1:{port}/health", timeout_s=0.5
+        )
+        elapsed = time.monotonic() - started
+    finally:
+        server.close()
+    assert (status, error) == (None, "DeadlineExceeded")
+    assert elapsed < 3  # the trickle alone would run for 10 s
+    assert "DeadlineExceeded" in probes._HTTP_ERRORS  # reported as is, not as "HTTPError"
+
+
 async def test_resources_is_host_wide():
     io = FakeIO()
     r = await probe(io, "resources", target="")
@@ -406,7 +488,9 @@ async def test_resources_is_host_wide():
     res = r["result"]
     assert res["memory_bytes"]["MemTotal"] == 1000 * 1024
     assert res["loadavg"] == [0.09, 0.26, 0.46]
-    assert res["disks"] == [{"path": "/", "total_bytes": 409600, "available_bytes": 163840}]
+    # Logical names, never the mount point (PR-gate #143 Obj-1-4).
+    assert res["disks"] == [{"name": "root", "total_bytes": 409600, "available_bytes": 163840}]
+    assert '"/"' not in json.dumps(r)
     assert res["gpus"][0]["name"] == "NVIDIA GeForce RTX 5090"
     r = await probe(io, "resources", target="spirrow-lexora")
     assert r["error_type"] == "target_not_applicable"
