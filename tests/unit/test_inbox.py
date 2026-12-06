@@ -394,6 +394,39 @@ async def test_should_it_have_been_asked_uses_the_existing_label_wire(
 
 
 @pytest.mark.asyncio
+async def test_the_pane_reads_the_material_once(
+    temp_db_path, monkeypatch, isolated_material_store
+):
+    """PR #150 gate round 1 Obj-2: 作業の説明と判断 UI は同じ 1 回の読みから。
+
+    2 回読むと、間で材料が差し替わったとき古い説明の下に新しい選択肢が並ぶ。
+    2 回目の読みが別の材料を返すようにしても、画面は 1 回目だけで描かれる。
+    """
+    _no_deploys(monkeypatch)
+    await _seed(temp_db_path, isolated_material_store, options=OPTIONS,
+                parked_lane="operator_work")
+
+    def _material(task: str, label: str) -> dict:
+        return {
+            "head_msg_id": "msg-9", "question": "どちらにしますか",
+            "parked_lane": "operator_work", "operator_task": task,
+            "options": [{"id": "A", "label": label, "gain": "", "loss": ""}],
+            "recommendation": None, "recommendation_reason": None, "unknowns": None,
+        }
+
+    load = AsyncMock(side_effect=[
+        (_material("古い作業の説明", "古い選択肢"), True),
+        (_material("新しい作業の説明", "新しい選択肢"), True),
+    ])
+    with patch.object(decisions, "_load_material", load):
+        html = await _detail(temp_db_path)
+
+    assert load.await_count == 1
+    assert "古い作業の説明" in html and "古い選択肢" in html
+    assert "新しい" not in html
+
+
+@pytest.mark.asyncio
 async def test_an_operator_task_is_shown_above_the_decision(
     temp_db_path, monkeypatch, isolated_material_store
 ):
@@ -833,3 +866,6 @@ def test_the_notice_is_dropped_from_the_url_after_it_is_shown():
 def test_the_chatroom_view_scrolls_to_the_linked_message():
     js = (STATIC / "js" / "chatroom.js").read_text(encoding="utf-8")
     assert "location.hash" in js and "revealAnchor()" in js
+    # 最初の読み込みに行き先を渡す (サーバがそこを含む範囲を返す。
+    # test_chatroom_view.test_a_linked_older_message_is_in_the_first_window)
+    assert "htmx:configRequest" in js and "parameters.anchor = pendingAnchor" in js

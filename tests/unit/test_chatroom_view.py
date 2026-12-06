@@ -435,6 +435,20 @@ async def test_thread_pane_renders_messages_chips_and_folded_objections(conclair
 
 
 @pytest.mark.asyncio
+async def test_a_linked_older_message_is_in_the_first_window(conclair):
+    """PR #150 gate round 1 Obj-1: リンクの ``#msg-N`` が最後の 20 件より前でも、
+    最初の読み込みに含める (そこから最後まで)。さらに前はこれまでどおりボタンで。"""
+    base = f"/dashboard/chatroom/_thread?project={PROJECT}&thread=T-a"
+    text = (await _get(f"{base}&anchor=msg-10")).text
+    assert 'id="msg-10"' in text and 'id="msg-45"' in text and 'id="msg-9"' not in text
+    assert "前の 9 件を表示" in text and "ほかに 9 件" in text
+    # 最後の 20 件に入っている・スレッドに無い・付いていない → いつもの 20 件
+    for anchor in ("msg-30", "msg-999", ""):
+        usual = (await _get(f"{base}&anchor={anchor}")).text
+        assert 'id="msg-26"' in usual and 'id="msg-25"' not in usual, anchor
+
+
+@pytest.mark.asyncio
 async def test_older_messages_load_in_pages(conclair):
     text = (
         await _get(f"/dashboard/chatroom/_older?project={PROJECT}&thread=T-a&before=msg-26")
