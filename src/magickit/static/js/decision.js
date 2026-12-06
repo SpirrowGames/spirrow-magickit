@@ -40,7 +40,9 @@
         if (el.name !== "content" || el.type !== "radio" || !el.checked) return;
         if (select.getAttribute("data-touched")) return;
 
+        // 推定も既定も無ければ空 (「宛先を送らない」) に戻す。前の選択肢の
+        // 宛先を残すと、選んだ選択肢と違う人に送ってしまう。
         var next = el.getAttribute("data-next") || select.getAttribute("data-fallback") || "";
-        if (next && hasOption(select, next)) select.value = next;
+        if (hasOption(select, next)) select.value = next;
     });
 })();

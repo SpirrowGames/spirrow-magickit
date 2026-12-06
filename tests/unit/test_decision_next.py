@@ -375,6 +375,42 @@ async def test_scheduling_infers_when_the_material_is_the_threads_head(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["success", "failure"])
+async def test_scheduling_the_same_material_again_does_not_infer_again(
+    isolate_decision_next_hints, outcome
+):
+    """同じ材料の PUT が繰り返されても、保存済みの結果 (成功も失敗も) があれば
+    Lexora を呼び直さず、保存済みの結果も書き換えない (PR #149 gate round 1 Obj-2)。"""
+    infer = isolate_decision_next_hints
+    if outcome == "success":
+        infer.return_value = {"A": "Bohr"}
+    else:
+        infer.side_effect = RuntimeError("lexora down")
+    adapter = _ThreadAdapter({"thread": THREAD, "messages": MESSAGES})
+    with patch.object(chatroom_tools, "_adapter", return_value=adapter), patch.object(
+        decision_next, "get_settings", return_value=_hint_settings()
+    ):
+        REAL_SCHEDULE_FOR_MATERIAL("p", "T-1", MATERIAL)
+        await asyncio.gather(*decision_next.drain_for_tests())
+        await asyncio.gather(*decision_next.drain_for_tests())
+        infer.side_effect = None
+        infer.return_value = {"A": "Heisenberg"}
+        REAL_SCHEDULE_FOR_MATERIAL("p", "T-1", MATERIAL)
+        await asyncio.gather(*decision_next.drain_for_tests())
+        await asyncio.gather(*decision_next.drain_for_tests())
+
+    assert infer.await_count == 1
+    stored = await decision_next._store(_hint_settings()).get(
+        project="p", thread_id="T-1", head_msg_id="msg-9"
+    )
+    assert stored is not None
+    if outcome == "success":
+        assert stored.hints == {"A": "Bohr"}
+    else:
+        assert stored.hints == {} and "lexora down" in (stored.error or "")
+
+
+@pytest.mark.asyncio
 async def test_scheduling_skips_a_material_the_thread_has_moved_past(
     isolate_decision_next_hints,
 ):
@@ -441,3 +477,33 @@ def test_the_default_role_descriptions_cover_the_fallback_authors():
     settings = Settings()
     assert set(settings.decision_next_fallback_authors) <= set(settings.decision_next_roles)
     assert "human" not in settings.decision_next_roles
+
+
+# --- 選択肢を選び直したときの宛先 (static/js/decision.js) ---------------------------
+
+
+def test_switching_to_an_unhinted_choice_can_fall_back_to_no_target():
+    """推定も既定も無い選択肢 / 「自由記述だけ」へ選び直したら、空の sentinel
+    (宛先を送らない) に戻す。前の選択肢の宛先を残さない (PR #149 gate round 1 Obj-1)。
+
+    この環境に JS の実行系が無いので、挙動は次の 3 点の組で固定する:
+    (1) 推定の無い選択肢と「自由記述だけ」の radio は data-next="" を描く、
+    (2) select は空値の option (宛先を送らない) を持つ、
+    (3) decision.js は空値を弾かずに select.value へ入れる (旧: ``if (next && ...)``)。
+    """
+    from pathlib import Path
+
+    from magickit.web.decisions import NO_TARGET_VALUE
+
+    assert NO_TARGET_VALUE == ""
+    root = Path(decision_next.__file__).resolve().parent.parent
+    tpl = (root / "templates" / "partials" / "decision_judgement.html").read_text(
+        encoding="utf-8"
+    )
+    assert "data-next=\"{{ next_hints.get(opt.id, '') }}\"" in tpl
+    freeform = tpl.split('class="decision-choice decision-choice-freeform"')[1].split(">")[1]
+    assert 'data-next=""' in freeform
+    assert '<option value="{{ no_target_value }}"' in tpl
+    js = (root / "static" / "js" / "decision.js").read_text(encoding="utf-8")
+    assert "if (hasOption(select, next)) select.value = next;" in js
+    assert "if (next && hasOption" not in js

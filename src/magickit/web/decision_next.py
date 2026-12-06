@@ -302,6 +302,25 @@ async def _compute_and_store(
     )
 
 
+async def _stored(
+    project: str, thread_id: str, head: str, settings: Settings
+) -> NextHints | None:
+    """同じ材料 (head_msg_id) の保存済み結果。成功も失敗も 1 件として返す。
+
+    読めなければ None (作り直しに倒す)。
+    """
+    try:
+        return await _store(settings).get(
+            project=project, thread_id=thread_id, head_msg_id=head
+        )
+    except Exception as e:  # noqa: BLE001 - 読めなければ作り直しに倒す
+        logger.warning(
+            "decision next hints unreadable",
+            project=project, thread_id=thread_id, error=str(e),
+        )
+        return None
+
+
 def _start(
     project: str,
     thread_id: str,
@@ -344,16 +363,7 @@ async def get_hints(
     head = str(material.get("head_msg_id") or "")
     if not head or not option_ids(material) or not hint_candidates(settings):
         return {}
-    try:
-        stored = await _store(settings).get(
-            project=project, thread_id=thread_id, head_msg_id=head
-        )
-    except Exception as e:  # noqa: BLE001 - 読めなければ作り直しに倒す
-        logger.warning(
-            "decision next hints unreadable",
-            project=project, thread_id=thread_id, error=str(e),
-        )
-        stored = None
+    stored = await _stored(project, thread_id, head, settings)
     if stored is not None:
         return stored.hints
     task = _start(project, thread_id, material, messages, thread_meta, settings)
@@ -378,7 +388,16 @@ def schedule_for_material(
     if not option_ids(material) or not hint_candidates(settings):
         return
 
+    head = str(material.get("head_msg_id") or "")
+    if not head:
+        return
+
     async def _run() -> None:
+        # 同じ材料の結果 (成功も失敗も) が保存済みなら、もう推定しない。
+        # 同じ材料の PUT が繰り返されても Lexora を呼び直さないため。
+        # 走っている最中の重複は _start が 1 本にまとめる。
+        if await _stored(project, thread_id, head, settings) is not None:
+            return
         adapter = chatroom_tools._adapter()
         try:
             result = await adapter.get_thread(
