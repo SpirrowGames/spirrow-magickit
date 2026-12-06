@@ -106,7 +106,7 @@ from fastapi import APIRouter, Body, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse
 
 from magickit.config import get_settings
-from magickit.core.decision_materials import DecisionMaterialStore
+from magickit.core.decision_materials import DecisionMaterialStore, RuleCatalogConflict
 from magickit.core.parked_index import ParkedIndexStore
 from magickit.mcp.tools import chatroom as chatroom_tools
 from magickit.utils.logging import get_logger
@@ -1720,6 +1720,43 @@ async def decision_page(
 _COMPOSER_STATUS_OK = "ok"
 
 
+#: 条文一覧の受け取り上限 (msg-2062 Obj-1-4)。
+RULES_MAX_COUNT = 50
+RULES_TEXT_MAX = 4000
+#: ``fullmatch`` で使う (``$`` は末尾の改行を許すので ``match`` では使わない)。
+RULE_ID_RE = re.compile(r"rule_[1-9][0-9]*")
+
+
+def _rules_payload_error(rules: Any) -> str | None:
+    """``rules`` の形の検査。正しければ ``None``、違えば 400 の理由文。
+
+    - 1〜``RULES_MAX_COUNT`` 件の配列
+    - 各要素はオブジェクト。``id`` は ``^rule_[1-9][0-9]*$`` で重複しない
+    - ``text`` は空白を除いて空でない文字列で ``RULES_TEXT_MAX`` 字以内
+    - 未知のキーは無視する (保存しない)
+    """
+    if not isinstance(rules, list):
+        return "rules must be a list when present"
+    if not 1 <= len(rules) <= RULES_MAX_COUNT:
+        return f"rules must have 1..{RULES_MAX_COUNT} entries"
+    seen: set[str] = set()
+    for i, rule in enumerate(rules):
+        if not isinstance(rule, dict):
+            return f"rules[{i}] must be an object"
+        rule_id = rule.get("id")
+        if not isinstance(rule_id, str) or not RULE_ID_RE.fullmatch(rule_id):
+            return f"rules[{i}].id must match ^rule_[1-9][0-9]*$"
+        if rule_id in seen:
+            return f"rules[{i}].id {rule_id!r} is duplicated"
+        seen.add(rule_id)
+        text = rule.get("text")
+        if not isinstance(text, str) or not text.strip():
+            return f"rules[{i}].text must be a non-empty string"
+        if len(text) > RULES_TEXT_MAX:
+            return f"rules[{i}].text must be at most {RULES_TEXT_MAX} characters"
+    return None
+
+
 @router.put("/v1/decisions/{project}/{thread_id}/material")
 async def put_decision_material(
     project: str,
@@ -1891,7 +1928,7 @@ async def put_decision_material(
             "model_version": jev_raw["model_version"],
         }
 
-    # 五ヶ条ルールファイルの snapshot hash (T-decision-page-escalation-
+    # Tier-C ルールファイルの snapshot hash (T-decision-page-escalation-
     # feedback-label msg-1407 §2 / msg-1411 §2)。optional string のまま受け、
     # 届かなければ NULL。magickit 側で値を推測して埋めない。
     rules_hash = body.get("rules_hash")
@@ -1900,6 +1937,21 @@ async def put_decision_material(
             "InvalidMaterialPayload",
             "rules_hash must be a string when present",
         )
+    # Tier-C の条文一覧 (T-decision-label-form-missing-article-6 rev.3)。
+    # ``rules_hash`` と同じ読み込み結果から mindwire が作る。来なければ今まで
+    # どおり。来たら厳しく検証し、違反は 400 (判断材料も書かない)。
+    rules_raw = body.get("rules")
+    rules: list[dict[str, str]] | None = None
+    if rules_raw is not None:
+        rules_error = _rules_payload_error(rules_raw)
+        if rules_error is not None:
+            return _bad_request("InvalidMaterialPayload", rules_error)
+        if not isinstance(rules_hash, str) or not rules_hash:
+            return _bad_request(
+                "InvalidMaterialPayload",
+                "rules requires a non-empty rules_hash",
+            )
+        rules = [{"id": r["id"], "text": r["text"]} for r in rules_raw]
 
     store = _get_material_store()
     try:
@@ -1914,11 +1966,29 @@ async def put_decision_material(
             protocol_violation=protocol_violation,
             jev=jev,
             rules_hash=rules_hash,
+            rules=rules,
             question=question,
             options=options,
             recommendation=recommendation,
             recommendation_reason=recommendation_reason,
             unknowns=unknowns,
+        )
+    except RuleCatalogConflict as e:
+        logger.error(
+            "decision material PUT: rule catalog conflict",
+            project=project, thread_id=thread_id, rules_hash=e.rules_hash,
+        )
+        return JSONResponse(
+            status_code=409,
+            content={
+                "error_type": "RuleCatalogConflict",
+                "error": str(e),
+                "details": {
+                    "project": project,
+                    "thread_id": thread_id,
+                    "rules_hash": e.rules_hash,
+                },
+            },
         )
     except Exception as e:  # noqa: BLE001 - report the store outage instead of 500
         logger.error(

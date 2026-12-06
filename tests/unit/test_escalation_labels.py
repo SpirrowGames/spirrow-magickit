@@ -379,12 +379,13 @@ def test_write_plan_noop_cases():
 
 
 def test_tags_mismatch_rules():
-    assert el._tags_mismatch(el.LABEL_SHOULD_ASK, ["rule_1", "rule_5"]) is False
-    assert el._tags_mismatch(el.LABEL_SHOULD_ASK, ["impl_detail"]) is True
-    assert el._tags_mismatch(el.LABEL_SHOULD_NOT_ASK, ["proceed_check", "other"]) is False
-    assert el._tags_mismatch(el.LABEL_SHOULD_NOT_ASK, ["rule_2"]) is True
-    assert el._tags_mismatch(el.LABEL_BORDERLINE, ["rule_2", "other"]) is False
-    assert el._tags_mismatch(el.LABEL_BORDERLINE, ["bogus"]) is True
+    legacy = el._allowed_rule_ids(el.RULES_LEGACY, None, None)
+    assert el._tags_mismatch(el.LABEL_SHOULD_ASK, ["rule_1", "rule_5"], legacy) is False
+    assert el._tags_mismatch(el.LABEL_SHOULD_ASK, ["impl_detail"], legacy) is True
+    assert el._tags_mismatch(el.LABEL_SHOULD_NOT_ASK, ["proceed_check", "other"], legacy) is False
+    assert el._tags_mismatch(el.LABEL_SHOULD_NOT_ASK, ["rule_2"], legacy) is True
+    assert el._tags_mismatch(el.LABEL_BORDERLINE, ["rule_2", "other"], legacy) is False
+    assert el._tags_mismatch(el.LABEL_BORDERLINE, ["bogus"], legacy) is True
 
 
 def test_snapshot_material_none_is_absent():
@@ -508,7 +509,7 @@ def test_label_wire_values_single_source():
         text = (SRC / "templates" / name).read_text(encoding="utf-8")
         for value in el.WIRE_VALUES:
             assert f'value="{value}"' not in text, (name, value)
-        for value, _ in (*el.TAGS_SHOULD_ASK, *el.TAGS_SHOULD_NOT_ASK):
+        for value, _ in (*el.LEGACY_RULE_TAGS, *el.TAGS_SHOULD_NOT_ASK):
             assert f'"{value}"' not in text, (name, value)
         code = re.sub(r"\{#.*?#\}", "", text, flags=re.S)  # Jinja コメントは除く
         assert "|safe" not in code.replace(" ", "")
