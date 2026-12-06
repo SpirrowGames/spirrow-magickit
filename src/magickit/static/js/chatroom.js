@@ -234,7 +234,8 @@
         pendingAnchor = "";
         if (!el || !el.classList.contains("msg")) return;
         el.classList.add("is-anchor");
-        el.scrollIntoView({ block: "center" });
+        // 先頭 (誰がいつ書いたか) から見せる。長い発言で center にすると途中から始まる。
+        el.scrollIntoView({ block: "start" });
     }
 
     document.addEventListener("htmx:afterSwap", function (e) {
