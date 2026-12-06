@@ -1234,6 +1234,11 @@ async def _is_waiting_on_the_human(
     return _classify_judgement_state(material, head_msg_id) == "fresh"
 
 
+#: :func:`build_judgement_context` の ``material`` 既定値 =「まだ読んでいない」。
+#: ``None`` は「読んだが材料が無い」の意味で使うので、印を別に持つ。
+_MATERIAL_NOT_LOADED: Any = object()
+
+
 async def build_judgement_context(
     *,
     project: str,
@@ -1241,6 +1246,7 @@ async def build_judgement_context(
     thread_ui_url: str,
     messages: list[dict[str, Any]],
     thread_meta: dict[str, Any],
+    material: Any = _MATERIAL_NOT_LOADED,
     post_error_message: str | None = None,
     is_post_rerender: bool = False,
     submitted_content_value: str = "",
@@ -1262,6 +1268,11 @@ async def build_judgement_context(
     Preserves the S5'' J-fresh / J-stale / J-absent 3-state material split
     and the D-37 / D-38 registered-target filter regardless of whether
     this is a fresh GET or a POST re-render (I-19 consistency).
+
+    ``material``: 呼び手がもう読んだ材料 (:func:`_load_material` の 1 つ目、
+    無ければ ``None``)。渡されたら読み直さない ——— 右ペインは同じ材料から
+    人手の作業の説明も出すので、2 回読むと間で差し替わったときに古い説明と
+    新しい選択肢が並ぶ (PR #150 gate round 1 Obj-2)。省略すれば自分で読む。
     """
     last = messages[-1]
     parked_author = _parked_author(last)
@@ -1270,7 +1281,8 @@ async def build_judgement_context(
     # Material lookup is best-effort (msg-137 §6). The judgement UI keeps the
     # pre-N-* behaviour: a store outage falls to J-absent (safer than
     # pretending we have material) rather than 500.
-    material, _material_ok = await _load_material(project, thread_id)
+    if material is _MATERIAL_NOT_LOADED:
+        material, _material_ok = await _load_material(project, thread_id)
 
     material_state = _classify_judgement_state(material, head_msg_id)
     # I-14 (spec §4-1): J-stale では材料テキストを template に渡さない。

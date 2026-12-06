@@ -2417,6 +2417,9 @@ async def build_item_detail(
         thread_ui_url=out["thread_ui_url"],
         messages=messages,
         thread_meta=thread_meta,
+        # 上で「聞かれていること」「頼まれている作業」を出したのと同じ材料。
+        # 読み直すと、間で差し替わったとき古い説明と新しい選択肢が並ぶ。
+        material=material,
     )
     return out
 

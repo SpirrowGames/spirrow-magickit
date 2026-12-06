@@ -228,6 +228,15 @@
     // 最初に開いたスレッドで 1 回だけ (後で別のスレッドを開いたら関係ない)。
     var pendingAnchor = location.hash ? decodeURIComponent(location.hash.slice(1)) : "";
 
+    // スレッドは最後の 20 件しか読まない ∴ その発言が含まれる範囲を頼む
+    // (サーバは anchor から最後までを返す)。付けないと、古い発言へのリンクは
+    // 行き先が画面に無いまま終わる (PR #150 gate round 1 Obj-1)。
+    document.addEventListener("htmx:configRequest", function (e) {
+        if (pendingAnchor && e.detail.path.indexOf("/dashboard/chatroom/_thread?") === 0) {
+            e.detail.parameters.anchor = pendingAnchor;
+        }
+    });
+
     function revealAnchor() {
         if (!pendingAnchor) return;
         var el = document.getElementById(pendingAnchor);

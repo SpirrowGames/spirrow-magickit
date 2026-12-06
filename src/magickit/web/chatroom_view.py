@@ -683,9 +683,14 @@ async def author_choices() -> tuple[list[AuthorChoice], bool]:
 
 
 def _page_messages(
-    messages: list[dict[str, Any]], before: str | None
+    messages: list[dict[str, Any]], before: str | None, *, anchor: str = ""
 ) -> tuple[list[dict[str, Any]], int]:
-    """``before`` より前の最後の PAGE_SIZE 件と、さらに前に残る件数。"""
+    """``before`` より前の最後の PAGE_SIZE 件と、さらに前に残る件数。
+
+    ``anchor`` (リンクの ``#msg-N``) がその範囲より前にあれば、そこから最後
+    までを返す ——— 最後の PAGE_SIZE 件だけ返すと、古い発言へのリンクは
+    行き先が画面に無く、どこにも飛べない (PR #150 gate round 1 Obj-1)。
+    """
     end = len(messages)
     if before:
         for idx, msg in enumerate(messages):
@@ -693,13 +698,23 @@ def _page_messages(
                 end = idx
                 break
     start = max(0, end - PAGE_SIZE)
+    if anchor:
+        for idx, msg in enumerate(messages[:start]):
+            if str(msg.get("msg_id")) == anchor:
+                start = idx
+                break
     return messages[start:end], start
 
 
 async def collect_thread(
-    settings: Settings, *, project: str, thread_id: str, with_form: bool = True
+    settings: Settings,
+    *,
+    project: str,
+    thread_id: str,
+    with_form: bool = True,
+    anchor: str = "",
 ) -> dict[str, Any]:
-    """右のスレッド。発言は最後の PAGE_SIZE 件。"""
+    """右のスレッド。発言は最後の PAGE_SIZE 件 (``anchor`` があればそこから)。"""
     out: dict[str, Any] = {
         "project": project,
         "thread_id": thread_id,
@@ -735,7 +750,7 @@ async def collect_thread(
         return out
     messages = result.get("messages") or []
     out["thread"] = result.get("thread") or {}
-    page, older = _page_messages(messages, None)
+    page, older = _page_messages(messages, None, anchor=anchor)
     out["messages"] = [view_message(m) for m in page]
     out["older"] = older
     if messages:
@@ -880,8 +895,13 @@ async def chatroom_next(
 
 
 @router.get("/dashboard/chatroom/_thread", response_class=HTMLResponse)
-async def chatroom_thread(request: Request, project: str = "", thread: str = "") -> HTMLResponse:
-    context = await collect_thread(get_settings(), project=project, thread_id=thread)
+async def chatroom_thread(
+    request: Request, project: str = "", thread: str = "", anchor: str = ""
+) -> HTMLResponse:
+    """``anchor`` は URL の ``#msg-N`` (chatroom.js が最初の読み込みにだけ付ける)。"""
+    context = await collect_thread(
+        get_settings(), project=project, thread_id=thread, anchor=anchor
+    )
     return templates.TemplateResponse(
         request,
         "partials/chatroom_thread.html",
