@@ -529,8 +529,12 @@ Takahito 2026-12-06:「NEXT は僕の裁定時点で決まっている。デフ�
 - 作るのは**材料の PUT の直後に裏で** (`schedule_for_material`。スレッドが材料の head より
   進んでいたら作らない)。画面を開いた時点で無ければ `decisions.next_hint_wait_seconds` (6s) だけ待ち、
   間に合わなければ fallback で描いて推定は続ける。同じ材料の推定は同時に 1 本 (`_INFLIGHT`)。
-  結果は `decision_next_hints` table に `head_msg_id` 付きで 1 スレッド 1 行。**失敗も保存する**
-  (同じ材料で Lexora を叩き直さない)。出力は json_schema で id ごとに候補名の enum に縛り、
+  結果は `decision_next_hints` table に `head_msg_id` と**材料の指紋** (`material_fingerprint` =
+  問いと選択肢の id・label・gain・loss) 付きで 1 スレッド 1 行。**失敗も保存する**
+  (同じ材料で Lexora を叩き直さない)。head が同じまま選択肢だけ差し替えられることがある ∴
+  head だけをキーにすると、別の案を指す `A` に古い推定が付く (PR #151 gate Obj-1)。進行中の
+  推定 (`_INFLIGHT`) も指紋ごとに別。差し替え前の材料の推定が後から終わっても、そのスレッドで
+  最後に PUT された材料 (`_LATEST`、プロセス内) と違えば保存しない出力は json_schema で id ごとに候補名の enum に縛り、
   それでも `parse_hints` で照合し直す
 - 候補は `decisions.next_roles` (役割の説明。Prismind の persona は使えない) のうち
   `next_participant_choices` にあり `human` でない名前。描画時に select の中身
@@ -540,7 +544,10 @@ Takahito 2026-12-06:「NEXT は僕の裁定時点で決まっている。デフ�
   `decisions.next_fallback_authors` (Bohr / Heisenberg) のうちスレッドで最後に発言した人 →
   「宛先を送らない」。radio の `data-next` / select の `data-fallback` を `static/js/decision.js` が
   読んで、選択肢を選ぶたびに select を切り替える。**人が select を触ったら (`data-touched`)
-  以後は切り替えない**。入力を保った再描画 (400) では最初から touched
+  以後は切り替えない**。入力を保った再描画 (400) では最初から touched。**再描画では推定を使わない**:
+  送った宛先が検証を通る候補に残っていればそれ、無ければ「宛先を送らない」に落として「選び直して
+  ください」を 1 行出す。推定や直前の作業者を代わりに入れると、touched ∴ 選択肢を変えても動かず、
+  再送で人が選んでいない相手に回る (PR #151 gate Obj-2)
 - **テストは本物の Lexora を叩かない**: `tests/unit/conftest.py` の `isolate_decision_next_hints`
   (autouse) が `infer_hints` を AsyncMock (既定 `{}`) にし、保存先を一時ファイルにし、
   `schedule_for_material` を no-op にする。これが無いと判断ページを描くテストが :8110 を叩き、

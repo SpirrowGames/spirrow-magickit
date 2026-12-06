@@ -1329,6 +1329,8 @@ async def build_judgement_context(
         )
 
     recommendation = (material_for_render or {}).get("recommendation") or None
+    # 送られた宛先が候補に無かったとき、その名前 (選び直しを促す 1 行に使う)。
+    next_reselect = ""
     if is_post_rerender:
         content_value = submitted_content_value
         freeform_value = submitted_freeform_value
@@ -1338,28 +1340,22 @@ async def build_judgement_context(
         checked_choice_value = _pick_checked_choice(
             submitted_content_value, choice_options
         )
-        checked_option_id = next(
-            (o["id"] for o in choice_options if o["value"] == checked_choice_value),
-            "",
-        )
         # I-20 (msg-146 §3): keep the user's chosen target iff it survived
-        # verification; otherwise fall back to the default so they have to
-        # look at the field again rather than silently landing on a value
-        # the gate will reject.
+        # verification. Otherwise demote to the "宛先を送らない" sentinel and
+        # say so (``next_reselect``): never substitute another actionable
+        # recipient (an estimate / the last worker), or a retry would route the
+        # decision to someone the user never picked (PR #151 gate round 1
+        # Obj-2). Pinned by tests/unit/test_decisions_form_radio_and_target.py::
+        # test_a_rejected_target_is_demoted_to_no_target_not_to_an_estimate.
         if (
             submitted_next_participant_value
             and submitted_next_participant_value in participant_choices
         ):
             selected_target = submitted_next_participant_value
-        elif submitted_next_participant_value == NO_TARGET_VALUE:
-            selected_target = NO_TARGET_VALUE
         else:
-            selected_target = decision_next.initial_target(
-                next_hints,
-                checked_option_id=checked_option_id,
-                recommendation=recommendation,
-                fallback=next_fallback,
-            )
+            selected_target = NO_TARGET_VALUE
+            if submitted_next_participant_value:
+                next_reselect = submitted_next_participant_value
     else:
         content_value = ""
         freeform_value = ""
@@ -1391,6 +1387,7 @@ async def build_judgement_context(
         "next_fallback": next_fallback,
         # 入力を保ったまま再描画したときは、select も人の入力として扱う。
         "next_touched": is_post_rerender,
+        "next_reselect": next_reselect,
         "error_message": post_error_message,
         "material_state": material_state,
         "material": material_for_render,

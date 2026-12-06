@@ -269,7 +269,9 @@
       {% if next_participant_value == no_target_value %}selected{% endif %}>{{ no_target_label }}</option>
   </select>
   <p id="np-help" class="decision-next-help">
-    {%- if next_hints -%}
+    {%- if next_reselect -%}
+      送った宛先「{{ next_reselect }}」は宛先の候補にありません。宛先を選び直してください。
+    {%- elif next_hints -%}
       既定は、選んだ選択肢から推定した担当です（選択肢を選ぶと切り替わります）。違うときは変えてください。
     {%- elif next_fallback -%}
       既定は、このスレッドで直前に作業していた人です。違うときは変えてください。
