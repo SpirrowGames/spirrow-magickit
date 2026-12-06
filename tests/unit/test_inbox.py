@@ -374,6 +374,7 @@ async def test_a_stale_material_lends_nothing_to_the_detail(
     judgement = d["judgement"]
     assert judgement["material_state"] == "stale"
     assert judgement["material"] is None and judgement["choice_options"] == []
+    assert judgement["next_hints"] == {}
     assert d["msg_id"] == "msg-12"
 
 
@@ -411,6 +412,30 @@ async def test_an_operator_task_is_shown_above_the_decision(
     assert "頼まれている作業" in html
     assert "sudo で env を書き換えてください" in html
     assert html.index("頼まれている作業") < html.index('<form method="post"')
+
+
+@pytest.mark.asyncio
+async def test_the_detail_selects_the_estimated_next_for_the_recommendation(
+    temp_db_path, monkeypatch, isolated_material_store, isolate_decision_next_hints
+):
+    """選択肢ごとの推定を radio に持たせ、まだ選んでいないときは推奨の推定を既定に。"""
+    _no_deploys(monkeypatch)
+    isolate_decision_next_hints.return_value = {"A": "Heisenberg", "B": "Bohr"}
+    await _seed(
+        temp_db_path, isolated_material_store, options=OPTIONS, recommendation="A"
+    )
+
+    html = await _detail(temp_db_path)
+
+    assert 'id="decision-choice-A"' in html
+    a = html.split('id="decision-choice-A"')[1].split(">")[0]
+    b = html.split('id="decision-choice-B"')[1].split(">")[0]
+    assert 'data-next="Heisenberg"' in a and 'data-next="Bohr"' in b
+    assert re.findall(r'<option value="([^"]*)"\s*selected', html) == ["Heisenberg"]
+    assert 'data-fallback="Bohr"' in html  # 推定の無い「自由記述だけ」に戻したとき
+    assert "選んだ選択肢から推定した担当" in html
+    js = (STATIC / "js" / "decision.js").read_text(encoding="utf-8")
+    assert "data-touched" in js and "data-next" in js
 
 
 @pytest.mark.asyncio
@@ -780,6 +805,7 @@ async def test_the_inbox_says_what_was_posted_and_links_into_magickit(temp_db_pa
     assert r.status_code == 200
     assert "裁定を投稿しました" in r.text
     assert 'href="/dashboard/chatroom?project=p&amp;thread=T-1#msg-10"' in r.text
+    assert '<script src="/static/js/decision.js"></script>' in r.text
 
 
 @pytest.mark.asyncio

@@ -110,6 +110,7 @@ from magickit.core.decision_materials import DecisionMaterialStore
 from magickit.core.parked_index import ParkedIndexStore
 from magickit.mcp.tools import chatroom as chatroom_tools
 from magickit.utils.logging import get_logger
+from magickit.web import decision_next
 from magickit.web.deps import templates
 from magickit.web.json_body import SQLITE_INT_MAX, is_stale_after_seconds, read_json_object
 from magickit.web.json_body import bad_request as _bad_request
@@ -604,6 +605,12 @@ def _resolve_default_target(
 
     引数は後方互換のために残す。D-37 の「``human`` を黙って既定にしない」は
     そのまま成立している ——— 既定は誰でもない。
+
+    **2026-12-06 以降、判断 UI (judgement) はこれを使わない。** 選択肢の本文に
+    ``NEXT:`` 行は無い ∴ 触らずに送ると I-20 で必ず拒否され、実質「毎回選べ」
+    だった。判断 UI の既定は :mod:`magickit.web.decision_next` (選択肢ごとの
+    推定 → 直前に作業していた人) が決める。ここに残るのは「判断待ちでは
+    ありません」の書き足しフォームだけ。
     """
     return NO_TARGET_VALUE
 
@@ -1286,7 +1293,17 @@ async def build_judgement_context(
         verification_unavailable,
     ) = await _participant_choices_registered(messages, parked_author)
 
-    default_target = _resolve_default_target(parked_author, participant_choices)
+    # 「次の担当」の既定 (decision_next)。推定は新鮮な材料の選択肢にだけ付く
+    # (古い材料の選択肢は画面に出ない)。select に出ない名前は既定にしない。
+    next_hints: dict[str, str] = {}
+    if material_for_render is not None and choice_options:
+        next_hints = decision_next.usable_hints(
+            await decision_next.get_hints(
+                project, thread_id, material_for_render, messages, thread_meta
+            ),
+            participant_choices,
+        )
+    next_fallback = decision_next.fallback_target(messages, participant_choices)
 
     # G-1 / R4 (T-not-waiting-conclair-contract-assumptions, Einstein
     # BLOCKING): judgement 分岐でも同じ 3 値判定を通す。not_waiting だけを
@@ -1311,6 +1328,7 @@ async def build_judgement_context(
             submitted=submitted_label if is_post_rerender else None,
         )
 
+    recommendation = (material_for_render or {}).get("recommendation") or None
     if is_post_rerender:
         content_value = submitted_content_value
         freeform_value = submitted_freeform_value
@@ -1320,10 +1338,14 @@ async def build_judgement_context(
         checked_choice_value = _pick_checked_choice(
             submitted_content_value, choice_options
         )
+        checked_option_id = next(
+            (o["id"] for o in choice_options if o["value"] == checked_choice_value),
+            "",
+        )
         # I-20 (msg-146 §3): keep the user's chosen target iff it survived
-        # verification; otherwise demote to the "宛先を送らない" sentinel so
-        # they have to look at the field again rather than silently landing
-        # on a value the gate will reject.
+        # verification; otherwise fall back to the default so they have to
+        # look at the field again rather than silently landing on a value
+        # the gate will reject.
         if (
             submitted_next_participant_value
             and submitted_next_participant_value in participant_choices
@@ -1332,12 +1354,23 @@ async def build_judgement_context(
         elif submitted_next_participant_value == NO_TARGET_VALUE:
             selected_target = NO_TARGET_VALUE
         else:
-            selected_target = default_target
+            selected_target = decision_next.initial_target(
+                next_hints,
+                checked_option_id=checked_option_id,
+                recommendation=recommendation,
+                fallback=next_fallback,
+            )
     else:
         content_value = ""
         freeform_value = ""
         checked_choice_value = _FREEFORM_ONLY_VALUE
-        selected_target = default_target
+        # まだ何も選んでいない: 推奨の選択肢の推定 → 直前に作業していた人。
+        selected_target = decision_next.initial_target(
+            next_hints,
+            checked_option_id=None,
+            recommendation=recommendation,
+            fallback=next_fallback,
+        )
 
     return {
         "mode": "judgement",
@@ -1351,6 +1384,13 @@ async def build_judgement_context(
         "checked_choice_value": checked_choice_value,
         "freeform_value": freeform_value,
         "next_participant_value": selected_target,
+        # 選択肢ごとの推定と、推定が無いときの既定。static/js/decision.js が
+        # 選んだ選択肢に合わせて select を切り替える (人が手で選んだ後は
+        # 切り替えない)。JS が無ければ上の初期値のまま送られる。
+        "next_hints": next_hints,
+        "next_fallback": next_fallback,
+        # 入力を保ったまま再描画したときは、select も人の入力として扱う。
+        "next_touched": is_post_rerender,
         "error_message": post_error_message,
         "material_state": material_state,
         "material": material_for_render,
@@ -1884,6 +1924,14 @@ async def put_decision_material(
                 "details": {"project": project, "thread_id": thread_id},
             },
         )
+
+    # 選択肢ごとの「次の担当」の推定を裏で始める (応答は待たない)。人が画面を
+    # 開くのは通常これより後 ∴ 開いた時点で出来ている (web/decision_next.py)。
+    decision_next.schedule_for_material(
+        project,
+        thread_id,
+        {"head_msg_id": head_msg_id, "question": question, "options": options},
+    )
 
     return JSONResponse(status_code=200, content=result)
 

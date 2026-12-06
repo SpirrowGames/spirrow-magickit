@@ -104,6 +104,7 @@
 <form method="post"
       action="/ui/projects/{{ project }}/threads/{{ thread_id }}/messages"
       class="decision-form"
+      data-next-follow
       accept-charset="UTF-8">
   {# ★ opt-in トリガ (msg-103 §2). 判断ページ由来の POST であることを、
      人の入力に依存しない専用フィールドで宣言する.
@@ -162,6 +163,7 @@
             <input type="radio" name="content" value="{{ opt.value }}"
                    id="decision-choice-{{ opt.id }}"
                    class="decision-choice-radio"
+                   data-next="{{ next_hints.get(opt.id, '') }}"
                    {% if opt.value == checked_choice_value %}checked{% endif %}>
             <label class="decision-choice-label"
                    for="decision-choice-{{ opt.id }}">
@@ -187,6 +189,7 @@
     <label class="decision-choice decision-choice-freeform">
       <input type="radio" name="content" value="{{ freeform_only_value }}"
              class="decision-choice-radio"
+             data-next=""
              {% if checked_choice_value == freeform_only_value %}checked{% endif %}>
       <span class="decision-choice-body">選択肢を選ばずに自由記述だけで送る</span>
     </label>
@@ -242,11 +245,18 @@
   {# I-19 / D-36 / D-37 / D-38 (msg-146 §3):
      * 値域は Prismind に登録済の identity のみ (`_participant_choices_registered`).
      * `pr-gate-relay` 等の非 identity は自動的に絞られる (拒否リスト無し).
-     * 既定は駐機著者、ただし駐機著者が未登録なら "宛先を送らない" に demote.
+     * 既定は decision_next が決める (2026-12-06): 選んだ選択肢の推定 →
+       (未選択なら推奨の選択肢の推定) → 直前に作業していた人 → "宛先を送らない".
+       選択肢の radio の data-next と select の data-fallback を
+       static/js/decision.js が読み、選んだ選択肢に合わせて切り替える.
+       人が select を触ったら以後は切り替えない (data-touched).
      * Prismind 不達で候補が verify できない場合は fail-closed で外す
        (`verification_unavailable` が真のとき 1 行 notice を出す).
   #}
-  <select id="np-select" name="next_participant">
+  <select id="np-select" name="next_participant"
+          data-fallback="{{ next_fallback }}"
+          {% if next_touched %}data-touched="1"{% endif %}
+          aria-describedby="np-help">
     {% for name in participant_choices %}
       <option value="{{ name }}"
         {% if name == next_participant_value %}selected{% endif %}>{{ name }}</option>
@@ -258,6 +268,15 @@
     <option value="{{ no_target_value }}"
       {% if next_participant_value == no_target_value %}selected{% endif %}>{{ no_target_label }}</option>
   </select>
+  <p id="np-help" class="decision-next-help">
+    {%- if next_hints -%}
+      既定は、選んだ選択肢から推定した担当です（選択肢を選ぶと切り替わります）。違うときは変えてください。
+    {%- elif next_fallback -%}
+      既定は、このスレッドで直前に作業していた人です。違うときは変えてください。
+    {%- else -%}
+      既定の担当を決められませんでした。送り先を選んでください。
+    {%- endif -%}
+  </p>
   {% if verification_unavailable %}
     <div class="decision-verify-warning" role="status">
       宛先候補を検証できませんでした. 表示している候補は限定的です;
@@ -265,8 +284,8 @@
     </div>
   {% endif %}
   {# D-37 の「駐機著者が未登録なので既定を降格した」1 行は 2026-09-14 に
-     撤去した. 既定が常に "宛先を送らない" になった ∴ 降格が起きず, 説明
-     する対象が無い. D-38 の verification_unavailable は別物なので上に残る
+     撤去した. 既定の出どころは上の np-help が 1 行で言う.
+     D-38 の verification_unavailable は別物なので上に残る
      ——— あれは「測れなかった」で, 再試行で変わりうる.
   #}
   {# ★ D-35 (msg-146 §2): 送信は単一の primary ボタン. `name` 属性を

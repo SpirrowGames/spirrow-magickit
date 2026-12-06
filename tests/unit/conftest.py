@@ -195,3 +195,40 @@ def isolated_label_store(monkeypatch):
             os.unlink(db_path)
         except OSError:
             pass
+
+
+#: The production ``decision_next.schedule_for_material`` captured at import
+#: time (same reason as ``_REAL_GET_MATERIAL_STORE``). Tests of the scheduler
+#: itself call this.
+from magickit.web import decision_next as _decision_next_module  # noqa: E402
+
+REAL_SCHEDULE_FOR_MATERIAL = _decision_next_module.schedule_for_material
+
+
+@pytest.fixture(autouse=True)
+def isolate_decision_next_hints(monkeypatch, tmp_path):
+    """「次の担当」の推定を、本物の Lexora と ``data/magickit.db`` から切り離す。
+
+    推定は判断 UI を描くたびに (新鮮な材料があれば) 走る ∴ これが無いと
+    判断ページを描くだけのテストが本物の Lexora light (:8110) を叩き、
+    作業ツリーの ``data/magickit.db`` に結果を書く (2026-12-06 に実際に起きた)。
+
+    - 推定 (``infer_hints``) は既定で「推定なし」(``{}``) を返す AsyncMock。
+      推定を見たいテストは ``isolate_decision_next_hints.return_value = {...}``
+      か ``side_effect`` を差し替える (fixture の戻り値がその mock)。
+    - 保存先はテストごとの一時ファイル。
+    - 材料 PUT 後の裏の推定 (Conclair を読む) は既定で何もしない。
+      試すときは ``REAL_SCHEDULE_FOR_MATERIAL`` を使う。
+    """
+    from magickit.core.decision_next_hints import DecisionNextHintStore
+
+    store = DecisionNextHintStore(db_path=str(tmp_path / "decision_next_hints.db"))
+    monkeypatch.setattr(_decision_next_module, "_store", lambda settings: store)
+    infer = AsyncMock(return_value={})
+    monkeypatch.setattr(_decision_next_module, "infer_hints", infer)
+    monkeypatch.setattr(
+        _decision_next_module, "schedule_for_material", lambda *a, **k: None
+    )
+    _decision_next_module._INFLIGHT.clear()
+    yield infer
+    _decision_next_module._INFLIGHT.clear()
