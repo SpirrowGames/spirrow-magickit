@@ -209,8 +209,8 @@ async def test_branch_not_waiting_returns_200_and_link_to_chatroom():
     assert r.status_code == 200
     # No form here (this is the "not waiting" template branch).
     assert "判断待ちではありません" in r.text
-    # Chatroom link is present.
-    assert "/ui/projects/spirrow-magickit/threads/T-z" in r.text
+    # Chatroom link is present (Magickit's own view, not Conclair's /ui).
+    assert "/dashboard/chatroom?project=spirrow-magickit&amp;thread=T-z" in r.text
 
 
 @pytest.mark.asyncio
@@ -250,14 +250,14 @@ async def test_branch_generic_error_envelope_returns_503_not_404():
 
 @pytest.mark.asyncio
 async def test_branch_adapter_exception_returns_503():
-    """A transport-level failure (Conclair unreachable) → 503, with /ui link."""
+    """A transport-level failure (Conclair unreachable) → 503, with a thread link."""
     adapter = _adapter_raising(httpx.ConnectError("connection refused"))
     with patch.object(chatroom_tools, "_adapter", return_value=adapter):
         r = await _get("/dashboard/decisions/spirrow-magickit/T-x")
 
     assert r.status_code == 503
-    # /ui link surfaces so the user has somewhere to go.
-    assert "/ui/projects/spirrow-magickit/threads/T-x" in r.text
+    # The thread link surfaces so the user has somewhere to go.
+    assert "/dashboard/chatroom?project=spirrow-magickit&amp;thread=T-x" in r.text
 
 
 @pytest.mark.asyncio
@@ -280,11 +280,12 @@ async def test_branch_empty_messages_treated_as_not_waiting():
 
 @pytest.mark.asyncio
 async def test_percent_signs_in_thread_id_reach_ui_link_intact():
-    """The `/ui` link in the response has to survive percent-signs.
+    """The thread link in the response has to survive percent-signs.
 
     Increment 1's D-C (self-encoded location) still applies to the internal
-    ``/ui`` link this handler surfaces on the not_waiting / unavailable
-    template modes: we don't hand the URL to a re-quoting helper.
+    thread link this handler surfaces on the not_waiting / unavailable
+    template modes: we don't hand the URL to a re-quoting helper. (Since
+    2026-12-06 the link is Magickit's chatroom view, not Conclair's ``/ui``.)
     """
     adapter = _adapter_returning({
         "thread": {"title": "T-x", "status": "active"},
@@ -296,4 +297,4 @@ async def test_percent_signs_in_thread_id_reach_ui_link_intact():
 
     assert r.status_code == 200
     # The link back must re-encode the % as %25 to reach the correct thread.
-    assert "/ui/projects/p/threads/T%2520foo" in r.text
+    assert "/dashboard/chatroom?project=p&amp;thread=T%2520foo" in r.text

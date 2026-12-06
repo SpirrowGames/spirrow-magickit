@@ -533,7 +533,7 @@ async def test_decision_post_writes_label_after_answer(isolated_label_store, iso
         "_esc_target": "msg-2",
     })
     assert r.status_code == 303
-    assert r.headers["location"] == f"/ui/projects/{PROJECT}/threads/{THREAD}"
+    assert r.headers["location"] == f"/dashboard/chatroom?project={PROJECT}&thread={THREAD}"
     adapter.post_message.assert_called_once()
     rows = await history(isolated_label_store, "msg-2")
     assert len(rows) == 1
@@ -566,7 +566,7 @@ async def test_label_written_to_seen_target_with_target_moved_flag(isolated_labe
         "_esc_label": el.LABEL_BORDERLINE, "_esc_target": "msg-2",
     })
     assert r.status_code == 303
-    assert r.headers["location"] == f"/ui/projects/{PROJECT}/threads/{THREAD}"
+    assert r.headers["location"] == f"/dashboard/chatroom?project={PROJECT}&thread={THREAD}"
     rows = await history(isolated_label_store, "msg-2")
     assert len(rows) == 1 and rows[0]["target_moved"] is True
     assert await history(isolated_label_store, "msg-4") == []
@@ -634,7 +634,7 @@ async def test_tags_mismatch_saved_as_entered(isolated_label_store):
     r = await decision_post(fake_adapter([esc("msg-2")]), {
         "_esc_label": el.LABEL_SHOULD_ASK, "_esc_tags": ["impl_detail"], "_esc_target": "msg-2",
     })
-    assert r.headers["location"] == f"/ui/projects/{PROJECT}/threads/{THREAD}"
+    assert r.headers["location"] == f"/dashboard/chatroom?project={PROJECT}&thread={THREAD}"
     row = (await history(isolated_label_store, "msg-2"))[0]
     assert row["reason_tags"] == ["impl_detail"] and row["tags_mismatch"] is True
 

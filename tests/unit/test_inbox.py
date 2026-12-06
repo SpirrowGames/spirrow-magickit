@@ -18,12 +18,15 @@ What the inbox claims, and what is pinned here:
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
+from urllib.parse import parse_qs
 
 import httpx
 import pytest
 
+from magickit.config import Settings
 from magickit.core import board_lanes
 from magickit.core.board_lanes import BoardLaneStore
 from magickit.core.stop_ledger import StopLedgerStore
@@ -257,8 +260,9 @@ async def test_the_detail_shows_options_with_the_recommendation_badge(
 
     html = await _detail(temp_db_path)
 
-    assert "聞かれていること" in html and "どちらにしますか" in html
-    assert html.count('name="content"') == 2
+    assert "何を聞かれているか" in html and "どちらにしますか" in html
+    # 2 つの選択肢 + 「選択肢を選ばずに自由記述だけで送る」(判断ページと同じ)。
+    assert html.count('name="content"') == 3
     assert html.count(">推奨<") == 1
     assert html.index("設計を見直す") < html.index(">推奨<")  # 推奨は B に付く
     assert 'value="A: 今のまま進める"' in html
@@ -269,26 +273,62 @@ async def test_the_detail_shows_options_with_the_recommendation_badge(
     assert "<code>T-1</code>" in html and "<code>msg-9</code>" in html
 
 
+def _form_of(html: str) -> str:
+    start = html.index('<form method="post"')
+    return html[start : html.index("</form>", start) + len("</form>")]
+
+
 @pytest.mark.asyncio
-async def test_the_post_button_starts_disabled_until_an_option_is_chosen(
-    temp_db_path, monkeypatch, isolated_material_store
+@pytest.mark.parametrize("options", [OPTIONS, None])
+async def test_the_detail_draws_the_same_judgement_as_the_decision_page(
+    temp_db_path, monkeypatch, isolated_material_store, options
 ):
+    """Takahito 2026-12-06:「右側に出る判断詳細は独立した判断ページと同じ内容にして」。
+
+    材料の表示からフォームの最後まで、判断ページと 1 バイトも違わない
+    (同じ context 関数・同じ部品)。
+    """
     _no_deploys(monkeypatch)
-    await _seed(temp_db_path, isolated_material_store, options=OPTIONS)
+    await _seed(
+        temp_db_path, isolated_material_store, options=options, recommendation="A"
+    )
+    pane = await _detail(temp_db_path)
 
-    html = await _detail(temp_db_path)
+    page = await _decision_page(temp_db_path)
 
-    assert 'id="inbox-submit" disabled>裁定を投稿<' in html
-    assert 'data-has-choices="true"' in html
-    # No option is pre-checked: the person has to choose.
-    assert "checked" not in html.split('class="choice-group"')[1].split("</fieldset>")[0]
-    js = (STATIC / "js" / "inbox.js").read_text(encoding="utf-8")
-    assert "input[name='content']:checked" in js
-    assert "button.disabled = !ok" in js
+    body = page[page.index('<div class="decision-summary-slot">') :]
+    shared = body[: body.index("</form>") + len("</form>")]
+    assert shared in pane
+    assert _form_of(pane) == _form_of(page)
+
+
+async def _decision_page(temp_db_path, project="p", thread_id="T-1") -> str:
+    """The stand-alone decision page, read with the same stand-ins as ``_detail``."""
+    detail_adapter = _adapter(threads={"p": [_thread()]})
+    detail_adapter.get_thread.side_effect = None
+    detail_adapter.get_thread.return_value = {
+        "thread": _thread(),
+        "messages": [{"msg_id": "msg-9", "author": "Bohr", "type": "report",
+                      "content": "どちらにしますか\n\nNEXT: human"}],
+    }
+
+    async def _found(name, **_):
+        return chatroom_tools._IdentityLookup(
+            unavailable_reason=None, found=True, allowed_roles=()
+        )
+
+    with patch.object(chatroom_tools, "_adapter", return_value=detail_adapter), \
+         patch.object(decisions, "_resolve_identity", side_effect=_found):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=create_app()), base_url="http://test"
+        ) as client:
+            r = await client.get(f"/dashboard/decisions/{project}/{thread_id}")
+    assert r.status_code == 200, r.text
+    return r.text
 
 
 @pytest.mark.asyncio
-async def test_without_options_nothing_is_guessed_and_the_note_is_required(
+async def test_without_options_nothing_is_guessed(
     temp_db_path, monkeypatch, isolated_material_store
 ):
     _no_deploys(monkeypatch)
@@ -296,11 +336,12 @@ async def test_without_options_nothing_is_guessed_and_the_note_is_required(
 
     html = await _detail(temp_db_path)
 
-    assert 'class="choice-group"' not in html
+    assert "decision-choice-table" not in html
     assert ">推奨<" not in html
-    assert 'data-has-choices="false"' in html
-    assert f'name="content" value="{decisions._FREEFORM_ONLY_VALUE}"' in html
-    assert "補足を書くと投稿できます" in html
+    # 判断ページと同じく「自由記述だけで送る」だけが残り、それが選ばれている。
+    sentinel = f'name="content" value="{decisions._FREEFORM_ONLY_VALUE}"'
+    assert html.count('name="content"') == 1 and sentinel in html
+    assert "checked" in html.split(sentinel)[1].split(">")[0]
 
 
 @pytest.mark.asyncio
@@ -329,7 +370,10 @@ async def test_a_stale_material_lends_nothing_to_the_detail(
                           unavailable_reason=None, found=True, allowed_roles=())):
         d = await board.build_item_detail(card, settings=settings)
 
-    assert d["choices"] == [] and d["question"] == "" and d["recommendation"] is None
+    assert d["question"] == ""
+    judgement = d["judgement"]
+    assert judgement["material_state"] == "stale"
+    assert judgement["material"] is None and judgement["choice_options"] == []
     assert d["msg_id"] == "msg-12"
 
 
@@ -342,10 +386,90 @@ async def test_should_it_have_been_asked_uses_the_existing_label_wire(
 
     html = await _detail(temp_db_path)
 
-    assert "人に聞くべき判断だった？" in html
+    assert "この件は人に聞くべきだったか" in html
     assert 'name="_esc_target" value="msg-9"' in html
     assert 'name="_esc_label" value="should_ask"' in html
     assert 'name="_esc_label" value="should_not_ask"' in html
+
+
+@pytest.mark.asyncio
+async def test_the_pane_reads_the_material_once(
+    temp_db_path, monkeypatch, isolated_material_store
+):
+    """PR #150 gate round 1 Obj-2: 作業の説明と判断 UI は同じ 1 回の読みから。
+
+    2 回読むと、間で材料が差し替わったとき古い説明の下に新しい選択肢が並ぶ。
+    2 回目の読みが別の材料を返すようにしても、画面は 1 回目だけで描かれる。
+    """
+    _no_deploys(monkeypatch)
+    await _seed(temp_db_path, isolated_material_store, options=OPTIONS,
+                parked_lane="operator_work")
+
+    def _material(task: str, label: str) -> dict:
+        return {
+            "head_msg_id": "msg-9", "question": "どちらにしますか",
+            "parked_lane": "operator_work", "operator_task": task,
+            "options": [{"id": "A", "label": label, "gain": "", "loss": ""}],
+            "recommendation": None, "recommendation_reason": None, "unknowns": None,
+        }
+
+    load = AsyncMock(side_effect=[
+        (_material("古い作業の説明", "古い選択肢"), True),
+        (_material("新しい作業の説明", "新しい選択肢"), True),
+    ])
+    with patch.object(decisions, "_load_material", load):
+        html = await _detail(temp_db_path)
+
+    assert load.await_count == 1
+    assert "古い作業の説明" in html and "古い選択肢" in html
+    assert "新しい" not in html
+
+
+@pytest.mark.asyncio
+async def test_an_operator_task_is_shown_above_the_decision(
+    temp_db_path, monkeypatch, isolated_material_store
+):
+    """人手タスクの作業の説明は判断ページに無い ∴ 判断 UI の上に別に置く。"""
+    _no_deploys(monkeypatch)
+    await _seed(
+        temp_db_path,
+        isolated_material_store,
+        options=OPTIONS,
+        parked_lane="operator_work",
+        operator_task="sudo で env を書き換えてください",
+    )
+
+    html = await _detail(temp_db_path)
+
+    assert "頼まれている作業" in html
+    assert "sudo で env を書き換えてください" in html
+    assert html.index("頼まれている作業") < html.index('<form method="post"')
+
+
+@pytest.mark.asyncio
+async def test_not_the_humans_turn_shows_a_note_and_no_form(
+    temp_db_path, monkeypatch, isolated_material_store
+):
+    _no_deploys(monkeypatch)
+    await _seed(temp_db_path, isolated_material_store, options=OPTIONS)
+    settings = _settings(temp_db_path)
+    with patch.object(board, "ChatroomAdapter",
+                      return_value=_adapter(threads={"p": [_thread()]})):
+        context = await board.collect(settings, now=NOW)
+    (card,) = context["items"]
+    detail_adapter = _adapter()
+    detail_adapter.get_thread.side_effect = None
+    detail_adapter.get_thread.return_value = {
+        "thread": _thread(last_msg_id="msg-12"),
+        "messages": [{"msg_id": "msg-12", "author": "Bohr", "type": "handoff",
+                      "content": "x\n\nNEXT: Heisenberg",
+                      "next_participant": "Heisenberg"}],
+    }
+    with patch.object(chatroom_tools, "_adapter", return_value=detail_adapter):
+        d = await board.build_item_detail(card, settings=settings)
+
+    assert d["judgement"] is None
+    assert "人の番ではない" in d["form_note"]
 
 
 @pytest.mark.asyncio
@@ -622,3 +746,100 @@ def test_no_emoji_in_the_new_templates():
         text = (templates_dir / name).read_text(encoding="utf-8")
         assert not any(0x1F300 <= ord(ch) <= 0x1FAFF or 0x2600 <= ord(ch) <= 0x27BF
                        for ch in text), name
+
+
+# --- 送ったあとは受信箱に戻る (スレッドへ飛ばない, 2026-12-06) ---------------------
+
+
+async def _post_decision(data: dict[str, str]) -> httpx.Response:
+    adapter = AsyncMock()
+    adapter.post_message = AsyncMock(
+        return_value={"msg": {"msg_id": "msg-10", "type": "decide"}}
+    )
+    adapter.close = AsyncMock()
+    passing = AsyncMock(return_value=chatroom_tools._RoleDecision(error=None, role=None))
+    with patch.object(chatroom_tools, "_check_role_allowed", passing), \
+         patch.object(chatroom_tools, "_check_next_participant", AsyncMock(return_value=None)), \
+         patch.object(chatroom_tools, "_adapter", return_value=adapter):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=create_app()), base_url="http://test"
+        ) as client:
+            return await client.post("/ui/projects/p/threads/T-1/messages", data=data)
+
+
+_DECIDE = {
+    "type": "decide",
+    "author": "human",
+    "_decision_form": "1",
+    "content": "A: 今のまま進める",
+    "_freeform": "",
+    "next_participant": "Heisenberg",
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "return_to",
+    ["/dashboard/decisions", "/dashboard/decisions?tab=doing&type=decision"],
+)
+async def test_a_posted_decision_lands_back_on_the_inbox_with_a_notice(return_to):
+    chatroom_tools.configure(Settings())
+    try:
+        r = await _post_decision({**_DECIDE, "_return_to": return_to})
+    finally:
+        chatroom_tools._settings = None
+
+    assert r.status_code == 303
+    location = r.headers["location"]
+    path, _, query = location.partition("?")
+    assert path == "/dashboard/decisions"
+    params = parse_qs(query)
+    assert params["posted_project"] == ["p"] and params["posted_thread"] == ["T-1"]
+    assert params["posted_msg"] == ["msg-10"]
+    if "tab=doing" in return_to:  # 今のタブ・絞り込みは保つ
+        assert params["tab"] == ["doing"] and params["type"] == ["decision"]
+
+
+@pytest.mark.asyncio
+async def test_the_inbox_says_what_was_posted_and_links_into_magickit(temp_db_path, monkeypatch):
+    _no_deploys(monkeypatch)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=create_app()), base_url="http://test"
+    ) as client:
+        r = await client.get(
+            "/dashboard/decisions?posted_project=p&posted_thread=T-1&posted_msg=msg-10"
+        )
+
+    assert r.status_code == 200
+    assert "裁定を投稿しました" in r.text
+    assert 'href="/dashboard/chatroom?project=p&amp;thread=T-1#msg-10"' in r.text
+
+
+@pytest.mark.asyncio
+async def test_a_crafted_notice_cannot_link_elsewhere(temp_db_path, monkeypatch):
+    _no_deploys(monkeypatch)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=create_app()), base_url="http://test"
+    ) as client:
+        r = await client.get(
+            "/dashboard/decisions",
+            params={"posted_project": "javascript:alert(1)", "posted_thread": "<b>x</b>"},
+        )
+
+    assert r.status_code == 200
+    assert "裁定を投稿しました" in r.text
+    assert "<b>x</b>" not in r.text and "&lt;b&gt;x&lt;/b&gt;" in r.text
+    assert "スレッドで確認する" not in r.text  # 行き先を組めない id ∴ リンクなし
+
+
+def test_the_notice_is_dropped_from_the_url_after_it_is_shown():
+    js = (STATIC / "js" / "inbox.js").read_text(encoding="utf-8")
+    assert "posted_" in js and "remember()" in js
+
+
+def test_the_chatroom_view_scrolls_to_the_linked_message():
+    js = (STATIC / "js" / "chatroom.js").read_text(encoding="utf-8")
+    assert "location.hash" in js and "revealAnchor()" in js
+    # 最初の読み込みに行き先を渡す (サーバがそこを含む範囲を返す。
+    # test_chatroom_view.test_a_linked_older_message_is_in_the_first_window)
+    assert "htmx:configRequest" in js and "parameters.anchor = pendingAnchor" in js

@@ -5,8 +5,9 @@
  * #inbox-state に置き、poll はそれを hx-include で送る。
  *
  * どのリンクも実 URL を持つ: JS が無ければ全体の再読み込みで同じ画面が開く。
- * ここでしているのは、それを部分更新に置き換えることと、
- * 「選択肢を選ぶまで投稿できない」の 2 つだけ。
+ * ここでしているのは、それを部分更新に置き換えることと、判断を送ったあと
+ * 今のタブ・絞り込みへ戻すことだけ。詳細の判断フォームは判断ページと同じ
+ * 部品 (partials/decision_judgement.html)。
  */
 (function () {
     "use strict";
@@ -121,11 +122,6 @@
             window.__inboxBusy = false;
             refreshList();
         }
-        if (el && el.closest && el.closest("#inbox-decide-form")) updateSubmit();
-    });
-
-    document.addEventListener("input", function (e) {
-        if (e.target && e.target.closest && e.target.closest("#inbox-decide-form")) updateSubmit();
     });
 
     // 絞り込みの select を開いている間は poll を止める (開いた select が
@@ -141,29 +137,17 @@
         }
     });
 
-    /* 「裁定を投稿」は、選択肢を選ぶまで押せない。選択肢の無い項目
-     * (材料なし・古い材料) は、補足を書くまで押せない。 */
-    function updateSubmit() {
-        var form = document.getElementById("inbox-decide-form");
-        var button = document.getElementById("inbox-submit");
-        if (!form || !button) return;
-        var ok;
-        if (form.getAttribute("data-has-choices") === "true") {
-            ok = !!form.querySelector("input[name='content']:checked");
-        } else {
-            var text = form.querySelector("textarea[name='_freeform']");
-            ok = !!(text && text.value.trim());
-        }
-        button.disabled = !ok;
-    }
-
-    // 投稿後に今のタブ・絞り込みへ戻る。
+    // 投稿後に今のタブ・絞り込みへ戻る (選択は外す: 送った項目は一覧から消える)。
     document.addEventListener("submit", function (e) {
         var form = e.target;
-        if (!form || form.id !== "inbox-decide-form") return;
+        if (!form || !form.closest || !form.closest("#inbox-detail")) return;
         var back = form.querySelector("input[name='_return_to']");
         if (back) back.value = pageUrl(true);
     });
+
+    // 投稿直後の「投稿しました」は 1 回だけ: 再読み込みで出し直さないよう
+    // URL から posted_* を外す (表示はサーバが描いたまま残る)。
+    if (/[?&]posted_/.test(location.search)) remember();
 
     document.body.addEventListener("inbox-detail-refresh", function () {
         loadDetail(get("sel"));
@@ -173,7 +157,8 @@
         var target = e.detail && e.detail.target;
         if (!target) return;
         if (target.id === "inbox-detail") {
-            updateSubmit();
+            // 詳細は中だけスクロールする箱 (PC)。別の項目を開いたら先頭から。
+            target.scrollTop = 0;
             if (scrollToDetail) {
                 scrollToDetail = false;
                 scrollTo(target);

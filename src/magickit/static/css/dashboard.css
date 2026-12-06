@@ -1338,6 +1338,8 @@ textarea {
    外にある (書きかけの補足を消さないため)。 */
 
 .alert-warn { background: var(--warn-bg); color: var(--warn-text); }
+.alert-success { background: var(--ok-bg); color: var(--ok-text); }
+.inbox-posted a { font-weight: 600; }
 
 .inbox {
     display: grid;
@@ -1352,7 +1354,18 @@ textarea {
 .inbox-listwrap > .loading { grid-area: list; }
 .inbox-toolbar { grid-area: toolbar; }
 .inbox-list { grid-area: list; min-width: 0; }
-.inbox-detail { grid-area: detail; min-width: 0; position: sticky; top: 16px; }
+/* 詳細は判断ページと同じ中身 (比較表・推奨の理由・ラベル欄…) を描くので
+   画面より高くなる。sticky のまま中だけスクロールさせる: 高い sticky は
+   一覧を下まで送らないと下端 (送信ボタン) に届かない。 */
+.inbox-detail {
+    grid-area: detail;
+    min-width: 0;
+    position: sticky;
+    top: 16px;
+    max-height: calc(100vh - 32px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+}
 
 .inbox-toolbar {
     display: flex;
@@ -1625,7 +1638,7 @@ textarea {
         grid-template-columns: minmax(0, 1fr);
         grid-template-areas: "toolbar" "list" "detail";
     }
-    .inbox-detail { position: static; scroll-margin-top: 12px; }
+    .inbox-detail { position: static; max-height: none; overflow: visible; scroll-margin-top: 12px; }
     .inbox-row { scroll-margin-top: 12px; }
     .detail-back {
         display: inline-flex;
@@ -2008,7 +2021,8 @@ textarea {
 .chat-messages { display: flex; flex-direction: column; gap: 18px; }
 .msg-older { display: flex; align-items: center; gap: 10px; font-size: 13px; }
 .msg { display: flex; gap: 12px; min-width: 0; scroll-margin-top: 16px; }
-.msg:target .msg-main { box-shadow: 0 0 0 3px var(--accent-ring); border-radius: var(--radius-sm); }
+.msg:target .msg-main,
+.msg.is-anchor .msg-main { box-shadow: 0 0 0 3px var(--accent-ring); border-radius: var(--radius-sm); }
 .msg-avatar {
     flex: none;
     display: inline-flex;

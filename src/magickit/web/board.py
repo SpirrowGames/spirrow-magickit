@@ -334,6 +334,15 @@ def _actor(request: Request) -> str | None:
 _PR_URL = "https://github.com/{owner}/{repo}/pull/{number}"
 
 
+def chatroom_project_url(project: str) -> str:
+    """プロジェクトのスレッド一覧 = Magickit のチャットルーム。
+
+    スレッド 1 本なら ``decisions._thread_page_url``。どちらも Conclair の
+    ``/ui`` ではなく Magickit の中を指す (サイドバーから外れない)。
+    """
+    return f"/dashboard/chatroom?project={quote(project, safe='')}"
+
+
 @dataclass(frozen=True)
 class CardLink:
     """カードから出ていく脇道 1 本 (題名のリンクとは別)。
@@ -584,7 +593,7 @@ async def _collect_decisions(
                 # 宛先誤りで次にやるのは宛先の付け直し ∴ スレッドそのものへ。
                 links.append(
                     CardLink(
-                        href=f"/ui/projects/{project}/threads/{thread_id}",
+                        href=decisions._thread_page_url(str(project), str(thread_id)),
                         label="チャットルーム",
                         title=f"{project} / {thread_id}",
                     )
@@ -875,7 +884,7 @@ async def _collect_summons(
                     key=f"summon:{project}",
                     kind="summon",
                     title=_SUMMON_MALFORMED_TITLE,
-                    href=f"/ui/projects/{project}/threads",
+                    href=chatroom_project_url(str(project)),
                     note="active_summon が契約の形をしていません。Conclair の値を確認してください。",
                     note_full=raw_repr,
                     project=project,
@@ -1104,7 +1113,7 @@ def _merge_card_from(
         if thread_status in ("resolved", "superseded"):
             status_hint = f" ({thread_status})"
         chatroom_link = CardLink(
-            href=f"/ui/projects/{project}/threads/{thread_id}",
+            href=decisions._thread_page_url(str(project), str(thread_id)),
             label=f"chatroom スレッド{status_hint}",
             title=f"{project} / {thread_id}",
         )
@@ -2232,9 +2241,31 @@ async def board_page(request: Request) -> HTMLResponse:
             "done_days": settings.board_done_days,
             "ui_poll_seconds": settings.board_ui_poll_seconds,
             "state": state,
+            "posted": _posted_notice(request),
         },
         headers={"Cache-Control": _NO_STORE},
     )
+
+
+def _posted_notice(request: Request) -> dict[str, str] | None:
+    """判断を送った直後に出す 1 行 (``chatroom_writes`` が付ける ``posted_*``)。
+
+    表示するだけで何も書かない。値は autoescape で描き、リンクは
+    ``_thread_page_url`` で組み直す ∴ 細工した query でも別のページには飛ばない。
+    id の字種が受け口の許す範囲を外れるならリンクは付けない。
+    """
+    q = request.query_params
+    project = q.get("posted_project", "")
+    thread_id = q.get("posted_thread", "")
+    if not project or not thread_id:
+        return None
+    msg_id = q.get("posted_msg", "")
+    href = ""
+    if decisions._is_addressable_id(project) and decisions._is_addressable_id(thread_id):
+        href = decisions._thread_page_url(project, thread_id)
+        if msg_id and decisions._is_addressable_id(msg_id):
+            href += f"#{msg_id}"
+    return {"project": project, "thread": thread_id, "msg": msg_id, "href": href}
 
 
 async def _render_list(
@@ -2271,15 +2302,21 @@ async def board_item(request: Request, key: str = "") -> HTMLResponse:
     context = await collect_cached(settings)
     item = find_item(context, key) if key else None
     detail = await build_item_detail(item, settings=settings) if item else None
+    context: dict[str, Any] = {
+        "item": item,
+        "requested_key": key,
+        "d": detail,
+        "lane_choices": INBOX_TABS[:3],
+    }
+    if detail and detail.get("judgement"):
+        # 判断 UI の部品 (partials/decision_judgement.html) は判断ページと同じく
+        # context の最上位の名前 (project / material / choice_options …) を読む。
+        # 名前は上の 4 つと重ならない。
+        context.update(detail["judgement"])
     return templates.TemplateResponse(
         request,
         "partials/inbox_detail.html",
-        {
-            "item": item,
-            "requested_key": key,
-            "d": detail,
-            "lane_choices": INBOX_TABS[:3],
-        },
+        context,
         headers={"Cache-Control": _NO_STORE},
     )
 
@@ -2287,13 +2324,18 @@ async def board_item(request: Request, key: str = "") -> HTMLResponse:
 async def build_item_detail(
     item: Card | DoneCard, *, settings: Settings
 ) -> dict[str, Any]:
-    """詳細ペインの中身。判断の材料と投稿フォームはここで組む。
+    """詳細ペインの中身。
 
-    **判断ページ (``decisions``) の関数を呼ぶ** ——— 「人の番か」「材料は
-    新鮮か」「選択肢は何か」「宛先の候補」「聞くべきだったかの対象」を
-    2 つ目の実装で答えない。取れないものは出さない (推測で埋めない):
+    **判断待ちの判断は、判断ページと同じ中身を出す** (Takahito 2026-12-06:
+    「右側に出る判断詳細は独立した判断ページと同じ内容にして」)。中身は
+    ``decisions.build_judgement_context`` が組み、テンプレートも同じ部品
+    (``partials/decision_judgement.html``) を描く ∴ 2 つの画面が同じ判断に
+    違う中身 (簡潔版の有無・比較表・未確定事項・推奨の理由…) を出さない。
 
-    - 材料が新鮮でない・無い → 選択肢・推奨・「聞かれていること」を出さない
+    それ以外 (人の番でない・閉じた・読めない・deploy 承認など) はこれまで
+    どおり短い案内だけ。取れないものは出さない (推測で埋めない):
+
+    - 材料が新鮮でない・無い → 「聞かれていること」を出さない
     - スレッドが読めない → フォームを出さず、判断ページと chatroom へ案内
     """
     out: dict[str, Any] = {
@@ -2302,21 +2344,14 @@ async def build_item_detail(
         "msg_id": getattr(item, "head_msg_id", None),
         "question": "",
         "question_heading": "聞かれていること",
-        "choices": [],
-        "recommendation": None,
-        "recommendation_reason": "",
-        "form": False,
+        # 人手タスクで材料に作業の説明が付いているとき。判断ページには出ない
+        # 欄なので、判断 UI の上に別に置く (落とすと読めなくなる)。
+        "operator_task": "",
         "form_note": "",
         "fetch_error": "",
-        "participant_choices": [],
-        "default_target": decisions.NO_TARGET_VALUE,
-        "no_target_value": decisions.NO_TARGET_VALUE,
-        "no_target_label": decisions.NO_TARGET_LABEL,
-        "freeform_only_value": decisions._FREEFORM_ONLY_VALUE,
-        "esc": None,
-        "esc_yes": None,
-        "esc_no": None,
-        "verification_unavailable": False,
+        # 判断 UI の context (``decisions.build_judgement_context``)。人の番の
+        # 判断のときだけ入る。
+        "judgement": None,
     }
     project, thread_id = item.project, item.thread_id
     if project and thread_id and decisions._is_addressable_id(str(project)) and (
@@ -2357,13 +2392,9 @@ async def build_item_detail(
     material, _ok = await decisions._load_material(str(project), str(thread_id))
     fresh = decisions._classify_judgement_state(material, head) == "fresh"
     if fresh and material:
+        out["question"] = str(material.get("question") or "")
         if item.ask == ASK_OPERATOR_WORK and material.get("operator_task"):
-            out["question"] = str(material.get("operator_task") or "")
-        else:
-            out["question"] = str(material.get("question") or "")
-        out["choices"] = decisions._choice_options_from_material(material)
-        out["recommendation"] = material.get("recommendation") or None
-        out["recommendation_reason"] = str(material.get("recommendation_reason") or "")
+            out["operator_task"] = str(material.get("operator_task") or "")
 
     write_state = decisions._thread_write_state(thread_meta)
     if not messages or write_state != "open":
@@ -2380,31 +2411,16 @@ async def build_item_detail(
         )
         return out
 
-    parked_author = decisions._parked_author(messages[-1])
-    choices, _unknown, unavailable = await decisions._participant_choices_registered(
-        messages, parked_author
-    )
-    out["participant_choices"] = choices
-    out["default_target"] = decisions._resolve_default_target(parked_author, choices)
-    out["verification_unavailable"] = unavailable
-    out["form"] = True
-
-    # 「人に聞くべき判断だった？」は既存のラベル口 (``_esc_label``) に載せる。
-    # 対象が決まらなければ出さない (判断ページと同じ規則)。
-    from magickit.web import escalation_labels as el
-
-    esc = await el.build_judgement_label_fields(
+    out["judgement"] = await decisions.build_judgement_context(
         project=str(project),
         thread_id=str(thread_id),
+        thread_ui_url=out["thread_ui_url"],
         messages=messages,
         thread_meta=thread_meta,
+        # 上で「聞かれていること」「頼まれている作業」を出したのと同じ材料。
+        # 読み直すと、間で差し替わったとき古い説明と新しい選択肢が並ぶ。
         material=material,
-        submitted=None,
     )
-    if esc:
-        out["esc"] = esc
-        out["esc_yes"] = el.LABEL_SHOULD_ASK
-        out["esc_no"] = el.LABEL_SHOULD_NOT_ASK
     return out
 
 

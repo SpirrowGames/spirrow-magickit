@@ -908,7 +908,9 @@ def test_i21_no_anchor_tag_inside_decision_choice_label():
     from pathlib import Path
     import re
 
-    src = Path("src/magickit/templates/decisions_thread.html").read_text(
+    # 判断 UI 本体は 2026-12-06 に部品へ切り出した (判断ページと、やることの
+    # 右ペインが同じものを描く)。lint はその部品を読む。
+    src = Path("src/magickit/templates/partials/decision_judgement.html").read_text(
         encoding="utf-8"
     )
     # A crude but effective scan: every ``<label class="decision-choice"...``
@@ -1041,7 +1043,9 @@ def test_i21_lint_actually_matches_something():
     from pathlib import Path
     import re
 
-    src = Path("src/magickit/templates/decisions_thread.html").read_text(
+    # 判断 UI 本体は 2026-12-06 に部品へ切り出した (判断ページと、やることの
+    # 右ペインが同じものを描く)。lint はその部品を読む。
+    src = Path("src/magickit/templates/partials/decision_judgement.html").read_text(
         encoding="utf-8"
     )
     labels = re.findall(

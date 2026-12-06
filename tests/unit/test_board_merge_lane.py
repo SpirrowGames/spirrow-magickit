@@ -225,7 +225,7 @@ async def test_open_ledger_renders_ledger_attached_with_chatroom_primary(
     assert board.MERGE_STATE_LEDGER_ATTACHED in cards[0].fingerprint
     assert "gate スレッド" in cards[0].detail
     # Primary link points at chatroom.
-    assert cards[0].href.startswith("/ui/projects/")
+    assert cards[0].href.startswith("/dashboard/chatroom?project=")
     # GitHub is a secondary link.
     assert any("GitHub" in link.label for link in cards[0].links)
 
@@ -267,7 +267,7 @@ async def test_closed_ledger_still_renders_ledger_attached(
     chatroom = [ln for ln in cards[0].links if "GitHub" not in ln.label]
     if chatroom:  # secondary if primary is chatroom
         pass  # subtitle carries the "verify" guidance
-    assert cards[0].href.startswith("/ui/projects/")
+    assert cards[0].href.startswith("/dashboard/chatroom?project=")
 
 
 # --- fallback project name (Obj 1) -----------------------------------------
