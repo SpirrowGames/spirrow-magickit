@@ -831,6 +831,8 @@ async def chatroom_page(
             "project": chosen,
             "filter": filter_,
             "thread_id": thread,
+            # 判断ページから STOP: done で送った直後の 1 行 (decisions.stop_done_hint)。
+            "stop_done_hint": decisions.stop_done_hint(request),
         },
     )
     if chosen and chosen != remembered:

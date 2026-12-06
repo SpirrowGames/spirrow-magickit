@@ -26,6 +26,7 @@
 <div class="alert alert-success inbox-posted" role="status">
     裁定を投稿しました（{{ posted.project }} / {{ posted.thread }}{% if posted.msg %} · {{ posted.msg }}{% endif %}）。
     {% if posted.href %}<a href="{{ posted.href }}">スレッドで確認する →</a>{% endif %}
+    {% if posted.hint %}<div class="inbox-posted-hint">{{ posted.hint }}</div>{% endif %}
 </div>
 {% endif %}
 

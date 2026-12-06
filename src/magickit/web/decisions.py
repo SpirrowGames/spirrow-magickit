@@ -921,6 +921,43 @@ def _thread_page_url(project: str, thread_id: str) -> str:
     )
 
 
+#: 判断ページから ``STOP: done`` で終わり close しない投稿が成功したとき、
+#: 着地先 (受信箱 / スレッドのページ / ラベル画面) に出す 1 行。
+#: T-decision-page-stop-done-close-hint (起票 msg-2078 の逐語、設計 msg-2156 /
+#: msg-2158 4')。文面はこの定数にだけある: URL が運ぶのは下の固定の識別値で、
+#: 文面そのものは運ばない ∴ query を細工しても別の文面は出せない
+#: (tests/unit/test_stop_done_close_hint.py::test_a_crafted_hint_value_shows_nothing)。
+STOP_DONE_OPEN_HINT = (
+    "STOP: done を記録しました。このスレッドは自動では close されません。"
+    "閉じるには、権限のある owner による close が必要です。"
+)
+#: 303 の行き先に付ける query の名前と値。``posted_`` で始める: 受信箱の
+#: ``inbox.js`` は表示のあと ``posted_*`` を URL から外す ∴ 再読み込みで出し直さない。
+POSTED_HINT_PARAM = "posted_hint"
+STOP_DONE_OPEN_HINT_VALUE = "stop_done_open"
+
+
+def wants_stop_done_hint(body: str, closes_thread_norm: str | None) -> bool:
+    """送った本文が決着の終端形で終わり、close を伴わないか。
+
+    判断ページ経路で投稿が成功した後にだけ呼ぶ (呼び出し側の責務)。本文の
+    判定は ``_ends_with_stop_done`` と同じ規則 (mindwire が決着と読む形)。
+    owner や権限は見ない: 文面は owner の種類で変わらない。
+    """
+    return closes_thread_norm is None and _ends_with_stop_done(body)
+
+
+def stop_done_hint(request: Request) -> str | None:
+    """query の ``posted_hint`` が固定の識別値と完全一致するときだけ文面を返す。
+
+    それ以外の値・値なしは ``None``。表示する 3 画面 (受信箱・チャットルーム・
+    ラベル画面) はすべてこれを呼ぶ (判定を 1 か所に置く)。
+    """
+    if request.query_params.get(POSTED_HINT_PARAM) == STOP_DONE_OPEN_HINT_VALUE:
+        return STOP_DONE_OPEN_HINT
+    return None
+
+
 def _conclair_thread_url(project: str, thread_id: str) -> str:
     """Conclair 自身のスレッド画面 (``/ui``。Magickit の proxy 越し)。
 

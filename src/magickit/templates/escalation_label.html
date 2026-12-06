@@ -35,6 +35,11 @@
   <p class="label-product">{{ project }}</p>
   <h1>ラベル — <code>{{ thread_id }}</code></h1>
 
+  {# 回答の投稿は成功している。ラベルの成否とは別に出す (decisions.stop_done_hint)。 #}
+  {% if stop_done_hint %}
+    <div class="label-note label-stop-done-hint" role="status">{{ stop_done_hint }}</div>
+  {% endif %}
+
   {% if error_message %}
     <div class="label-error" role="alert">
       <strong>保存できませんでした。</strong> {{ error_message }}

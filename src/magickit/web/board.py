@@ -2265,7 +2265,14 @@ def _posted_notice(request: Request) -> dict[str, str] | None:
         href = decisions._thread_page_url(project, thread_id)
         if msg_id and decisions._is_addressable_id(msg_id):
             href += f"#{msg_id}"
-    return {"project": project, "thread": thread_id, "msg": msg_id, "href": href}
+    return {
+        "project": project,
+        "thread": thread_id,
+        "msg": msg_id,
+        "href": href,
+        # STOP: done で送り close しなかったときの 1 行 (固定文面、それ以外は None)。
+        "hint": decisions.stop_done_hint(request),
+    }
 
 
 async def _render_list(
