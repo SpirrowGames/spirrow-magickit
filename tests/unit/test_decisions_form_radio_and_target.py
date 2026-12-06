@@ -36,6 +36,8 @@ tests that do not care about the filter.
 
 from __future__ import annotations
 
+import re
+
 import asyncio
 from types import SimpleNamespace
 from typing import Any
@@ -498,10 +500,15 @@ async def test_d36_uses_shared_lookup_identity_not_a_new_registry(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_d37_default_is_no_target_when_parked_author_is_pr_gate_relay():
-    """End-to-end: a thread whose parked author is ``pr-gate-relay`` renders
-    the select with "宛先を送らない" selected (not ``human``, not
-    ``pr-gate-relay``). Direct fixture for the msg-131 case."""
+async def test_d37_default_skips_pr_gate_relay_and_human():
+    """End-to-end: a thread whose parked author is ``pr-gate-relay`` must not
+    default to ``human`` or ``pr-gate-relay``. Direct fixture for the msg-131
+    case.
+
+    Since 2026-12-06 the default is no longer "宛先を送らない": with no
+    material (∴ no per-option estimate) it is the last person who worked in
+    the thread among ``decisions.next_fallback_authors`` -- here Bohr.
+    """
     payload = {
         "thread": {"title": "T-d37", "status": "active"},
         "messages": [
@@ -525,18 +532,11 @@ async def test_d37_default_is_no_target_when_parked_author_is_pr_gate_relay():
         r = await _get(f"/dashboard/decisions/{PROJECT}/{THREAD}")
 
     assert r.status_code == 200
-    # The "no target" option is present and is the ``selected`` one.
-    marker = 'value=""'
-    # There should be an option with value="" and it should be selected.
-    # Look for the specific option element.
+    # The "no target" option is still offered.
     assert '<option value=""' in r.text
-    # The "no target" option carries the ``selected`` attribute.
-    idx = r.text.find(decision_page.NO_TARGET_LABEL)
-    assert idx != -1
-    # Look back for the ``<option`` tag and verify ``selected`` is between.
-    open_idx = r.text.rfind("<option", 0, idx)
-    assert open_idx != -1
-    assert "selected" in r.text[open_idx:idx]
+    selected = re.findall(r'<option value="([^"]*)"\s*selected', r.text)
+    assert selected == ["Bohr"]
+    assert "pr-gate-relay" not in re.findall(r'<option value="([^"]*)"', r.text)
 
 
 # --- D-37 (the *line*): Prismind is UP, parked author is UNREGISTERED ----
@@ -908,7 +908,9 @@ def test_i21_no_anchor_tag_inside_decision_choice_label():
     from pathlib import Path
     import re
 
-    src = Path("src/magickit/templates/decisions_thread.html").read_text(
+    # 判断 UI 本体は 2026-12-06 に部品へ切り出した (判断ページと、やることの
+    # 右ペインが同じものを描く)。lint はその部品を読む。
+    src = Path("src/magickit/templates/partials/decision_judgement.html").read_text(
         encoding="utf-8"
     )
     # A crude but effective scan: every ``<label class="decision-choice"...``
@@ -1041,7 +1043,9 @@ def test_i21_lint_actually_matches_something():
     from pathlib import Path
     import re
 
-    src = Path("src/magickit/templates/decisions_thread.html").read_text(
+    # 判断 UI 本体は 2026-12-06 に部品へ切り出した (判断ページと、やることの
+    # 右ペインが同じものを描く)。lint はその部品を読む。
+    src = Path("src/magickit/templates/partials/decision_judgement.html").read_text(
         encoding="utf-8"
     )
     labels = re.findall(

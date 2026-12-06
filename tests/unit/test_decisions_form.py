@@ -301,9 +301,12 @@ async def test_i12_freeform_only_content_is_composed_from_textarea():
             },
         )
 
-    # decision-post success → 303 to the /ui thread page (spec §3.7).
+    # decision-post success without ``_return_to`` → 303 to the thread page
+    # (spec §3.7). Since 2026-12-06 that page is Magickit's chatroom view.
     assert r.status_code == 303
-    assert r.headers["location"] == f"/ui/projects/{PROJECT}/threads/{THREAD}"
+    assert r.headers["location"] == (
+        f"/dashboard/chatroom?project={PROJECT}&thread={THREAD}"
+    )
 
     # Body reached Conclair with freeform + D-30 append. Sentinel was
     # stripped (not leaked into the composed body).

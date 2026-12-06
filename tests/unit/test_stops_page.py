@@ -189,7 +189,7 @@ async def test_unit_links_by_kind(temp_db_path, monkeypatch):
 
     rows = {r.unit: r for g in _host(context).groups for r in g.rows}
     thread = rows["thread:spirrow-x/T-y"]
-    assert thread.href == "/ui/projects/spirrow-x/threads/T-y"
+    assert thread.href == "/dashboard/chatroom?project=spirrow-x&thread=T-y"
     assert thread.external is False
     assert thread.next == "Bohr"
     pr = rows["pr:SpirrowGames/magickit#42"]
@@ -268,7 +268,7 @@ async def test_only_stalled_and_held_loops_are_listed(temp_db_path):
     assert context["held_count"] == 1
     long, short, _held = context["loops"]
     assert long.long is True and short.long is False  # 既定 24 時間
-    assert long.threads_href == "/ui/projects/stalled-long/threads"
+    assert long.threads_href == "/dashboard/chatroom?project=stalled-long"
 
 
 @pytest.mark.asyncio
@@ -405,7 +405,7 @@ async def test_the_page_renders_rows_links_blind_and_counts(temp_db_path):
 
     assert ">no motion<" in html
     assert ">gate pending<" in html
-    assert 'href="/ui/projects/spirrow-x/threads/T-y"' in html
+    assert 'href="/dashboard/chatroom?project=spirrow-x&amp;thread=T-y"' in html
     assert 'href="https://github.com/SpirrowGames/magickit/pull/42"' in html
     assert ">Bohr<" in html
     assert "2日" in html and "5時間" in html

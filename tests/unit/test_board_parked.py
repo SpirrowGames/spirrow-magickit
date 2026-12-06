@@ -18,9 +18,11 @@ only arrive this way. These tests pin what the inbox claims about them:
 
 from __future__ import annotations
 
+import html
+import re
 from datetime import datetime, timedelta
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from urllib.parse import unquote, urljoin, urlsplit
 
 import httpx
@@ -30,7 +32,7 @@ from starlette.routing import Match
 from magickit.core import board_lanes
 from magickit.core.parked_index import ParkedIndexStore
 from magickit.main import create_app
-from magickit.web import board, chatroom_proxy, decisions
+from magickit.web import board, chatroom_view, decisions
 from tests.route_table import _leaf_routes
 from tests.unit.test_board import (
     NOW,
@@ -303,10 +305,10 @@ async def test_the_fragment_escapes_thread_ids(temp_db_path, monkeypatch):
 #
 # PR #129 gate round 2: serialising an href is not the claim. The claim is that
 # a browser following it lands on the stored thread. So each test below takes
-# the href the board rendered, normalises it the way a browser does
-# (RFC 3986 dot-segment removal via urljoin), and routes it through the real
-# app -- the /ui proxy to a recording upstream, the decision page through the
-# router -- and checks the thread that arrives.
+# the href the board rendered, resolves it the way a browser does (RFC 3986
+# dot-segment removal via urljoin), and routes it through the real app -- the
+# chatroom view and the thread it loads, the decision page through the router
+# -- and checks the thread that arrives.
 
 #: Edge ids inside the accepted alphabet: dots that are *not* dot segments,
 #: and every allowed punctuation character.
@@ -317,23 +319,21 @@ def _browser_path(href: str) -> str:
     return urlsplit(urljoin("http://board.test/dashboard/decisions", href)).path
 
 
-class _RecordingUpstream:
-    """Stands in for the Conclair client behind the /ui proxy."""
-
-    def __init__(self) -> None:
-        self.paths: list[str] = []
-        self.base_url = "http://conclair.test"
-
-    async def request(self, method, path, **_):
-        self.paths.append(path)
-        return httpx.Response(200, text="ok")
+def _browser_url(href: str) -> str:
+    return urljoin("http://board.test/dashboard/decisions", href)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("thread_id", _ACCEPTED_IDS)
-async def test_the_thread_link_reaches_the_stored_thread_through_the_proxy(
+async def test_the_thread_link_opens_the_stored_thread_in_the_chatroom_view(
     temp_db_path, monkeypatch, thread_id
 ):
+    """The thread link is Magickit's chatroom view (2026-12-06), not Conclair's /ui.
+
+    The view loads the thread in a second request (``hx-get`` on
+    ``#chat-thread``) ∴ follow that one too and check which thread Conclair
+    was asked for.
+    """
     _no_deploys(monkeypatch)
     resp = await _put_via_receiver(temp_db_path, "p-1", [_row(thread_id)])
     assert resp.status_code == 200, resp.text
@@ -343,18 +343,31 @@ async def test_the_thread_link_reaches_the_stored_thread_through_the_proxy(
     with patch.object(board.chatroom_tools, "_adapter", return_value=_adapter()):
         detail = await board.build_item_detail(card, settings=_settings(temp_db_path))
     href = detail["thread_ui_url"]
-    path = _browser_path(href)
-    assert path == href  # nothing for a browser to normalise away
+    url = _browser_url(href)
+    assert url == "http://board.test" + href  # nothing for a browser to normalise away
+    assert urlsplit(url).path == "/dashboard/chatroom"
 
-    upstream = _RecordingUpstream()
-    monkeypatch.setattr(chatroom_proxy, "_get_client", lambda: upstream)
+    asked: list[tuple[str, str]] = []
+    view = AsyncMock()
+    view.list_project_summaries.return_value = {"items": [{"project": "p-1"}]}
+
+    async def _get_thread(*, project, thread_id, **_):
+        asked.append((project, thread_id))
+        return {"error_type": "ChatroomNotFoundError", "error": "test stand-in"}
+
+    view.get_thread.side_effect = _get_thread
+    monkeypatch.setattr(chatroom_view, "_adapter", lambda settings=None: view)
+    chatroom_view.clear_caches()
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=create_app()), base_url="http://board.test"
     ) as client:
-        got = await client.get(path)
+        page = await client.get(url)
+        assert page.status_code == 200
+        found = re.search(r'id="chat-thread"[^>]*?hx-get="([^"]+)"', page.text, re.S)
+        assert found, "the chatroom view did not ask for the thread"
+        got = await client.get(html.unescape(found.group(1)))
     assert got.status_code == 200
-    assert upstream.paths == [f"/ui/projects/p-1/threads/{thread_id}"]
-    assert urlsplit("http://conclair.test" + upstream.paths[0]).fragment == ""
+    assert asked == [("p-1", thread_id)]
 
 
 @pytest.mark.asyncio

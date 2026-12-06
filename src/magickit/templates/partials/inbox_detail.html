@@ -1,13 +1,15 @@
 {% from "partials/icons.html" import icon %}
 {#
-  受信箱の詳細ペイン。中身は board.build_item_detail が判断ページの関数で
-  組む。**取れないものは出さない** (選択肢・推奨・聞かれていることは、
-  新鮮な判断材料があるときだけ)。
+  受信箱の詳細ペイン。中身は board.build_item_detail が組む。
 
-  投稿は判断ページと同じ経路: POST /ui/projects/{p}/threads/{t}/messages に
-  `_decision_form=1`。合成・宛先の検査・gate・「聞くべきだったか」の記録は
-  すべて向こうで起きる。ここで足したのは `_return_to` (成功後に受信箱へ
-  戻る) だけ。失敗したときは判断ページが入力を保ったまま理由を出す。
+  人の番の判断は **判断ページと同じ部品** (partials/decision_judgement.html)
+  を描く (2026-12-06、Takahito:「右側に出る判断詳細は独立した判断ページと
+  同じ内容にして」)。投稿の経路・合成・宛先の検査・gate・「聞くべきだったか」
+  の記録もすべて判断ページと同じ。成功したら `_return_to` で受信箱へ戻る。
+  失敗したときは判断ページが入力を保ったまま理由を出す。
+
+  それ以外 (人の番でない・閉じた・読めない・deploy 承認など) は短い案内だけ。
+  **取れないものは出さない**。
 #}
 {#
   「一覧に戻る」は一覧と詳細が縦に積まれる幅 (768px 以下) でだけ見える。
@@ -54,6 +56,25 @@
         {% endfor %}
     </div>
 
+    {% if d.judgement %}
+    {#
+      人の番の判断: 判断ページと同じ部品を描く (2026-12-06)。中身の context は
+      board_item が最上位に展開している (decisions.build_judgement_context)。
+      判断ページに無い「人手タスクの作業の説明」だけ、上に別に置く。
+    #}
+    {% if d.operator_task %}
+    <section class="detail-ask">
+        <h3>頼まれている作業</h3>
+        <p class="pre-wrap">{{ d.operator_task }}</p>
+    </section>
+    {% endif %}
+    {% if item.changed %}
+    <p class="alert alert-warn">置いたときから中身が変わっています（新しい依頼かもしれません）。</p>
+    {% endif %}
+    <div class="decision-body">
+        {% include "partials/decision_judgement.html" %}
+    </div>
+    {% else %}
     {% if d.question %}
     <section class="detail-ask{% if d.done %} is-done{% endif %}">
         <h3>{{ d.question_heading }}</h3>
@@ -69,76 +90,13 @@
     <p class="alert alert-warn">{{ d.fetch_error }}</p>
     {% endif %}
 
-    {% if d.form %}
-    <form id="inbox-decide-form" class="detail-form" method="post"
-          action="/ui/projects/{{ item.project | urlencode }}/threads/{{ item.thread_id | urlencode }}/messages"
-          accept-charset="UTF-8"
-          data-has-choices="{{ 'true' if d.choices else 'false' }}">
-        <input type="hidden" name="_decision_form" value="1">
-        <input type="hidden" name="type" value="decide">
-        <input type="hidden" name="author" value="human">
-        <input type="hidden" name="_return_to" value="/dashboard/decisions">
-
-        {% if d.choices %}
-        <fieldset class="choice-group">
-            <legend>選択肢</legend>
-            {% for opt in d.choices %}
-            <label class="choice-card">
-                <input type="radio" name="content" value="{{ opt.value }}" class="choice-radio">
-                <span class="choice-body">
-                    <span class="choice-head">
-                        <span class="choice-id">{{ opt.id }}</span>
-                        <span class="choice-label pre-wrap">{{ opt.label }}</span>
-                        {% if d.recommendation == opt.id %}<span class="rec-badge">推奨</span>{% endif %}
-                    </span>
-                    {% if opt.gain %}<span class="choice-gain"><strong>得るもの</strong> <span class="pre-wrap">{{ opt.gain }}</span></span>{% endif %}
-                    {% if opt.loss %}<span class="choice-loss"><strong>失うもの</strong> <span class="pre-wrap">{{ opt.loss }}</span></span>{% endif %}
-                </span>
-            </label>
-            {% endfor %}
-            {% if d.recommendation_reason %}
-            <p class="choice-rec-reason"><strong>推奨の理由</strong> <span class="pre-wrap">{{ d.recommendation_reason }}</span></p>
-            {% endif %}
-        </fieldset>
-        {% else %}
-        {# 選択肢が無い (材料なし / 古い)。本文は補足だけで送る。 #}
-        <input type="hidden" name="content" value="{{ d.freeform_only_value }}">
-        {% endif %}
-
-        <label class="field-label" for="inbox-freeform">補足{% if not d.choices %}（この項目は選択肢が無いため、補足を書くと投稿できます）{% endif %}</label>
-        <textarea id="inbox-freeform" name="_freeform" rows="4"
-                  placeholder="判断の背景・条件・訂正など"></textarea>
-
-        <label class="field-label" for="inbox-target">次の担当</label>
-        <select id="inbox-target" name="next_participant">
-            {% for name in d.participant_choices %}
-            <option value="{{ name }}"{% if name == d.default_target %} selected{% endif %}>{{ name }}</option>
-            {% endfor %}
-            <option value="{{ d.no_target_value }}"{% if d.default_target == d.no_target_value %} selected{% endif %}>{{ d.no_target_label }}</option>
-        </select>
-        {% if d.verification_unavailable %}
-        <p class="field-help">宛先の候補を検証できませんでした。表示している候補は限定的です。</p>
-        {% endif %}
-
-        {% if d.esc %}
-        <fieldset class="esc-yesno">
-            <legend>人に聞くべき判断だった？</legend>
-            <input type="hidden" name="_esc_target" value="{{ d.esc.target_msg_id }}">
-            <label class="esc-option"><input type="radio" name="_esc_label" value="{{ d.esc_yes }}"{% if d.esc.selected_label == d.esc_yes %} checked{% endif %}> はい</label>
-            <label class="esc-option"><input type="radio" name="_esc_label" value="{{ d.esc_no }}"{% if d.esc.selected_label == d.esc_no %} checked{% endif %}> いいえ</label>
-        </fieldset>
-        {% endif %}
-    </form>
-    {% elif d.form_note and not d.done %}
+    {% if d.form_note and not d.done %}
     <p class="detail-note muted">{{ d.form_note }}</p>
+    {% endif %}
     {% endif %}
 
     {% if not d.done %}
     <div class="detail-actions">
-        {% if d.form %}
-        <button type="submit" form="inbox-decide-form" class="btn btn-primary btn-lg"
-                id="inbox-submit" disabled>裁定を投稿</button>
-        {% endif %}
         {% for value, label in lane_choices %}
         {% if value != item.lane %}
         <button type="button" class="btn btn-lg"
@@ -150,9 +108,6 @@
         {% endif %}
         {% endfor %}
     </div>
-    {% if d.form %}
-    <p class="field-help" id="inbox-submit-help">{% if d.choices %}選択肢を選ぶと投稿できます。{% else %}補足を書くと投稿できます。{% endif %}</p>
-    {% endif %}
     {% endif %}
 </article>
 {% endif %}

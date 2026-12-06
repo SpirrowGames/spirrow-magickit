@@ -223,8 +223,25 @@
         }
     });
 
+    // URL の #msg-123 (やること・判断ページ・停止からのリンク) の発言まで送る。
+    // スレッドはページの後から読み込まれる ∴ ブラウザ自身はそこへ飛べない。
+    // 最初に開いたスレッドで 1 回だけ (後で別のスレッドを開いたら関係ない)。
+    var pendingAnchor = location.hash ? decodeURIComponent(location.hash.slice(1)) : "";
+
+    function revealAnchor() {
+        if (!pendingAnchor) return;
+        var el = document.getElementById(pendingAnchor);
+        pendingAnchor = "";
+        if (!el || !el.classList.contains("msg")) return;
+        el.classList.add("is-anchor");
+        el.scrollIntoView({ block: "center" });
+    }
+
     document.addEventListener("htmx:afterSwap", function (e) {
-        if (e.detail.target && e.detail.target.id === "chat-thread") syncForm();
+        if (e.detail.target && e.detail.target.id === "chat-thread") {
+            syncForm();
+            revealAnchor();
+        }
     });
     syncForm();
 })();

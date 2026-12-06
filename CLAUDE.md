@@ -494,12 +494,57 @@ merge はどこからでもできるが、live にできるのは systemd と al
 - タブ `未対応 / 対応中 / 保留` は**僕の状態**で magickit が持つ (`core/board_lanes.py`、
   `new` は行の不在)。`完了` は**世界の状態** (live 集合から落ちた) ∴ 手では移せない
   (`POST /_lane` が `done` を拒否)。`board_seen` を毎描画 UPSERT するのはそのため
-- 詳細の選択肢・推奨・聞かれていることは**新鮮な材料からだけ**出す。無ければ出さない
-  (推測しない)。「裁定を投稿」は選択肢を選ぶまで disabled (`static/js/inbox.js`)
-- 投稿は判断ページと同じ経路 (`_decision_form=1`)。足したのは `_return_to` だけで、
-  `chatroom_writes._safe_return_to` が `/dashboard/decisions` 以外を拒否する (open redirect 防止)
+- **人の番の判断は、詳細ペインに判断ページと同じものを描く** (2026-12-06、Takahito:
+  「右側に出る判断詳細は独立した判断ページと同じ内容にして」)。context は
+  `decisions.build_judgement_context`、テンプレートは `partials/decision_judgement.html`、
+  見た目は `partials/decision_styles.html` ——— 判断ページと右ペインが**同じ 1 つ**を使う。
+  右ペイン用の簡略版を作り直さない (`test_the_detail_draws_the_same_judgement_as_the_decision_page`
+  がフォーム全体のバイト一致で固定)。判断ページに無いのは人手タスクの「頼まれている作業」だけで、
+  判断 UI の上に別に置く。人の番でない・閉じた・読めないときはフォームを出さず 1 行の案内
+- 詳細は PC 幅では sticky のまま**中だけスクロールする箱** (`max-height: calc(100vh - 32px)`)。
+  判断ページ相当の中身は画面より高く、sticky のままだと送信ボタンに届かない
+- 投稿は判断ページと同じ経路 (`_decision_form=1`)。**判断フォームは常に `_return_to` を持ち、
+  成功したら受信箱に戻る** (判断ページから送っても同じ。スレッドには飛ばない)。
+  `chatroom_writes._safe_return_to` が `/dashboard/decisions` 以外を拒否する (open redirect 防止)。
+  戻り先には `posted_project` / `posted_thread` / `posted_msg` が付き、受信箱が
+  「裁定を投稿しました」とスレッドへのリンクを 1 行出す (`board._posted_notice`。リンクは
+  id から組み直す ∴ query を細工しても別のページには飛ばない)。inbox.js が URL から外す
 - 「人に聞くべき判断だった？」は既存の escalation label (`_esc_label` = should_ask /
   should_not_ask) にそのまま載せている
+- **スレッドへのリンクはすべて Magickit のチャットルーム** (`/dashboard/chatroom?project=&thread=`、
+  `decisions._thread_page_url`。`#msg-N` を付けると `chatroom.js` がその発言まで送る)。
+  Conclair の `/ui` (サイドバーが無く戻れない) を指すのは、チャットルームの「Conclair UI で開く」
+  (`decisions._conclair_thread_url`) だけ
+
+#### 「次の担当」の既定 (`web/decision_next.py`, `core/decision_next_hints.py`)
+
+Takahito 2026-12-06:「NEXT は僕の裁定時点で決まっている。デフォルト値を入れておいてほしい。
+変更したいときは手動で変更する」。それまでの既定「宛先を送らない」は、選択肢の本文に `NEXT:` 行が
+無い ∴ 触らずに送ると I-20 で必ず拒否された。
+
+- **選択肢ごとに推定する**。宛先は「どの選択肢を選んだか」でほぼ決まる (同じスレッドでも
+  「設計を直す」なら Bohr、「実装する」なら Heisenberg)。スレッドの形 (駐機 msg の著者・
+  `NEXT:` 行・owner) から決める案は過去 92 件で 20〜45% (常に Bohr で 52%)。選択肢と直近 4 発言を
+  Lexora **light** に渡す推定は 53 件中 37 件 (70%) 一致 ∴ **初期値にしか使わない**
+- 作るのは**材料の PUT の直後に裏で** (`schedule_for_material`。スレッドが材料の head より
+  進んでいたら作らない)。画面を開いた時点で無ければ `decisions.next_hint_wait_seconds` (6s) だけ待ち、
+  間に合わなければ fallback で描いて推定は続ける。同じ材料の推定は同時に 1 本 (`_INFLIGHT`)。
+  結果は `decision_next_hints` table に `head_msg_id` 付きで 1 スレッド 1 行。**失敗も保存する**
+  (同じ材料で Lexora を叩き直さない)。出力は json_schema で id ごとに候補名の enum に縛り、
+  それでも `parse_hints` で照合し直す
+- 候補は `decisions.next_roles` (役割の説明。Prismind の persona は使えない) のうち
+  `next_participant_choices` にあり `human` でない名前。描画時に select の中身
+  (Prismind 登録済み) と突き合わせる (`usable_hints`)。**human / Fermi は既定にしない**
+  (止める宛先・決裁者で、触らずに送るとループが止まる)
+- 既定の決め方 (`initial_target`): 選んだ選択肢の推定 → 未選択なら推奨の選択肢の推定 →
+  `decisions.next_fallback_authors` (Bohr / Heisenberg) のうちスレッドで最後に発言した人 →
+  「宛先を送らない」。radio の `data-next` / select の `data-fallback` を `static/js/decision.js` が
+  読んで、選択肢を選ぶたびに select を切り替える。**人が select を触ったら (`data-touched`)
+  以後は切り替えない**。入力を保った再描画 (400) では最初から touched
+- **テストは本物の Lexora を叩かない**: `tests/unit/conftest.py` の `isolate_decision_next_hints`
+  (autouse) が `infer_hints` を AsyncMock (既定 `{}`) にし、保存先を一時ファイルにし、
+  `schedule_for_material` を no-op にする。これが無いと判断ページを描くテストが :8110 を叩き、
+  作業ツリーの `data/magickit.db` に書いた (実際に起きた)
 - 一覧は `collect_cached` (15s) — サイドバーの件数 (`/dashboard/_nav_counts`) と共有
 
 **読めないものは空欄にしない。** Conclair が読めなければ「0 件」ではなく判定不能と書く。
@@ -558,7 +603,7 @@ Thread spirrow-mindwire/T-unified-stop-watchdog。stall ledger (sg-tomtebo-01 �
 #### ページ側
 
 - **止まっているもの**: 全 host の行を 1 つの表に出す (対象 / 理由 / 止まってから / 次 / 送り元)。
-  `thread:{p}/{t}` は `/ui` のスレッドへ、`pr:{owner}/{repo}#{n}` は GitHub へリンク、
+  `thread:{p}/{t}` は Magickit のチャットルームのスレッドへ、`pr:{owner}/{repo}#{n}` は GitHub へリンク、
   他の kind は素の文字列。経過は 48 時間未満は時間、以上は日。`next_action` があれば「次」の欄に
   それを出す。blind は host ごとに「監視の入力を読めていません」の下に並べる。0 件なら
   「いま止まっているものはありません」
