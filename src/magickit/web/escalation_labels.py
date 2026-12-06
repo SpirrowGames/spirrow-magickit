@@ -127,21 +127,48 @@ LABEL_NONE_KEEP_DISPLAY = "変更しない（今のラベルのまま）"
 
 #: R2: ``should_not_ask`` のときの理由タグ。
 TAGS_SHOULD_NOT_ASK: tuple[tuple[str, str], ...] = (
-    ("not_in_rules", "五ヶ条のどれにも当たらない"),
+    # 表示に条の数を入れない: 条文が増えても文言を直さずに済む
+    # (T-decision-label-form-missing-article-6)。ワイヤ値は変えない。
+    ("not_in_rules", "どの条にも当たらない"),
     ("impl_detail", "実装の細部"),
     ("review_finding", "レビュー指摘への対応可否"),
     ("proceed_check", "聞くまでもない確認（「進めますか？」型）"),
     ("other", "その他"),
 )
-#: R2: ``should_ask`` のときの理由タグ (当たる条)。
-TAGS_SHOULD_ASK: tuple[tuple[str, str], ...] = tuple(
-    (f"rule_{n}", f"第 {n} 条") for n in range(1, 6)
+#: R2: ``should_ask`` のときの理由タグ (当たる条) — **互換表示専用**。
+#:
+#: 一覧が届く前の判断材料のためだけの互換表示。増やさない・変えない
+#: (T-decision-label-form-missing-article-6 rev.3 §A-4)。条文への追従は
+#: catalog の欄 (mindwire が判断材料と一緒に送る条文一覧、
+#: :func:`_rule_catalog_for`) だけが受け持つ。これは、判断材料に対応する
+#: 条文一覧を取得できないとき (材料が無い / hash が無い / その hash の一覧が
+#: 届いていない) に、それまで選べた ``rule_1``〜``rule_5`` を選べなくしない
+#: ためだけに残す。
+LEGACY_RULE_TAGS: tuple[tuple[str, str], ...] = (
+    ("rule_1", "第 1 条"),
+    ("rule_2", "第 2 条"),
+    ("rule_3", "第 3 条"),
+    ("rule_4", "第 4 条"),
+    ("rule_5", "第 5 条"),
 )
-_TAG_SET_FOR_LABEL: dict[str, frozenset[str]] = {
-    LABEL_SHOULD_NOT_ASK: frozenset(v for v, _ in TAGS_SHOULD_NOT_ASK),
-    LABEL_SHOULD_ASK: frozenset(v for v, _ in TAGS_SHOULD_ASK),
+_TAGS_SHOULD_NOT_ASK_SET: frozenset[str] = frozenset(v for v, _ in TAGS_SHOULD_NOT_ASK)
+
+#: 欄の種類 (:func:`_rule_catalog_for` の 1 つ目の値)。
+RULES_CATALOG = "catalog"
+RULES_LEGACY = "legacy"
+
+#: legacy の欄に添える 1 行 (msg-2065 Obj-3-1)。材料が無い / hash が無い /
+#: hash はあるが一覧が届いていない、のどれにも当てはまる文。
+LEGACY_RULES_NOTICE = (
+    "この判断材料に対応する条文一覧を取得できないため、従来の欄を表示しています"
+)
+#: 表示中の欄に無い旧タグを、チェック済みのまま描くときの添え書き。
+ORPHAN_TAG_SUFFIX = {
+    RULES_CATALOG: "（この版の条文には無い）",
+    RULES_LEGACY: "（条文未受信）",
 }
-_ALL_TAGS: frozenset[str] = frozenset().union(*_TAG_SET_FOR_LABEL.values())
+#: catalog の欄で見せる条文の先頭の長さ (全文は ``title`` 属性)。
+RULE_SUMMARY_MAX = 40
 
 #: 1 行メモの上限 (msg-1407 §1 ``note(≤200)``)。
 NOTE_MAX = 200
@@ -349,16 +376,99 @@ def label_input_from_form(
     )
 
 
-def _tags_mismatch(label: str, tags: list[str]) -> bool:
+def _tags_mismatch(label: str, tags: list[str], allowed_rule_ids: frozenset[str]) -> bool:
     """§3.3': ラベルとタグが合っていないか。合っていなくても保存はする。
+
+    ``allowed_rule_ids`` は ``should_ask`` の組 = 表示した欄の id (catalog の
+    id か :data:`LEGACY_RULE_TAGS`) と、対象の今のラベルにすでにある条の
+    タグ (:func:`_allowed_rule_ids`)。パターンでは許さない
+    (msg-2061 Obj-1-5): 一覧に無い ``rule_999`` は不整合。
 
     - ``should_ask`` / ``should_not_ask``: 自分の組以外のタグがあれば不整合。
     - ``borderline``: R2 にタグの組が無い ∴ どちらの組のタグも矛盾しない。
       知らないタグだけを不整合とする。
     - 未知のタグはどのラベルでも不整合。
     """
-    allowed = _TAG_SET_FOR_LABEL.get(label, _ALL_TAGS)
+    if label == LABEL_SHOULD_NOT_ASK:
+        allowed = _TAGS_SHOULD_NOT_ASK_SET
+    elif label == LABEL_SHOULD_ASK:
+        allowed = allowed_rule_ids
+    else:
+        allowed = _TAGS_SHOULD_NOT_ASK_SET | allowed_rule_ids
     return any(t not in allowed for t in tags)
+
+
+# ---------------------------------------------------------------------------
+# 当たる条の欄: catalog / legacy (T-decision-label-form-missing-article-6)
+# ---------------------------------------------------------------------------
+
+
+async def _rule_catalog_for(
+    material: dict[str, Any] | None,
+) -> tuple[str, list[dict[str, str]] | None]:
+    """この判断材料に使う当たる条の欄を決める唯一の場所。
+
+    - ``("catalog", rules)``: 材料に ``rules_hash`` があり、それと一致する
+      一覧が保存されているとき。fresh かどうかは見ない。他の hash の一覧に
+      切り替えない (msg-2061 Obj-1-2)。
+    - ``("legacy", None)``: それ以外のすべて (材料が無い / hash が無い /
+      一致する一覧が無い / store が読めない)。現在の版を推測して当てはめない。
+    """
+    rules_hash = material.get("rules_hash") if isinstance(material, dict) else None
+    if not isinstance(rules_hash, str) or not rules_hash:
+        return RULES_LEGACY, None
+    try:
+        rules = await decisions_module._get_material_store().get_rule_catalog(rules_hash)
+    except Exception as e:  # noqa: BLE001 - 読めなければ legacy (欄は出す)
+        logger.warning(
+            "escalation label: rule catalog read raised",
+            rules_hash=rules_hash, error=str(e),
+        )
+        return RULES_LEGACY, None
+    if not rules:
+        return RULES_LEGACY, None
+    return RULES_CATALOG, rules
+
+
+def _rule_number(rule_id: str) -> str:
+    return rule_id[len("rule_"):] if rule_id.startswith("rule_") else rule_id
+
+
+def _rule_summary(text: str) -> str:
+    """条文の最初の一文を ``RULE_SUMMARY_MAX`` 字で切ったもの。"""
+    first = re.split(r"(?<=。)|\n", text.strip(), maxsplit=1)[0].strip()
+    if len(first) > RULE_SUMMARY_MAX:
+        return first[:RULE_SUMMARY_MAX] + "…"
+    return first
+
+
+def _rule_choices(kind: str, rules: list[dict[str, str]] | None) -> list[tuple[str, str, str]]:
+    """表示する当たる条の欄 ``(value, 表示, title)``。並びは一覧の順。"""
+    if kind == RULES_CATALOG and rules:
+        return [
+            (
+                r["id"],
+                f"第 {_rule_number(r['id'])} 条 — {_rule_summary(r['text'])}",
+                r["text"],
+            )
+            for r in rules
+        ]
+    return [(v, text, "") for v, text in LEGACY_RULE_TAGS]
+
+
+def _allowed_rule_ids(
+    kind: str, rules: list[dict[str, str]] | None, current: dict[str, Any] | None
+) -> frozenset[str]:
+    """``should_ask`` で整合とみなす条の id (msg-2062 Obj-1-5 (i)+(ii))。
+
+    (i) 表示した欄の id と、(ii) 対象の今のラベルにすでに付いている条の
+    タグ (旧版にしか無い条を残すため) だけ。
+    """
+    ids = {v for v, _, _ in _rule_choices(kind, rules)}
+    for tag in (current or {}).get("reason_tags") or []:
+        if isinstance(tag, str) and decisions_module.RULE_ID_RE.fullmatch(tag):
+            ids.add(tag)
+    return frozenset(ids)
 
 
 def _current(history_rows: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -530,6 +640,7 @@ async def _write_label(
         return LabelOutcome(ok=False, error=verdict)
     cleared = submitted.label == LABEL_CLEARED
     tags = [] if cleared else list(submitted.tags)
+    kind, rules = (RULES_LEGACY, None) if cleared else await _rule_catalog_for(material)
     row = {
         "project": project,
         "thread_id": thread_id,
@@ -538,7 +649,13 @@ async def _write_label(
         "label": submitted.label,
         "reason_tags": tags,
         "note": None if cleared else submitted.note,
-        "tags_mismatch": False if cleared else _tags_mismatch(submitted.label, tags),
+        "tags_mismatch": (
+            False
+            if cleared
+            else _tags_mismatch(
+                submitted.label, tags, _allowed_rule_ids(kind, rules, _current(history))
+            )
+        ),
         "target_moved": target_moved,
         **_resolve_snapshot(history, material, target),
     }
@@ -671,11 +788,17 @@ def _field_context(
     escalated_by: str,
     current: dict[str, Any] | None,
     submitted: LabelInput | None,
+    rule_kind: str = RULES_LEGACY,
+    rules: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     """``partials/escalation_label_fields.html`` に渡す dict。
 
     初期選択: 送り直し (``submitted``) があればそれ。無ければ current の値
     (無ければ ``none``)。``cleared`` は current があるときだけ描画する。
+
+    当たる条の欄は ``rule_kind`` / ``rules`` (:func:`_rule_catalog_for`) から
+    描く。選ばれているタグのうち表示中の欄に無い条のタグは、チェック済みの
+    まま添え書き付きで足す (保存し直したときに黙って消さない)。
     """
     if submitted is not None:
         selected = submitted.label if submitted.label in WIRE_VALUES else LABEL_NONE
@@ -690,6 +813,14 @@ def _field_context(
     show_cleared = current is not None
     if selected == LABEL_CLEARED and not show_cleared:
         selected = LABEL_NONE
+    choices = _rule_choices(rule_kind, rules)
+    shown = {v for v, _, _ in choices}
+    for tag in tags:
+        if tag not in shown and decisions_module.RULE_ID_RE.fullmatch(tag):
+            choices.append(
+                (tag, f"第 {_rule_number(tag)} 条{ORPHAN_TAG_SUFFIX[rule_kind]}", "")
+            )
+            shown.add(tag)
     return {
         "target_msg_id": target_msg_id,
         "escalated_by": escalated_by,
@@ -701,7 +832,8 @@ def _field_context(
         "show_cleared": show_cleared,
         "selected_label": selected,
         "tags_should_not_ask": list(TAGS_SHOULD_NOT_ASK),
-        "tags_should_ask": list(TAGS_SHOULD_ASK),
+        "tags_should_ask": choices,
+        "rules_notice": LEGACY_RULES_NOTICE if rule_kind == RULES_LEGACY else None,
         "selected_tags": tags,
         "note": note,
         "note_max": NOTE_MAX,
@@ -739,11 +871,14 @@ async def build_judgement_label_fields(
     # finding 2)。新しい対象は current (無ければ none) から描く。
     if submitted is not None and submitted.target != target_id:
         submitted = None
+    rule_kind, rules = await _rule_catalog_for(material)
     return _field_context(
         target_msg_id=target_id,
         escalated_by=_msg_author(target),
         current=current,
         submitted=submitted,
+        rule_kind=rule_kind,
+        rules=rules,
     )
 
 
@@ -799,6 +934,7 @@ async def _render_label_page(
     authors = _label_authors()
     store = _get_label_store()
     target = msg or ""
+    material, _ok = await decisions_module._load_material(project, thread_id)
     try:
         if not target:
             # msg を省略したとき: 最新のラベル済み target、無ければ今の対象
@@ -807,7 +943,6 @@ async def _render_label_page(
             # 1 つにまとめた resolver を使う (msg-1445 §3.2''' 4)。
             target = await store.latest_target(project=project, thread_id=thread_id) or ""
         if not target:
-            material, _ok = await decisions_module._load_material(project, thread_id)
             resolved = _resolve_escalation_target(messages, thread_meta, material, authors)
             target = str(resolved.get("msg_id") or "") if resolved else ""
         history = (
@@ -835,11 +970,14 @@ async def _render_label_page(
     )
     ctx["verdict"] = verdict
     if verdict == VERIFY_FOUND and found is not None:
+        rule_kind, rules = await _rule_catalog_for(material)
         ctx["fields"] = _field_context(
             target_msg_id=target,
             escalated_by=_msg_author(found),
             current=_current(history),
             submitted=submitted,
+            rule_kind=rule_kind,
+            rules=rules,
         )
     return templates.TemplateResponse(
         request, "escalation_label.html", ctx,
