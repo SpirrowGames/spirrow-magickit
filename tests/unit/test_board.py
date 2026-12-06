@@ -1297,7 +1297,7 @@ async def test_misroute_gets_its_own_badge_and_a_chatroom_link(
     assert card.kind_label == "宛先誤り"
     assert card.note == "どちらにしますか"
     assert any(
-        link.href == "/ui/projects/p/threads/T-1" for link in card.links
+        link.href == "/dashboard/chatroom?project=p&thread=T-1" for link in card.links
     )
 
 

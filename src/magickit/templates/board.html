@@ -2,6 +2,11 @@
 
 {% block title %}やること - Magickit{% endblock %}
 
+{# 右ペインは判断ページと同じ部品を描く ∴ 見た目も同じものを読む。 #}
+{% block head %}
+{% include "partials/decision_styles.html" %}
+{% endblock %}
+
 {% block content %}
 <div class="page-header">
     <h1>やること</h1>
@@ -13,6 +18,17 @@
   一覧の fragment の外に置く: poll のたびに差し替わる場所に置くと、
   押した直後の値が次の poll で古い値に戻る。
 #}
+{#
+  判断を送ったあと、ここに戻ってくる (chatroom_writes が posted_* を付ける)。
+  スレッドへは飛ばさない。確かめたいときだけリンクから開く。
+#}
+{% if posted %}
+<div class="alert alert-success inbox-posted" role="status">
+    裁定を投稿しました（{{ posted.project }} / {{ posted.thread }}{% if posted.msg %} · {{ posted.msg }}{% endif %}）。
+    {% if posted.href %}<a href="{{ posted.href }}">スレッドで確認する →</a>{% endif %}
+</div>
+{% endif %}
+
 <form id="inbox-state" hidden>
     <input type="hidden" name="tab" value="{{ state.tab }}">
     <input type="hidden" name="type" value="{{ state.type_ }}">

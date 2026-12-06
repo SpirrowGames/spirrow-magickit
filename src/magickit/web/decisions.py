@@ -896,15 +896,31 @@ def _thread_write_state(thread_meta: dict[str, Any]) -> _ThreadWriteState:
 
 
 def _thread_page_url(project: str, thread_id: str) -> str:
-    """`/ui` 側のスレッドページ URL を組み立てる。
+    """スレッドを読むページ = Magickit のチャットルーム (``/dashboard/chatroom``)。
 
-    増分 1 と同じく ``quote(safe="")`` で各セグメントを自前 encode。
-    ``RedirectResponse`` を使わないのも増分 1 の理由と同じ (D-C)。
+    2026-12-06 までは Conclair の ``/ui`` を指していた。``/ui`` は Magickit の
+    サイドバーを持たない別の画面で、判断を送ったあとそこに着地すると戻る手段が
+    ブラウザの「戻る」しか無かった (Takahito:「Conclair のスレッド表示も
+    magickit のページとして表示してほしい」)。再設計 ④ でスレッドは
+    Magickit の中で読めるようになっている ∴ 行き先をそちらにする。
+
+    ``quote(safe="")`` で値を自前 encode するのは従来どおり。``#<msg_id>`` を
+    後ろに足して使う呼び出し側がある (``static/js/chatroom.js`` がその発言まで
+    送る)。
     """
     return (
-        f"/ui/projects/{quote(project, safe='')}"
-        f"/threads/{quote(thread_id, safe='')}"
+        f"/dashboard/chatroom?project={quote(project, safe='')}"
+        f"&thread={quote(thread_id, safe='')}"
     )
+
+
+def _conclair_thread_url(project: str, thread_id: str) -> str:
+    """Conclair 自身のスレッド画面 (``/ui``。Magickit の proxy 越し)。
+
+    Magickit のチャットルームが「Conclair UI で開く」として出すだけ。それ以外の
+    リンクは :func:`_thread_page_url` (Magickit の中) を使う。
+    """
+    return f"/ui/projects/{quote(project, safe='')}/threads/{quote(thread_id, safe='')}"
 
 
 async def _load_material(
@@ -1218,27 +1234,30 @@ async def _is_waiting_on_the_human(
     return _classify_judgement_state(material, head_msg_id) == "fresh"
 
 
-async def _render_judgement_view(
-    request: Request,
+async def build_judgement_context(
     *,
     project: str,
     thread_id: str,
     thread_ui_url: str,
     messages: list[dict[str, Any]],
     thread_meta: dict[str, Any],
-    post_error_message: str | None,
-    is_post_rerender: bool,
-    submitted_content_value: str,
-    submitted_freeform_value: str,
-    submitted_next_participant_value: str,
+    post_error_message: str | None = None,
+    is_post_rerender: bool = False,
+    submitted_content_value: str = "",
+    submitted_freeform_value: str = "",
+    submitted_next_participant_value: str = "",
     submitted_label: Any = None,
-) -> Response:
-    """Render the ``mode="judgement"`` branch for both GET and POST re-render.
+) -> dict[str, Any]:
+    """``mode="judgement"`` の描画 context を組む。
 
-    Called from ``_render_decision_page`` only. All state is derived from
-    the just-fetched ``messages`` / ``thread_meta``; no field is carried
-    over from a POST snapshot beyond ``submitted_*`` (which are input
-    preservation only, never state claims — R-5).
+    判断ページ (:func:`_render_judgement_view`) と、やることの右ペイン
+    (:func:`magickit.web.board.build_item_detail`) が**同じ関数で**組む ∴ 2 つの
+    画面が同じ判断に違う中身を出すことは構造的に起きない (Takahito 2026-12-06:
+    「右側に出る判断詳細は独立した判断ページと同じ内容にして」)。
+
+    All state is derived from the just-fetched ``messages`` / ``thread_meta``;
+    no field is carried over from a POST snapshot beyond ``submitted_*``
+    (which are input preservation only, never state claims — R-5).
 
     Preserves the S5'' J-fresh / J-stale / J-absent 3-state material split
     and the D-37 / D-38 registered-target filter regardless of whether
@@ -1266,6 +1285,7 @@ async def _render_judgement_view(
         _unknown_names,
         verification_unavailable,
     ) = await _participant_choices_registered(messages, parked_author)
+
     default_target = _resolve_default_target(parked_author, participant_choices)
 
     # G-1 / R4 (T-not-waiting-conclair-contract-assumptions, Einstein
@@ -1292,6 +1312,14 @@ async def _render_judgement_view(
         )
 
     if is_post_rerender:
+        content_value = submitted_content_value
+        freeform_value = submitted_freeform_value
+        # D-31 exhaustive fallback (Einstein msg-147 §3): pick the radio the
+        # template will check. Falls to the I-12 sentinel when the previous
+        # choice is not in the current option set.
+        checked_choice_value = _pick_checked_choice(
+            submitted_content_value, choice_options
+        )
         # I-20 (msg-146 §3): keep the user's chosen target iff it survived
         # verification; otherwise demote to the "宛先を送らない" sentinel so
         # they have to look at the field again rather than silently landing
@@ -1305,55 +1333,88 @@ async def _render_judgement_view(
             selected_target = NO_TARGET_VALUE
         else:
             selected_target = default_target
-        content_value = submitted_content_value
-        freeform_value = submitted_freeform_value
-        # D-31 exhaustive fallback (Einstein msg-147 §3): pick the radio the
-        # template will check. Falls to the I-12 sentinel when the previous
-        # choice is not in the current option set.
-        checked_choice_value = _pick_checked_choice(
-            submitted_content_value, choice_options
-        )
-        status_code = 400
     else:
-        selected_target = default_target
         content_value = ""
         freeform_value = ""
         checked_choice_value = _FREEFORM_ONLY_VALUE
-        status_code = 200
+        selected_target = default_target
 
+    return {
+        "mode": "judgement",
+        "project": project,
+        "thread_id": thread_id,
+        "thread_ui_url": thread_ui_url,
+        "thread_title": thread_meta.get("title") or thread_id,
+        "parked_author": parked_author,
+        "participant_choices": participant_choices,
+        "content_value": content_value,
+        "checked_choice_value": checked_choice_value,
+        "freeform_value": freeform_value,
+        "next_participant_value": selected_target,
+        "error_message": post_error_message,
+        "material_state": material_state,
+        "material": material_for_render,
+        "material_head_msg_id": (material or {}).get("head_msg_id"),
+        "thread_head_msg_id": head_msg_id,
+        "choice_options": choice_options,
+        "verification_unavailable": verification_unavailable,
+        "no_target_value": NO_TARGET_VALUE,
+        "no_target_label": NO_TARGET_LABEL,
+        "freeform_only_value": _FREEFORM_ONLY_VALUE,
+        # G-1 / R4: template から thread_write_state を読んで
+        # closed / unknown で form 全体を差し替える。not_waiting 分岐と
+        # 同じ context を持たせる (2 箇所で別の規則を持たない)。
+        "thread_write_state": thread_write_state,
+        "thread_status": str(thread_meta.get("status") or ""),
+        "esc": esc_fields,
+        # 送信が成功したあとの着地先。やることに戻る (スレッドへは飛ばない)。
+        # やることの右ペインでは inbox.js が今のタブ・絞り込みに書き換える。
+        "return_to": RETURN_TO_INBOX,
+    }
+
+
+#: 判断を送ったあとに戻る先 (``chatroom_writes._safe_return_to`` が許す path)。
+RETURN_TO_INBOX = "/dashboard/decisions"
+
+
+async def _render_judgement_view(
+    request: Request,
+    *,
+    project: str,
+    thread_id: str,
+    thread_ui_url: str,
+    messages: list[dict[str, Any]],
+    thread_meta: dict[str, Any],
+    post_error_message: str | None,
+    is_post_rerender: bool,
+    submitted_content_value: str,
+    submitted_freeform_value: str,
+    submitted_next_participant_value: str,
+    submitted_label: Any = None,
+) -> Response:
+    """Render the ``mode="judgement"`` branch for both GET and POST re-render.
+
+    Called from ``_render_decision_page`` only. 中身は
+    :func:`build_judgement_context` が組む (やることの右ペインと共有)。
+    """
+    context = await build_judgement_context(
+        project=project,
+        thread_id=thread_id,
+        thread_ui_url=thread_ui_url,
+        messages=messages,
+        thread_meta=thread_meta,
+        post_error_message=post_error_message,
+        is_post_rerender=is_post_rerender,
+        submitted_content_value=submitted_content_value,
+        submitted_freeform_value=submitted_freeform_value,
+        submitted_next_participant_value=submitted_next_participant_value,
+        submitted_label=submitted_label,
+    )
     return templates.TemplateResponse(
         request,
         "decisions_thread.html",
-        {
-            "mode": "judgement",
-            "project": project,
-            "thread_id": thread_id,
-            "thread_ui_url": thread_ui_url,
-            "thread_title": thread_meta.get("title") or thread_id,
-            "parked_author": parked_author,
-            "participant_choices": participant_choices,
-            "content_value": content_value,
-            "checked_choice_value": checked_choice_value,
-            "freeform_value": freeform_value,
-            "next_participant_value": selected_target,
-            "error_message": post_error_message,
-            "material_state": material_state,
-            "material": material_for_render,
-            "material_head_msg_id": (material or {}).get("head_msg_id"),
-            "thread_head_msg_id": head_msg_id,
-            "choice_options": choice_options,
-            "verification_unavailable": verification_unavailable,
-            "no_target_value": NO_TARGET_VALUE,
-            "no_target_label": NO_TARGET_LABEL,
-            "freeform_only_value": _FREEFORM_ONLY_VALUE,
-            # G-1 / R4: template から thread_write_state を読んで
-            # closed / unknown で form 全体を差し替える。not_waiting 分岐と
-            # 同じ context を持たせる (2 箇所で別の規則を持たない)。
-            "thread_write_state": thread_write_state,
-            "thread_status": str(thread_meta.get("status") or ""),
-            "esc": esc_fields,
-        },
-        status_code=status_code,
+        context,
+        status_code=400 if is_post_rerender else 200,
         headers={"Cache-Control": _NO_STORE},
     )
 
@@ -2065,6 +2126,7 @@ __all__ = [
     "_render_decision_error_page",
     "_render_decision_page",
     "_thread_page_url",
+    "_conclair_thread_url",
     "_head_msg_id_from_thread",
     "_classify_judgement_state",
     "_choice_options_from_material",

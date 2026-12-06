@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import html
 from typing import Annotated, Any
+from urllib.parse import urlencode
 
 from fastapi import APIRouter, Form, Request, Response
 from fastapi.responses import HTMLResponse
@@ -326,6 +327,19 @@ def _safe_return_to(value: str | None) -> str | None:
     if any(ord(ch) < 0x20 or ch == chr(92) for ch in query):
         return None
     return value
+
+
+def _with_posted(location: str, *, project: str, thread_id: str, msg_id: str) -> str:
+    """受信箱へ戻る URL に「何を送ったか」を付ける (受信箱が 1 行で知らせる)。
+
+    値は ``urlencode`` で encode する ∴ 改行等でヘッダを割れない。受信箱は
+    これを表示に使うだけで、リンクは自分で組み直す (``board._posted_notice``)。
+    """
+    sep = "&" if "?" in location else "?"
+    query = urlencode(
+        {"posted_project": project, "posted_thread": thread_id, "posted_msg": msg_id}
+    )
+    return f"{location}{sep}{query}"
 
 
 @router.post("/ui/projects/{project}/threads/{thread_id}/messages")
@@ -641,8 +655,11 @@ async def post_message(
         return _error_flash(result)
 
     if is_decision_post:
-        # 判断ページからの成功: HTMX ではなくプレーン form ∴ 303 で /ui の
-        # スレッドページへ着地。ブラウザは自然に GET で開く (spec §3.7)。
+        # 判断ページからの成功: HTMX ではなくプレーン form ∴ 303 で着地
+        # (spec §3.7)。判断 UI のフォームは ``_return_to`` で受信箱へ戻る
+        # (2026-12-06: スレッドへ飛ぶと Magickit から外れて戻れなかった)。
+        # ``_return_to`` が無い / 受け付けない値なら、従来どおりスレッドを
+        # 読むページ (今は Magickit のチャットルーム) へ。
         # 遅延 import: `decisions._thread_page_url` は循環回避のためここで解決。
         from magickit.web.decisions import _thread_page_url
 
@@ -659,8 +676,16 @@ async def post_message(
                 submitted=label_input,
             )
         else:
-            location = _safe_return_to(return_to) or _thread_page_url(
-                project, thread_id
+            back = _safe_return_to(return_to)
+            location = (
+                _with_posted(
+                    back,
+                    project=project,
+                    thread_id=thread_id,
+                    msg_id=str((result.get("msg") or {}).get("msg_id") or ""),
+                )
+                if back
+                else _thread_page_url(project, thread_id)
             )
         return Response(
             status_code=303,

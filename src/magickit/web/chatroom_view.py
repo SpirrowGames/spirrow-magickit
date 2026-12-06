@@ -718,7 +718,7 @@ async def collect_thread(
         "human_names": chatroom_tools.HUMAN_IDENTITY_NAMES,
         "status_labels": STATUS_LABELS,
         "no_target_label": "宛先を送らない (本文の NEXT: 行に従う)",
-        "conclair_url": decisions._thread_page_url(project, thread_id)
+        "conclair_url": decisions._conclair_thread_url(project, thread_id)
         if decisions._is_addressable_id(project) and decisions._is_addressable_id(thread_id)
         else None,
         "last_msg_id": "",

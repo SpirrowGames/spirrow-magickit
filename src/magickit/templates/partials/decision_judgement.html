@@ -1,0 +1,299 @@
+{#
+  判断 UI 本体 (mode = "judgement")。判断ページと、やることの右ペインが
+  **同じこの部品を描く** (Takahito 2026-12-06:「右側に出る判断詳細は独立した
+  判断ページと同じ内容にして」)。context は
+  ``decisions.build_judgement_context`` が組む ——— 呼び出し側で足し引きしない。
+
+  題名・プロダクト名はここに置かない (判断ページは h1、右ペインは自分の見出しを持つ)。
+#}
+{% if error_message %}
+  {# D-31 のエラー banner。入力は下の form に保持されている (`value` /
+     `<option selected>` / `<textarea>` の中身)。 #}
+  <div class="decision-error" role="alert">
+    <strong>送信できませんでした。</strong> {{ error_message }}
+  </div>
+{% endif %}
+
+{# --- 3 状態の material 描画 (spec S5-decision-materials.md §4) --- #}
+{#
+  J-fresh の描画順 (spec §4.1 / msg-117 §5): question → options →
+  recommendation + reason → unknowns → 自由記述 → next_participant.
+  question は非フォーム要素 ∴ form の外に置く. それ以外は 1 つの form
+  に収める (単一 <form>, POST は 1 回).
+
+  J-stale / J-absent: 材料は 1 文字も出さない (I-14). 警告 / 案内 1 行
+  と form (textarea + select + 自由記述送信) のみ.
+#}
+{#
+  簡潔版。**このページで HTMX を使うのはここだけ** —— form はプレーン
+  HTML のまま (JS 無しでも判断は送れる) という設計を壊さない。要約は
+  あれば便利なもので、無くても詳細を読めば判断できる ∴ JS が動かない
+  環境ではボタンが効かないだけで済む。逆 (判断 form の HTMX 化) はしない。
+
+  差し込み先は詳細の **上**。切替にすると比較できない。
+#}
+{% if material_state == "fresh" and material %}
+<div class="decision-summary-slot">
+  <div id="decision-summary"></div>
+  <button type="button" class="decision-summary-btn"
+          hx-post="/dashboard/decisions/{{ project | urlencode }}/{{ thread_id | urlencode }}/_summary"
+          hx-target="#decision-summary"
+          hx-swap="innerHTML"
+          hx-indicator="#decision-summary-spinner">簡潔版を作る</button>
+  <span id="decision-summary-spinner" class="decision-summary-spinner">生成中...</span>
+</div>
+{% endif %}
+
+{% if material_state == "fresh" and material and material.question %}
+  {# The ``<span class="pre-wrap">`` is tight around the variable ONLY.
+     Do NOT move ``white-space: pre-wrap`` up to the container div
+     (see .decision-question CSS comment) -- template indentation
+     would render as visible whitespace in the pre-wrap box. #}
+  <div class="decision-question">
+    <h2>何を聞かれているか</h2><span class="pre-wrap">{{ material.question }}</span>
+  </div>
+{% elif material_state == "stale" %}
+  <div class="decision-stale-warning" role="status">
+    <strong>この判断依頼の材料は古くなっています。</strong><br>
+    材料は
+    <code>{{ material_head_msg_id or "(不明)" }}</code>
+    時点のもので、スレッドは
+    <code>{{ thread_head_msg_id or "(不明)" }}</code>
+    まで進んでいます。最新の議論は chatroom で確認してください。
+  </div>
+{% elif material_state == "absent" %}
+  <div class="decision-absent" role="status">
+    判断材料が用意されていません。chatroom でスレッド全体を読んでから
+    判断を送ってください。
+  </div>
+{% endif %}
+
+{# 単一 <form>. action は既存の /ui エンドポイント (POST 先を新設しない).
+
+   ★ D-35 (msg-146 §2 / Tier-C msg-139): 選択と送信を分離する.
+
+   旧: `<button type="submit" name="content" value="A">` の連打で送信.
+       選択肢を押した瞬間に POST され、選んでから補足を書けない
+       (msg-139 Takahito 実機報告).
+
+   新: `<input type="radio" name="content" value="A">` を `<label>` で
+       包んで submit を単一の `<button>送信</button>` に集約. これで
+       「選ぶ」と「送る」が分かれる. `content` フィールドの signature
+       (`Annotated[str, Form()]`, required) は変えない — checked=既定
+       の "自由記述のみ" radio が常に 1 つあるため, `<form>` は必ず非空
+       の `content=` を送る (spec §3.1a の 422 罠を、罠に触れずに通過).
+
+   * G-1 (spec §3.2): 既存 `/ui` compose form は無変更 (別テンプレート,
+     別 form). この form が opt-in 経路のみに影響することは
+     `_decision_form=1` hidden で担保.
+   * D-31 exhaustive fallback (Einstein msg-147 §3): 再描画時、
+     previous `content` が現行 option 集合に無ければ handler 側
+     (`_pick_checked_choice`) が sentinel radio を選ぶ ∴ 空 radio group
+     で 422 に落ちる穴を塞ぐ.
+#}
+{# G-1 / R4 (T-not-waiting-conclair-contract-assumptions, Einstein
+   BLOCKING): judgement 分岐でも thread_write_state を通して form を
+   描く/描かないを決める. not_waiting だけを塞いでも、判定済み
+   (resolved) スレッドを judgement 経路で開いて form から type=decide
+   を送れる穴 (Bohr §1 (b)(d)) が残る ∴ 弱い方の経路が結論を決めて
+   しまう. 材料 (質問 / 推奨 / 未確定事項) は form の外にあり、閉じた
+   スレッドでも「何が起きたか」の読み物としては意味がある ∴ ここは
+   form ブロックだけを差し替える (材料表示は残す).
+#}
+{% if thread_write_state == "open" %}
+<form method="post"
+      action="/ui/projects/{{ project }}/threads/{{ thread_id }}/messages"
+      class="decision-form"
+      accept-charset="UTF-8">
+  {# ★ opt-in トリガ (msg-103 §2). 判断ページ由来の POST であることを、
+     人の入力に依存しない専用フィールドで宣言する.
+     value は非空 (`"1"`) でなければならない — 空 hidden `value=""` は
+     現行 FastAPI で欠落 (`None`) と等価に潰れ、F-1 の穴に戻ってしまう
+     (msg-103 §3 / §4-1 で実測済み). ハンドラは `== "1"` の値一致で判定する.
+     この 1 行を消すと、既存 `/ui` compose form と同一の経路 (opt-in 分岐を
+     通らない = バイト単位で既存挙動) に落ちる (G-1).
+     msg-102 の欠陥 (`_freeform` の有無で判別しようとして F-1 の穴で
+     opt-in が起動しなかった) の再発を構造で防ぐための field.
+     spec `spec/slices/S5-decision-page.md` §3.2 / §11. #}
+  <input type="hidden" name="_decision_form" value="1">
+  <input type="hidden" name="type" value="decide">
+  <input type="hidden" name="author" value="human">
+  {# 送信が成功したら、やることに戻る (スレッドへは飛ばない。2026-12-06).
+     受け付ける値は chatroom_writes._safe_return_to が決める. 右ペインでは
+     inbox.js が送信の直前に今のタブ・絞り込みへ書き換える. #}
+  <input type="hidden" name="_return_to" value="{{ return_to }}">
+
+  {# J-fresh の choice_options + I-12 sentinel radio.
+     全て `name="content"` の radio group で, 単一 submit で送る.
+
+     **2026-09-14: 縦積みのカードから比較表へ.** 得る/失うが選択肢ごとに
+     縦に積まれていると, 同じ次元を選択肢間で見比べられない ——— Takahito:
+     「メリット・デメリットは比較出来るように表にしてほしい」. 行=選択肢,
+     列=選択肢/得るもの/失うもの で, 横に読むと 1 案, 縦に読むと同じ次元の
+     比較になる.
+
+     `<label>` は `<tr>` を包めない ∴ カード時代の「ラベル全体がクリック
+     領域」は使えない. radio と `<label for>` をセル内で対にし, 選択状態の
+     強調は行 (`tr:has(...)`) が持つ. radio を `display:none` にしないのは
+     カード時代と同じ理由 (tab order から消えてキーボードで選べなくなる).
+
+     I-21 (msg-146 §2): 選択に使う `<label>` の内側に `<a>` を置かない
+     (置くと "リンクを踏んだつもりで選択が変わる" 事故). lint は
+     `decision-choice-label` も走査する (テスト側で強制).
+
+     表のスタイルは dashboard.css の `.table` / `.table-stack` を借りる.
+     `table-stack` + `data-label` で 390px では行がカードに畳まれる ∴
+     狭い画面でも横スクロールにならない.
+  #}
+  <div class="decision-choices">
+    {% if choice_options %}
+    <table class="table table-stack decision-choice-table">
+      <thead>
+        <tr>
+          <th scope="col">選択肢</th>
+          <th scope="col">得るもの</th>
+          <th scope="col">失うもの</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for opt in choice_options %}
+        <tr class="decision-choice-row">
+          <td data-label="選択肢">
+            <input type="radio" name="content" value="{{ opt.value }}"
+                   id="decision-choice-{{ opt.id }}"
+                   class="decision-choice-radio"
+                   {% if opt.value == checked_choice_value %}checked{% endif %}>
+            <label class="decision-choice-label"
+                   for="decision-choice-{{ opt.id }}">
+              <span class="decision-choice-id">{{ opt.id }}</span>
+              <span class="pre-wrap">{{ opt.label }}</span>
+              {% if material and material.recommendation == opt.id %}
+              <span class="decision-choice-rec">推奨</span>
+              {% endif %}
+            </label>
+          </td>
+          <td data-label="得るもの"><span class="pre-wrap">{{ opt.gain }}</span></td>
+          <td data-label="失うもの"><span class="pre-wrap">{{ opt.loss }}</span></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+
+    {# I-12 sentinel radio: 常設. J-stale / J-absent では
+       choice_options が空 ∴ このラジオしか無い. 既定 checked (spec §3.1a
+       の 422 罠回避 — form が常に非空 `content=` を送る).
+    #}
+    <label class="decision-choice decision-choice-freeform">
+      <input type="radio" name="content" value="{{ freeform_only_value }}"
+             class="decision-choice-radio"
+             {% if checked_choice_value == freeform_only_value %}checked{% endif %}>
+      <span class="decision-choice-body">選択肢を選ばずに自由記述だけで送る</span>
+    </label>
+  </div>
+
+  {% if material_state == "fresh" and material %}
+    {# J-fresh のみ. recommendation / unknowns も material が渡っている
+       ときだけ描画 (J-stale/absent では material=None ∴ ここも出ない
+       = I-14 の担保). #}
+    {# Jev (2e-2b-1): one fixed, display-only line. p is printed as
+       received -- choosing a rounding would be a new interpretation.
+       Nothing else on the page reads jev: no sorting, hiding, or change
+       to the choices / default target. #}
+    {% if material.jev %}
+      <div class="decision-jev">Jev: should_ask_human={{ material.jev.should_ask_human }}（未検証、AUC 未確立）— {{ material.jev.rule }}</div>
+    {% endif %}
+    {% if material.recommendation or material.recommendation_reason %}
+      {# Every meaningful line is written as ONE physical line so no
+         template indentation leaks into the box. The ``{%- -%}``
+         modifiers strip whitespace around the tag itself, and the
+         composer's own text goes through ``.pre-wrap`` only. #}
+      <div class="decision-recommendation"
+        >{%- if material.recommendation -%}
+          <strong>推奨:</strong> {{ material.recommendation }}{%- if material.recommendation_reason %}<br>{% endif -%}
+        {%- endif -%}
+        {%- if material.recommendation_reason -%}
+          <span class="pre-wrap">{{ material.recommendation_reason }}</span>
+        {%- endif -%}
+      </div>
+    {% endif %}
+
+    {% if material.unknowns %}
+      <div class="decision-unknowns">
+        <h3>未確定事項</h3>
+        <ul>
+          {% for u in material.unknowns %}
+            <li>{{ u }}</li>
+          {% endfor %}
+        </ul>
+      </div>
+    {% endif %}
+  {% endif %}
+
+  <label for="free-textarea">自由記述 (常設)</label>
+  {# I-12: 常設. 選択に依存して現れない. 選択肢を radio で選んでから
+     ここに補足を書ける (msg-139 の要件). 空欄でも既定 checked の
+     "自由記述だけで送る" radio が非空 content を保証する (spec §3.1a).
+  #}
+  <textarea id="free-textarea" name="_freeform"
+            placeholder="この判断の背景・条件・訂正を書く. 選んだ選択肢の補足も, 選択せずにこれだけで送ることも可能 (I-12).">{{ freeform_value }}</textarea>
+
+  <label for="np-select">次の担当 (<code>next_participant</code>)</label>
+  {# I-19 / D-36 / D-37 / D-38 (msg-146 §3):
+     * 値域は Prismind に登録済の identity のみ (`_participant_choices_registered`).
+     * `pr-gate-relay` 等の非 identity は自動的に絞られる (拒否リスト無し).
+     * 既定は駐機著者、ただし駐機著者が未登録なら "宛先を送らない" に demote.
+     * Prismind 不達で候補が verify できない場合は fail-closed で外す
+       (`verification_unavailable` が真のとき 1 行 notice を出す).
+  #}
+  <select id="np-select" name="next_participant">
+    {% for name in participant_choices %}
+      <option value="{{ name }}"
+        {% if name == next_participant_value %}selected{% endif %}>{{ name }}</option>
+    {% endfor %}
+    {# I-20 sentinel: "宛先を送らない" は空文字 (`_check_next_participant`
+       が opt-out として扱う既存の値). 選ぶと handler 側 (I-20) は本文の
+       単独行 `NEXT:` を要求する; 無ければ D-31 で入力保持 400 に落とす.
+    #}
+    <option value="{{ no_target_value }}"
+      {% if next_participant_value == no_target_value %}selected{% endif %}>{{ no_target_label }}</option>
+  </select>
+  {% if verification_unavailable %}
+    <div class="decision-verify-warning" role="status">
+      宛先候補を検証できませんでした. 表示している候補は限定的です;
+      本文の <code>NEXT:</code> 行で指定するか, 後で再読込してください.
+    </div>
+  {% endif %}
+  {# D-37 の「駐機著者が未登録なので既定を降格した」1 行は 2026-09-14 に
+     撤去した. 既定が常に "宛先を送らない" になった ∴ 降格が起きず, 説明
+     する対象が無い. D-38 の verification_unavailable は別物なので上に残る
+     ——— あれは「測れなかった」で, 再試行で変わりうる.
+  #}
+  {# ★ D-35 (msg-146 §2): 送信は単一の primary ボタン. `name` 属性を
+     持たせない (余分な field を送らない). ここを押すまで POST は起きない.
+  #}
+  {# 「聞くべきだったか」ラベル欄 (T-decision-page-escalation-feedback-label
+     msg-1407 §3.1). 送信ボタンの直前に常に展開して置く (msg-1411).
+     対象が決まらない (`esc` が None) ときは欄を出さない. #}
+  {% if esc %}
+    {% include "partials/escalation_label_fields.html" %}
+  {% endif %}
+  <button type="submit" class="decision-submit">送信</button>
+</form>
+{% elif thread_write_state == "closed" %}
+  <p style="margin-top:1.5rem;color:#57606a;">
+    このスレッドはすでにクローズされています ({{ thread_status }}).
+    追加のメッセージは投稿できません.
+  </p>
+{% else %}
+  {# unknown: 断定しない. 何がわからないかは書く. #}
+  <p style="margin-top:1.5rem;color:#57606a;">
+    このスレッドの状態 (<code>{{ thread_status or "(空)" }}</code>) を
+    magickit は解釈できません ∴ 投稿フォームを出しません.
+    chatroom で開いてください (下のリンク).
+  </p>
+{% endif %}
+
+<div class="decision-links">
+  <a href="{{ thread_ui_url }}">chatroom でスレッド全体を読む →</a>
+</div>

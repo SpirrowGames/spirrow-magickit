@@ -494,13 +494,27 @@ merge はどこからでもできるが、live にできるのは systemd と al
 - タブ `未対応 / 対応中 / 保留` は**僕の状態**で magickit が持つ (`core/board_lanes.py`、
   `new` は行の不在)。`完了` は**世界の状態** (live 集合から落ちた) ∴ 手では移せない
   (`POST /_lane` が `done` を拒否)。`board_seen` を毎描画 UPSERT するのはそのため
-- 詳細の選択肢・推奨・聞かれていることは**新鮮な材料からだけ**出す。無ければ出さない
-  (推測しない)。「裁定を投稿」は選択肢を選ぶまで disabled (`static/js/inbox.js`)
-- 投稿は判断ページと同じ経路 (`_decision_form=1`)。足したのは `_return_to` だけで、
-  `chatroom_writes._safe_return_to` が `/dashboard/decisions` 以外を拒否する (open redirect 防止)
+- **人の番の判断は、詳細ペインに判断ページと同じものを描く** (2026-12-06、Takahito:
+  「右側に出る判断詳細は独立した判断ページと同じ内容にして」)。context は
+  `decisions.build_judgement_context`、テンプレートは `partials/decision_judgement.html`、
+  見た目は `partials/decision_styles.html` ——— 判断ページと右ペインが**同じ 1 つ**を使う。
+  右ペイン用の簡略版を作り直さない (`test_the_detail_draws_the_same_judgement_as_the_decision_page`
+  がフォーム全体のバイト一致で固定)。判断ページに無いのは人手タスクの「頼まれている作業」だけで、
+  判断 UI の上に別に置く。人の番でない・閉じた・読めないときはフォームを出さず 1 行の案内
+- 詳細は PC 幅では sticky のまま**中だけスクロールする箱** (`max-height: calc(100vh - 32px)`)。
+  判断ページ相当の中身は画面より高く、sticky のままだと送信ボタンに届かない
+- 投稿は判断ページと同じ経路 (`_decision_form=1`)。**判断フォームは常に `_return_to` を持ち、
+  成功したら受信箱に戻る** (判断ページから送っても同じ。スレッドには飛ばない)。
+  `chatroom_writes._safe_return_to` が `/dashboard/decisions` 以外を拒否する (open redirect 防止)。
+  戻り先には `posted_project` / `posted_thread` / `posted_msg` が付き、受信箱が
+  「裁定を投稿しました」とスレッドへのリンクを 1 行出す (`board._posted_notice`。リンクは
+  id から組み直す ∴ query を細工しても別のページには飛ばない)。inbox.js が URL から外す
 - 「人に聞くべき判断だった？」は既存の escalation label (`_esc_label` = should_ask /
   should_not_ask) にそのまま載せている
-- 一覧は `collect_cached` (15s) — サイドバーの件数 (`/dashboard/_nav_counts`) と共有
+- **スレッドへのリンクはすべて Magickit のチャットルーム** (`/dashboard/chatroom?project=&thread=`、
+  `decisions._thread_page_url`。`#msg-N` を付けると `chatroom.js` がその発言まで送る)。
+  Conclair の `/ui` (サイドバーが無く戻れない) を指すのは、チャットルームの「Conclair UI で開く」
+  (`decisions._conclair_thread_url`) だけ
 
 **読めないものは空欄にしない。** Conclair が読めなければ「0 件」ではなく判定不能と書く。
 
@@ -558,7 +572,7 @@ Thread spirrow-mindwire/T-unified-stop-watchdog。stall ledger (sg-tomtebo-01 �
 #### ページ側
 
 - **止まっているもの**: 全 host の行を 1 つの表に出す (対象 / 理由 / 止まってから / 次 / 送り元)。
-  `thread:{p}/{t}` は `/ui` のスレッドへ、`pr:{owner}/{repo}#{n}` は GitHub へリンク、
+  `thread:{p}/{t}` は Magickit のチャットルームのスレッドへ、`pr:{owner}/{repo}#{n}` は GitHub へリンク、
   他の kind は素の文字列。経過は 48 時間未満は時間、以上は日。`next_action` があれば「次」の欄に
   それを出す。blind は host ごとに「監視の入力を読めていません」の下に並べる。0 件なら
   「いま止まっているものはありません」

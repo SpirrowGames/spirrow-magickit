@@ -30,7 +30,6 @@ import asyncio
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
-from urllib.parse import quote
 
 from fastapi import APIRouter, Form, Request
 from fastapi.responses import HTMLResponse
@@ -129,7 +128,7 @@ def _loop_rows(
                     and row.idle_seconds is not None
                     and row.idle_seconds >= long_seconds
                 ),
-                threads_href=f"/ui/projects/{quote(row.project, safe='')}/threads",
+                threads_href=board.chatroom_project_url(row.project),
                 key=key,
                 fingerprint=fingerprint,
                 acked=acked,
