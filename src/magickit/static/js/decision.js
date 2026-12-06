@@ -147,4 +147,26 @@
     }
     document.addEventListener("change", onEvent);
     document.addEventListener("input", onEvent);
+
+    // 初回描画 (と HTMX で差し込まれた右ペイン) でも一度合わせる: 入力を
+    // 触らずに送る人にも、今の本文に合った表示を出す (PR #154 gate round 1
+    // obj 1)。初回の警告文はサーバも描くので、JS が無くても欠けない。
+    function refreshWithin(root) {
+        if (!root || !root.querySelectorAll) return;
+        var boxes = root.querySelectorAll(".decision-spawn");
+        for (var i = 0; i < boxes.length; i++) {
+            var form = boxes[i].closest("form");
+            if (form) refresh(form);
+        }
+    }
+    if (document.readyState === "loading") {
+        document.addEventListener("DOMContentLoaded", function () {
+            refreshWithin(document);
+        });
+    } else {
+        refreshWithin(document);
+    }
+    document.addEventListener("htmx:afterSwap", function (e) {
+        refreshWithin(e.target);
+    });
 })();

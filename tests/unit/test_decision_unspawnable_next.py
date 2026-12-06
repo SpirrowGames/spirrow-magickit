@@ -299,3 +299,49 @@ async def test_not_waiting_form_marks_unspawnable_option_too():
     assert r.status_code == 200
     assert 'id="nw-np-select"' in r.text
     assert f"Fermi{decisions.UNSPAWNABLE_LABEL_SUFFIX}" in r.text
+
+
+# --- 本文の途中の NEXT: 行の警告は初回描画で出る (PR #154 gate round 1 obj 1) ---
+
+
+@pytest.mark.asyncio
+async def test_mid_body_line_warning_is_rendered_by_the_server():
+    """入力を触らずに読む・送る人にも、本文の途中の行への警告が見える。
+
+    JS の change / input を待たない: サーバが描いた HTML に、hidden でない
+    警告文が入っている。宛先 Einstein (起動できない) を確認なしで送って 400
+    で描き直された画面で、本文の途中の NEXT: Fermi に警告が付く。
+    """
+    await _put_material(spawn_blocked=BLOCKED)
+    r, adapter = await _post(
+        "Einstein", freeform="前の案。\nNEXT: Fermi\n\nEinstein に任せる。"
+    )
+    assert r.status_code == 400
+    adapter.post_message.assert_not_called()
+    text = decisions.unspawnable_mention_text(["fermi"])
+    assert text in r.text
+    assert f'role="status"\n     >{text}</p>' in r.text  # hidden が付いていない
+
+
+@pytest.mark.asyncio
+async def test_mid_body_line_warning_is_hidden_when_nothing_to_warn():
+    await _put_material(spawn_blocked=BLOCKED)
+    r = await _page(_adapter())
+    assert r.status_code == 200
+    assert 'class="decision-verify-warning decision-spawn-mention" role="status"\n     hidden></p>' in r.text
+
+
+def test_unspawnable_mentions_skip_effective_human_and_duplicates():
+    blocked = {"fermi": "web_ai_chat", "einstein": "web_ai_chat", "human": "none"}
+    body = "NEXT: Fermi\nNEXT: fermi\nNEXT: human\n文中の NEXT: Einstein\nNEXT: Einstein"
+    # 実効宛先は select の Heisenberg: 単独行の Fermi と Einstein を警告する。
+    assert decisions.unspawnable_mentions(
+        spawn_blocked=blocked, next_participant="Heisenberg", body=body
+    ) == ["fermi", "einstein"]
+    # select が空: 最後の単独行 Einstein が実効宛先 ∴ 警告するのは Fermi だけ。
+    assert decisions.unspawnable_mentions(
+        spawn_blocked=blocked, next_participant="", body=body
+    ) == ["fermi"]
+    assert decisions.unspawnable_mentions(
+        spawn_blocked=None, next_participant="", body=body
+    ) == []

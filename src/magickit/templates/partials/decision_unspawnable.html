@@ -25,5 +25,8 @@
       自動では起動されないことを確認しました
     </label>
   </div>
-  <p class="decision-verify-warning decision-spawn-mention" role="status" hidden></p>
+  {# 本文の途中の NEXT: 行への警告. 初回はサーバが描く (JS を待たない;
+     PR #154 gate round 1 obj 1). 以後の変化は JS が追う. #}
+  <p class="decision-verify-warning decision-spawn-mention" role="status"
+     {% if not spawn_mention_text %}hidden{% endif %}>{{ spawn_mention_text | default("") }}</p>
 </div>

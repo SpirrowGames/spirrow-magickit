@@ -369,6 +369,53 @@ def effective_target(next_participant: str, body: str) -> str:
     return _last_next_target(body) or ""
 
 
+def _standalone_next_targets(body: str) -> list[str]:
+    """本文の単独行 handoff-target が名指す語を、出てきた順にすべて返す。
+
+    行の数え方と語の切り出しは :func:`_last_next_target` と同じ規則
+    (あちらはこの最後の 1 つだけを見る)。
+    """
+    targets: list[str] = []
+    for line in body.splitlines():
+        if not _NEXT_LINE_RE.match(line):
+            continue
+        match = _NEXT_TARGET_RE.match(line)
+        targets.append(
+            match.group("target").strip("*_`.,;:!。、") if match is not None else ""
+        )
+    return targets
+
+
+def unspawnable_mentions(
+    *, spawn_blocked: dict[str, str] | None, next_participant: str, body: str
+) -> list[str]:
+    """本文の単独行 ``NEXT:`` のうち、実効宛先ではないのに起動できない名前のキー。
+
+    Conductor はこれらの行を読まない ∴ 確認は求めず、警告だけを出す
+    (msg-2072 D3)。重複は落とし、出てきた順を保つ。サーバが初回描画で
+    この警告を描く ∴ JS を待たずに見える (PR #154 gate round 1 obj 1)。
+    Pinned by ``tests/unit/test_decision_unspawnable_next.py::
+    test_mid_body_line_warning_is_rendered_by_the_server``.
+    """
+    effective = unspawnable_key(effective_target(next_participant, body), spawn_blocked)
+    keys: list[str] = []
+    for name in _standalone_next_targets(body):
+        key = unspawnable_key(name, spawn_blocked)
+        if key is not None and key != effective and key not in keys:
+            keys.append(key)
+    return keys
+
+
+def unspawnable_mention_text(keys: list[str]) -> str:
+    """本文の途中の行への警告文。``decision.js`` の同じ文と揃える。"""
+    if not keys:
+        return ""
+    return (
+        f"本文の NEXT: 行の {', '.join(keys)} は自動では起動されません"
+        "（今の宛先には効かない行です）。"
+    )
+
+
 def unspawnable_ack_refusal(
     *,
     spawn_blocked: dict[str, str] | None,
@@ -1360,6 +1407,7 @@ def spawnability_context(
     participant_choices: list[str],
     selected_target: str,
     ack_target: str = "",
+    body: str = "",
 ) -> dict[str, Any]:
     """select の警告・確認を描くための context (judgement / not_waiting 共通)。
 
@@ -1368,8 +1416,14 @@ def spawnability_context(
     材料の ``stored_at`` で、新しい時刻管理は持たない (msg-2075 advisory)。
     ``ack_target`` は POST が拒否したときの確認対象。無ければ、既に選ばれて
     いる宛先が起動できないならそれを確認対象にする (JS が無くても確認できる)。
+    ``body`` は初回描画時にフォームが運ぶ本文 (選ばれた選択肢 + 自由記述)。
+    本文の途中の ``NEXT:`` 行への警告はここからサーバが描く。
     """
     spawn_blocked = spawn_blocked_of(material)
+    select_value = "" if selected_target == NO_TARGET_VALUE else selected_target
+    mention_keys = unspawnable_mentions(
+        spawn_blocked=spawn_blocked, next_participant=select_value, body=body
+    )
     unspawnable_names = {
         name: key
         for name in participant_choices
@@ -1387,6 +1441,7 @@ def spawnability_context(
         "unspawnable_warning": UNSPAWNABLE_WARNING,
         "unspawnable_label_suffix": UNSPAWNABLE_LABEL_SUFFIX,
         "spawnability_unknown_notice": SPAWNABILITY_UNKNOWN_NOTICE,
+        "spawn_mention_text": unspawnable_mention_text(mention_keys),
     }
 
 
@@ -1526,7 +1581,11 @@ async def build_judgement_context(
         )
 
     spawn_ctx = spawnability_context(
-        material, participant_choices, selected_target, submitted_ack_target
+        material, participant_choices, selected_target, submitted_ack_target,
+        body=_compose_decision_body(
+            "" if checked_choice_value == _FREEFORM_ONLY_VALUE else checked_choice_value,
+            freeform_value,
+        ),
     )
     return {
         **spawn_ctx,
@@ -1696,7 +1755,7 @@ async def _render_not_waiting_view(
         {
             **spawnability_context(
                 material, nw_participant_choices, selected_target,
-                submitted_ack_target,
+                submitted_ack_target, body=freeform_value,
             ),
             "mode": "not_waiting",
             "project": project,
