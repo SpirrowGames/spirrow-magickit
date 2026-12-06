@@ -172,6 +172,57 @@ class Settings(BaseSettings):
         default_factory=lambda: ["Bohr", "Heisenberg", "Einstein", "Fermi", "human"]
     )
 
+    # 「次の担当」の既定値 (web/decision_next.py)。選択肢ごとに「選んだら次に
+    # 動くのは誰か」を Lexora light で推定し、選んだ選択肢に合わせて select を
+    # 切り替える。Takahito の要求 (2026-12-06):「NEXT は僕の裁定時点で決まって
+    # いる。デフォルト値を入れて、変えたいときは手で変える」。
+    #
+    # 推定であって決定ではない: 送る前に人が見て変えられる select の初期値に
+    # しか使わない。実測 (過去の裁定 53 件、選んだ選択肢と実際の宛先の一致):
+    # 全期間 70%、2026-10-15 以降の 15 件で 73%。スレッドの形 (駐機者 / owner /
+    # 直前に作業していた人) だけからの推定は 45% だった ∴ 選択肢の中身を読む。
+    decision_next_hint_enabled: bool = Field(default=True)
+    # Lexora 1 回の上限。実測は 1 件 3 秒前後。材料が届いた時点で裏で作るので、
+    # 人を待たせるのは下の wait_seconds だけ。
+    decision_next_hint_timeout_seconds: float = Field(default=30.0, gt=0)
+    # 推定がまだ無い材料を画面で開いたとき、推定を待つ上限。超えたら推定は裏で
+    # 続け、今回は下の fallback で描く (次に開いたときには入っている)。
+    decision_next_hint_wait_seconds: float = Field(default=6.0, ge=0)
+    # 推定の候補と、モデルに渡す役割の説明。**Prismind の persona_description は
+    # 使えない** (Heisenberg は "Heisenberg persona" としか書いていない)。
+    # Fermi と human を入れないのは、`NEXT: Fermi` / `NEXT: human` はループを
+    # 止める宛先で、既定値にすると触らずに送ったときに止まるから (実測でも
+    # 過去の裁定で人が Fermi に回したことは無い)。
+    # ここに書いても `decision_next_participant_choices` に無い名前・Prismind に
+    # 未登録の名前は候補にならない (select に無い値を既定にしない)。
+    decision_next_roles: dict[str, str] = Field(
+        default_factory=lambda: {
+            "Bohr": (
+                "designer and owner of the plan. Revises specs, designs and ADRs, "
+                "records decisions, files follow-up threads or issues, confirms the "
+                "result after someone else acted (for example after a person merged "
+                "a pull request or changed a setting) and closes the thread, and "
+                "decides what comes next."
+            ),
+            "Heisenberg": (
+                "implementer. Changes code or configuration in a repository: writes "
+                "and edits code, opens or updates pull requests, fixes review "
+                "findings, runs builds and tests, and investigates by running "
+                "things on a host."
+            ),
+            "Einstein": (
+                "independent reviewer. Acts next only when the option asks for a "
+                "new review or gate verdict on a specific pull request or plan."
+            ),
+        }
+    )
+    # 推定が無いとき (材料が無い / 古い / 推定に失敗した / 自由記述だけで送る)
+    # の既定: このうちスレッドで**最後に発言した人** (= 直前に作業していた人)。
+    # naysayer を入れないのは、作業者ではなく作業を止めて人に回した側だから。
+    decision_next_fallback_authors: list[str] = Field(
+        default_factory=lambda: ["Bohr", "Heisenberg"]
+    )
+
     # 判断ページでラベルを付ける対象になる、エスカレーションの author
     # (T-decision-page-escalation-feedback-label msg-1451)。
     #
@@ -657,14 +708,21 @@ class Settings(BaseSettings):
             for yaml_key, field in (
                 ("next_participant_choices", "decision_next_participant_choices"),
                 ("escalation_label_authors", "escalation_label_authors"),
+                ("next_fallback_authors", "decision_next_fallback_authors"),
             ):
                 if yaml_key in decisions_cfg:
                     raw = decisions_cfg.get(yaml_key)
                     flat_config[field] = [] if raw is None else raw
+            if "next_roles" in decisions_cfg:
+                raw = decisions_cfg.get("next_roles")
+                flat_config["decision_next_roles"] = {} if raw is None else raw
             for yaml_key, field in (
                 ("summary_enabled", "decision_summary_enabled"),
                 ("summary_timeout_seconds", "decision_summary_timeout_seconds"),
                 ("summary_max_tokens", "decision_summary_max_tokens"),
+                ("next_hint_enabled", "decision_next_hint_enabled"),
+                ("next_hint_timeout_seconds", "decision_next_hint_timeout_seconds"),
+                ("next_hint_wait_seconds", "decision_next_hint_wait_seconds"),
             ):
                 if yaml_key in decisions_cfg:
                     flat_config[field] = decisions_cfg.get(yaml_key)

@@ -36,6 +36,8 @@ tests that do not care about the filter.
 
 from __future__ import annotations
 
+import re
+
 import asyncio
 from types import SimpleNamespace
 from typing import Any
@@ -318,6 +320,88 @@ async def test_d31_rerender_after_bad_target_checks_matching_option(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("submitted", "body", "rejected_by"),
+    [
+        # 送った宛先が検証で弾かれた (候補から外れた / 打ち間違い)。
+        ("typoName", "reason text", "next_participant"),
+        # 「宛先を送らない」を選び、本文にも NEXT: が無い (I-20)。
+        ("", "reason text", "i20"),
+    ],
+)
+async def test_a_rejected_target_is_demoted_to_no_target_not_to_an_estimate(
+    isolated_material_store, isolate_decision_next_hints, submitted, body, rejected_by
+):
+    """PR #151 gate round 1 Obj-2: エラーで描き直すとき、弾かれた宛先の代わりに
+    推定 (選んだ A → Heisenberg) や直前の作業者 (Bohr) を選ばない。
+
+    再描画の select は最初から touched (人の入力) 扱い ∴ 代わりの名前が入ると
+    選択肢を切り替えても動かず、そのまま再送すると人が選んでいない相手に回る。
+    「宛先を送らない」に落とし、選び直しを促す 1 行を出す。
+    """
+    isolate_decision_next_hints.return_value = {"A": "Heisenberg", "B": "Bohr"}
+    store = isolated_material_store()
+    await store.put_material(
+        project=PROJECT, thread_id=THREAD,
+        head_msg_id="msg-9",
+        signature=None,
+        question="which one?",
+        options=[
+            {"id": "A", "label": "そのまま", "gain": "", "loss": ""},
+            {"id": "B", "label": "戻す", "gain": "", "loss": ""},
+        ],
+        recommendation="A", recommendation_reason=None, unknowns=None,
+    )
+    adapter = AsyncMock()
+    adapter.post_message = AsyncMock(
+        return_value={"msg": {"msg_id": "unused", "type": "decide"}}
+    )
+    adapter.get_thread = AsyncMock(return_value={
+        "thread": {"title": "T", "last_msg_id": "msg-9", "status": "active"},
+        "messages": [{
+            "author": "Bohr", "content": "please decide",
+            "next_participant": "human", "msg_id": "msg-9",
+        }],
+        "mode": "full",
+    })
+    adapter.close = AsyncMock()
+    envelope = {
+        "error_type": "NextParticipantUnknownError",
+        "error": "typo",
+        "details": {"next_participant": submitted},
+    }
+    check = AsyncMock(return_value=envelope if rejected_by == "next_participant" else None)
+
+    with (
+        patch.object(chatroom_tools, "_check_role_allowed", _passing_gate()),
+        patch.object(chatroom_tools, "_check_next_participant", check),
+        patch.object(chatroom_tools, "_adapter", return_value=adapter),
+    ):
+        r = await _post(
+            f"/ui/projects/{PROJECT}/threads/{THREAD}/messages",
+            {
+                "type": "decide",
+                "author": "human",
+                "_decision_form": "1",
+                "content": "A: そのまま",  # 推定のある A を選んでいる
+                "_freeform": body,
+                "next_participant": submitted,
+            },
+        )
+
+    assert r.status_code == 400
+    adapter.post_message.assert_not_called()
+    # 推定は効いている (A の radio が Heisenberg を持つ) のに、select は使わない。
+    a_radio = r.text.split('value="A: そのまま"')[1].split(">")[0]
+    assert 'data-next="Heisenberg"' in a_radio
+    assert re.findall(r'<option value="([^"]*)"\s*selected', r.text) == [""]
+    if submitted:
+        assert f"送った宛先「{submitted}」は宛先の候補にありません" in r.text
+    else:
+        assert "宛先の候補にありません" not in r.text
+
+
+@pytest.mark.asyncio
 async def test_d31_rerender_when_option_disappeared_falls_back_to_sentinel(
     isolated_material_store,
 ):
@@ -498,10 +582,15 @@ async def test_d36_uses_shared_lookup_identity_not_a_new_registry(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_d37_default_is_no_target_when_parked_author_is_pr_gate_relay():
-    """End-to-end: a thread whose parked author is ``pr-gate-relay`` renders
-    the select with "宛先を送らない" selected (not ``human``, not
-    ``pr-gate-relay``). Direct fixture for the msg-131 case."""
+async def test_d37_default_skips_pr_gate_relay_and_human():
+    """End-to-end: a thread whose parked author is ``pr-gate-relay`` must not
+    default to ``human`` or ``pr-gate-relay``. Direct fixture for the msg-131
+    case.
+
+    Since 2026-12-06 the default is no longer "宛先を送らない": with no
+    material (∴ no per-option estimate) it is the last person who worked in
+    the thread among ``decisions.next_fallback_authors`` -- here Bohr.
+    """
     payload = {
         "thread": {"title": "T-d37", "status": "active"},
         "messages": [
@@ -525,18 +614,11 @@ async def test_d37_default_is_no_target_when_parked_author_is_pr_gate_relay():
         r = await _get(f"/dashboard/decisions/{PROJECT}/{THREAD}")
 
     assert r.status_code == 200
-    # The "no target" option is present and is the ``selected`` one.
-    marker = 'value=""'
-    # There should be an option with value="" and it should be selected.
-    # Look for the specific option element.
+    # The "no target" option is still offered.
     assert '<option value=""' in r.text
-    # The "no target" option carries the ``selected`` attribute.
-    idx = r.text.find(decision_page.NO_TARGET_LABEL)
-    assert idx != -1
-    # Look back for the ``<option`` tag and verify ``selected`` is between.
-    open_idx = r.text.rfind("<option", 0, idx)
-    assert open_idx != -1
-    assert "selected" in r.text[open_idx:idx]
+    selected = re.findall(r'<option value="([^"]*)"\s*selected', r.text)
+    assert selected == ["Bohr"]
+    assert "pr-gate-relay" not in re.findall(r'<option value="([^"]*)"', r.text)
 
 
 # --- D-37 (the *line*): Prismind is UP, parked author is UNREGISTERED ----

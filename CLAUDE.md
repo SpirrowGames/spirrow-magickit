@@ -516,6 +516,44 @@ merge はどこからでもできるが、live にできるのは systemd と al
   Conclair の `/ui` (サイドバーが無く戻れない) を指すのは、チャットルームの「Conclair UI で開く」
   (`decisions._conclair_thread_url`) だけ
 
+#### 「次の担当」の既定 (`web/decision_next.py`, `core/decision_next_hints.py`)
+
+Takahito 2026-12-06:「NEXT は僕の裁定時点で決まっている。デフォルト値を入れておいてほしい。
+変更したいときは手動で変更する」。それまでの既定「宛先を送らない」は、選択肢の本文に `NEXT:` 行が
+無い ∴ 触らずに送ると I-20 で必ず拒否された。
+
+- **選択肢ごとに推定する**。宛先は「どの選択肢を選んだか」でほぼ決まる (同じスレッドでも
+  「設計を直す」なら Bohr、「実装する」なら Heisenberg)。スレッドの形 (駐機 msg の著者・
+  `NEXT:` 行・owner) から決める案は過去 92 件で 20〜45% (常に Bohr で 52%)。選択肢と直近 4 発言を
+  Lexora **light** に渡す推定は 53 件中 37 件 (70%) 一致 ∴ **初期値にしか使わない**
+- 作るのは**材料の PUT の直後に裏で** (`schedule_for_material`。スレッドが材料の head より
+  進んでいたら作らない)。画面を開いた時点で無ければ `decisions.next_hint_wait_seconds` (6s) だけ待ち、
+  間に合わなければ fallback で描いて推定は続ける。同じ材料の推定は同時に 1 本 (`_INFLIGHT`)。
+  結果は `decision_next_hints` table に `head_msg_id` と**材料の指紋** (`material_fingerprint` =
+  問いと選択肢の id・label・gain・loss) 付きで 1 スレッド 1 行。**失敗も保存する**
+  (同じ材料で Lexora を叩き直さない)。head が同じまま選択肢だけ差し替えられることがある ∴
+  head だけをキーにすると、別の案を指す `A` に古い推定が付く (PR #151 gate Obj-1)。進行中の
+  推定 (`_INFLIGHT`) も指紋ごとに別。差し替え前の材料の推定が後から終わっても、そのスレッドで
+  最後に PUT された材料 (`_LATEST`、プロセス内) と違えば保存しない出力は json_schema で id ごとに候補名の enum に縛り、
+  それでも `parse_hints` で照合し直す
+- 候補は `decisions.next_roles` (役割の説明。Prismind の persona は使えない) のうち
+  `next_participant_choices` にあり `human` でない名前。描画時に select の中身
+  (Prismind 登録済み) と突き合わせる (`usable_hints`)。**human / Fermi は既定にしない**
+  (止める宛先・決裁者で、触らずに送るとループが止まる)
+- 既定の決め方 (`initial_target`): 選んだ選択肢の推定 → 未選択なら推奨の選択肢の推定 →
+  `decisions.next_fallback_authors` (Bohr / Heisenberg) のうちスレッドで最後に発言した人 →
+  「宛先を送らない」。radio の `data-next` / select の `data-fallback` を `static/js/decision.js` が
+  読んで、選択肢を選ぶたびに select を切り替える。**人が select を触ったら (`data-touched`)
+  以後は切り替えない**。入力を保った再描画 (400) では最初から touched。**再描画では推定を使わない**:
+  送った宛先が検証を通る候補に残っていればそれ、無ければ「宛先を送らない」に落として「選び直して
+  ください」を 1 行出す。推定や直前の作業者を代わりに入れると、touched ∴ 選択肢を変えても動かず、
+  再送で人が選んでいない相手に回る (PR #151 gate Obj-2)
+- **テストは本物の Lexora を叩かない**: `tests/unit/conftest.py` の `isolate_decision_next_hints`
+  (autouse) が `infer_hints` を AsyncMock (既定 `{}`) にし、保存先を一時ファイルにし、
+  `schedule_for_material` を no-op にする。これが無いと判断ページを描くテストが :8110 を叩き、
+  作業ツリーの `data/magickit.db` に書いた (実際に起きた)
+- 一覧は `collect_cached` (15s) — サイドバーの件数 (`/dashboard/_nav_counts`) と共有
+
 **読めないものは空欄にしない。** Conclair が読めなければ「0 件」ではなく判定不能と書く。
 
 ### 停止 = 止まっている / 止まりかけているもの (`/dashboard/stops`)
