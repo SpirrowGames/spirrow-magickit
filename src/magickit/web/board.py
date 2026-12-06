@@ -2247,7 +2247,7 @@ async def board_page(request: Request) -> HTMLResponse:
     )
 
 
-def _posted_notice(request: Request) -> dict[str, str] | None:
+def _posted_notice(request: Request) -> dict[str, str | None] | None:
     """判断を送った直後に出す 1 行 (``chatroom_writes`` が付ける ``posted_*``)。
 
     表示するだけで何も書かない。値は autoescape で描き、リンクは
