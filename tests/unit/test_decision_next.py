@@ -157,19 +157,29 @@ def test_usable_hints_drops_names_the_select_does_not_offer():
 async def test_the_store_answers_only_for_the_same_head(tmp_path):
     store = DecisionNextHintStore(str(tmp_path / "h.db"))
     await store.put(
-        project="p", thread_id="T-1", head_msg_id="msg-9",
+        project="p", thread_id="T-1", head_msg_id="msg-9", material_fp="f1",
         hints={"A": "Bohr"}, error=None, tier="light",
     )
-    got = await store.get(project="p", thread_id="T-1", head_msg_id="msg-9")
+    got = await store.get(project="p", thread_id="T-1", head_msg_id="msg-9", material_fp="f1")
     assert got is not None and got.hints == {"A": "Bohr"} and got.error is None
-    assert await store.get(project="p", thread_id="T-1", head_msg_id="msg-12") is None
+    assert await store.get(
+        project="p", thread_id="T-1", head_msg_id="msg-12", material_fp="f1"
+    ) is None
+    # head が同じでも材料の中身 (指紋) が違えば返さない (PR #151 gate round 1 Obj-1)
+    assert await store.get(
+        project="p", thread_id="T-1", head_msg_id="msg-9", material_fp="f2"
+    ) is None
     # 材料が更新されたら置き換わる (1 スレッド 1 行)
     await store.put(
-        project="p", thread_id="T-1", head_msg_id="msg-12",
+        project="p", thread_id="T-1", head_msg_id="msg-12", material_fp="f1",
         hints={}, error="TimeoutError: x", tier="light",
     )
-    assert await store.get(project="p", thread_id="T-1", head_msg_id="msg-9") is None
-    again = await store.get(project="p", thread_id="T-1", head_msg_id="msg-12")
+    assert await store.get(
+        project="p", thread_id="T-1", head_msg_id="msg-9", material_fp="f1"
+    ) is None
+    again = await store.get(
+        project="p", thread_id="T-1", head_msg_id="msg-12", material_fp="f1"
+    )
     assert again is not None and again.hints == {} and again.error == "TimeoutError: x"
 
 
@@ -214,7 +224,8 @@ async def test_a_failure_is_remembered_and_not_retried(isolate_decision_next_hin
     assert await _hints(settings) == {}
     assert infer.await_count == 1
     stored = await decision_next._store(settings).get(
-        project="p", thread_id="T-1", head_msg_id="msg-9"
+        project="p", thread_id="T-1", head_msg_id="msg-9",
+        material_fp=decision_next.material_fingerprint(MATERIAL),
     )
     assert stored is not None and "lexora down" in (stored.error or "")
 
@@ -341,6 +352,110 @@ async def test_infer_raises_when_the_answer_was_cut_off():
             await _REAL_INFER_HINTS(MATERIAL, MESSAGES, THREAD, settings=_hint_settings())
 
 
+# --- head が同じまま材料が差し替えられたとき (PR #151 gate round 1 Obj-1) ----------------
+
+#: MATERIAL と同じ head・同じ id で、A の中身だけが違う材料。
+REPLACED: dict[str, Any] = {
+    **MATERIAL,
+    "options": [
+        {"id": "A", "label": "実装する", "gain": "g", "loss": "l"},
+        {"id": "B", "label": "仕様を直す", "gain": "g", "loss": "l"},
+    ],
+}
+
+
+def test_the_fingerprint_follows_the_options_not_the_recommendation():
+    fp = decision_next.material_fingerprint
+    assert fp(MATERIAL) != fp(REPLACED)
+    assert fp(MATERIAL) == fp({**MATERIAL, "recommendation": "A"})
+    # 材料の PUT が渡す形 (推奨なし) と、描画が渡す形 (推奨あり) は同じ指紋
+    put_shape = {k: MATERIAL[k] for k in ("head_msg_id", "question", "options")}
+    assert fp(MATERIAL) == fp(put_shape)
+
+
+@pytest.mark.asyncio
+async def test_replaced_options_at_the_same_head_are_inferred_again(
+    isolate_decision_next_hints,
+):
+    infer = isolate_decision_next_hints
+    settings = _hint_settings()
+    infer.return_value = {"A": "Bohr", "B": "Heisenberg"}
+    first = await decision_next.get_hints(
+        "p", "T-1", MATERIAL, MESSAGES, THREAD, settings=settings
+    )
+    infer.return_value = {"A": "Heisenberg", "B": "Bohr"}
+    second = await decision_next.get_hints(
+        "p", "T-1", REPLACED, MESSAGES, THREAD, settings=settings
+    )
+
+    assert first == {"A": "Bohr", "B": "Heisenberg"}
+    assert second == {"A": "Heisenberg", "B": "Bohr"}
+    assert infer.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_an_in_flight_estimate_is_not_shared_with_replaced_options(
+    isolate_decision_next_hints,
+):
+    gate = asyncio.Event()
+
+    async def slow(material: dict[str, Any], *_: Any, **__: Any) -> dict[str, str]:
+        await gate.wait()
+        return {"A": "Bohr" if material is MATERIAL else "Heisenberg"}
+
+    isolate_decision_next_hints.side_effect = slow
+    settings = _hint_settings()
+    old = decision_next._start("p", "T-1", MATERIAL, MESSAGES, THREAD, settings)
+    new = decision_next._start("p", "T-1", REPLACED, MESSAGES, THREAD, settings)
+    assert old is not new
+    gate.set()
+    assert (await new).hints == {"A": "Heisenberg"}
+    await old
+
+
+@pytest.mark.asyncio
+async def test_an_older_estimate_does_not_overwrite_the_newer_material(
+    isolate_decision_next_hints,
+):
+    """差し替え前の材料の推定が後から終わっても、新しい材料の行を上書きしない。"""
+    infer = isolate_decision_next_hints
+    settings = _hint_settings()
+    gate = asyncio.Event()
+
+    async def by_material(material: dict[str, Any], *_: Any, **__: Any) -> dict[str, str]:
+        if material is MATERIAL:
+            await gate.wait()
+            return {"A": "Bohr"}
+        return {"A": "Heisenberg"}
+
+    infer.side_effect = by_material
+    adapter = _ThreadAdapter({"thread": THREAD, "messages": MESSAGES})
+    with patch.object(chatroom_tools, "_adapter", return_value=adapter), patch.object(
+        decision_next, "get_settings", return_value=settings
+    ):
+        REAL_SCHEDULE_FOR_MATERIAL("p", "T-1", MATERIAL)
+        await asyncio.gather(*decision_next._BACKGROUND)  # 古い推定は gate で止まっている
+        REAL_SCHEDULE_FOR_MATERIAL("p", "T-1", REPLACED)
+        await asyncio.gather(*decision_next._BACKGROUND)
+        await asyncio.gather(
+            *[t for k, t in decision_next._INFLIGHT.items()
+              if k[3] == decision_next.material_fingerprint(REPLACED)]
+        )
+        gate.set()
+        await asyncio.gather(*decision_next.drain_for_tests())
+
+    store = decision_next._store(settings)
+    newer = await store.get(
+        project="p", thread_id="T-1", head_msg_id="msg-9",
+        material_fp=decision_next.material_fingerprint(REPLACED),
+    )
+    assert newer is not None and newer.hints == {"A": "Heisenberg"}
+    assert await store.get(
+        project="p", thread_id="T-1", head_msg_id="msg-9",
+        material_fp=decision_next.material_fingerprint(MATERIAL),
+    ) is None
+
+
 # --- 材料の PUT の直後に裏で始める ------------------------------------------------------
 
 
@@ -369,7 +484,8 @@ async def test_scheduling_infers_when_the_material_is_the_threads_head(
         await asyncio.gather(*decision_next.drain_for_tests())
 
     stored = await decision_next._store(_hint_settings()).get(
-        project="p", thread_id="T-1", head_msg_id="msg-9"
+        project="p", thread_id="T-1", head_msg_id="msg-9",
+        material_fp=decision_next.material_fingerprint(MATERIAL),
     )
     assert stored is not None and stored.hints == {"A": "Bohr"}
 
@@ -383,6 +499,7 @@ async def test_a_repeated_material_put_does_not_infer_again(
     settings = _hint_settings()
     await decision_next._store(settings).put(
         project="p", thread_id="T-1", head_msg_id="msg-9",
+        material_fp=decision_next.material_fingerprint(MATERIAL),
         hints={} if error else {"A": "Bohr"}, error=error, tier="light",
     )
     adapter = _ThreadAdapter({"thread": THREAD, "messages": MESSAGES})
@@ -395,7 +512,8 @@ async def test_a_repeated_material_put_does_not_infer_again(
 
     isolate_decision_next_hints.assert_not_awaited()
     stored = await decision_next._store(settings).get(
-        project="p", thread_id="T-1", head_msg_id="msg-9"
+        project="p", thread_id="T-1", head_msg_id="msg-9",
+        material_fp=decision_next.material_fingerprint(MATERIAL),
     )
     assert stored is not None and stored.error == error  # 上書きされていない
 

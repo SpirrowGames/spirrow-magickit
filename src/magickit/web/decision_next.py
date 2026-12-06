@@ -33,8 +33,12 @@ Takahito (2026-12-06):「NEXT を必ず手動で選択しなければいけな�
   間に合わなければ推定は裏で続けて今回は fallback で描く。
 - 同じ材料に対する推定は同時に 1 本だけ (``_INFLIGHT``)。
 
-結果は :class:`DecisionNextHintStore` に ``head_msg_id`` 付きで置く ∴ 材料が
-更新されれば自然に作り直す。**このモジュールは web プロセス (main.py) でしか
+結果は :class:`DecisionNextHintStore` に ``head_msg_id`` と材料の指紋
+(:func:`material_fingerprint`) 付きで置く ∴ 材料が更新されれば自然に作り直す。
+head が同じまま選択肢だけ差し替えられても、指紋が変わるので古い推定は使わない
+(進行中の推定も指紋ごとに別)。差し替えより前の材料の推定が後から終わっても、
+新しい材料の結果を上書きしない (:data:`_LATEST`)。
+**このモジュールは web プロセス (main.py) でしか
 動かない** ——— 材料の PUT もページもそこにある。
 
 ## 推定が無いとき
@@ -47,6 +51,7 @@ Takahito (2026-12-06):「NEXT を必ず手動で選択しなければいけな�
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import re
 from typing import Any
@@ -73,9 +78,15 @@ _MAX_TOKENS = 300
 
 _HUMAN_NAMES = frozenset(n.casefold() for n in chatroom_tools.HUMAN_IDENTITY_NAMES)
 
-#: 進行中の推定。key = (project, thread_id, head_msg_id)。参照を持っておかないと
-#: ``create_task`` の task が GC されうる (asyncio のドキュメントの注意)。
-_INFLIGHT: dict[tuple[str, str, str], asyncio.Task[NextHints]] = {}
+#: 進行中の推定。key = (project, thread_id, head_msg_id, 材料の指紋)。参照を
+#: 持っておかないと ``create_task`` の task が GC されうる (asyncio のドキュメントの注意)。
+_INFLIGHT: dict[tuple[str, str, str, str], asyncio.Task[NextHints]] = {}
+
+#: スレッドごとに最後に PUT された材料 (head_msg_id, 指紋)。材料の PUT
+#: (:func:`schedule_for_material`) だけが書く。差し替え前の材料の推定が後から
+#: 終わっても、これと違えば保存しない (新しい材料の結果を上書きしない)。
+#: プロセス内の記録 ∴ 再起動後の最初の PUT までは制限しない。
+_LATEST: dict[tuple[str, str], tuple[str, str]] = {}
 
 #: :func:`schedule_for_material` の task の参照置き場 (同じく GC 対策)。
 _BACKGROUND: set[asyncio.Task[None]] = set()
@@ -125,6 +136,26 @@ def option_ids(material: dict[str, Any]) -> list[str]:
             if oid not in ids:
                 ids.append(oid)
     return ids
+
+
+def material_fingerprint(material: dict[str, Any]) -> str:
+    """推定に効く材料の中身 (問いと、画面に出る選択肢) の指紋。
+
+    :func:`build_user_prompt` が材料から読むのと同じものだけを入れる ∴ 推奨や
+    保存時刻が違っても同じ指紋になり、選択肢の中身が変われば別の指紋になる。
+    """
+    ids = option_ids(material)
+    options = [
+        [opt.get("id"), opt.get("label"), opt.get("gain") or "", opt.get("loss") or ""]
+        for opt in material.get("options") or []
+        if isinstance(opt, dict) and opt.get("id") in ids
+    ]
+    payload = json.dumps(
+        {"question": material.get("question") or "", "options": options},
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:32]
 
 
 def build_user_prompt(
@@ -259,12 +290,15 @@ def _store(settings: Settings) -> DecisionNextHintStore:
 
 
 async def _stored(
-    project: str, thread_id: str, head_msg_id: str, settings: Settings
+    project: str, thread_id: str, material: dict[str, Any], settings: Settings
 ) -> NextHints | None:
-    """この材料 (head) の保存済みの推定。失敗の記録も返す。読めなければ ``None``。"""
+    """この材料 (head と指紋) の保存済みの推定。失敗の記録も返す。読めなければ ``None``。"""
     try:
         return await _store(settings).get(
-            project=project, thread_id=thread_id, head_msg_id=head_msg_id
+            project=project,
+            thread_id=thread_id,
+            head_msg_id=str(material.get("head_msg_id") or ""),
+            material_fp=material_fingerprint(material),
         )
     except Exception as e:  # noqa: BLE001 - 読めなければ作り直しに倒す
         logger.warning(
@@ -284,6 +318,7 @@ async def _compute_and_store(
 ) -> NextHints:
     """推定して保存する。失敗も保存する (同じ材料で呼び直さないため)。"""
     head = str(material.get("head_msg_id") or "")
+    fp = material_fingerprint(material)
     error: str | None = None
     try:
         hints = await infer_hints(material, messages, thread_meta, settings=settings)
@@ -294,11 +329,24 @@ async def _compute_and_store(
             "decision next hints failed",
             project=project, thread_id=thread_id, head_msg_id=head, error=error,
         )
+    latest = _LATEST.get((project, thread_id))
+    if latest is not None and latest != (head, fp):
+        # 推定中に材料が差し替えられた。この結果は今回の呼び手には返すが、
+        # 新しい材料の行を上書きしない。
+        logger.info(
+            "decision next hints superseded, not stored",
+            project=project, thread_id=thread_id, head_msg_id=head,
+        )
+        return NextHints(
+            head_msg_id=head, material_fp=fp, hints=hints, error=error,
+            tier=REQUESTED_TIER, generated_at="",
+        )
     try:
         await _store(settings).put(
             project=project,
             thread_id=thread_id,
             head_msg_id=head,
+            material_fp=fp,
             hints=hints,
             error=error,
             tier=REQUESTED_TIER,
@@ -314,7 +362,8 @@ async def _compute_and_store(
         hints=hints, error=error,
     )
     return NextHints(
-        head_msg_id=head, hints=hints, error=error, tier=REQUESTED_TIER, generated_at=""
+        head_msg_id=head, material_fp=fp, hints=hints, error=error,
+        tier=REQUESTED_TIER, generated_at="",
     )
 
 
@@ -327,7 +376,12 @@ def _start(
     settings: Settings,
 ) -> asyncio.Task[NextHints]:
     """同じ材料の推定は 1 本だけ走らせる。"""
-    key = (project, thread_id, str(material.get("head_msg_id") or ""))
+    key = (
+        project,
+        thread_id,
+        str(material.get("head_msg_id") or ""),
+        material_fingerprint(material),
+    )
     task = _INFLIGHT.get(key)
     if task is not None and not task.done():
         return task
@@ -360,7 +414,7 @@ async def get_hints(
     head = str(material.get("head_msg_id") or "")
     if not head or not option_ids(material) or not hint_candidates(settings):
         return {}
-    stored = await _stored(project, thread_id, head, settings)
+    stored = await _stored(project, thread_id, material, settings)
     if stored is not None:
         return stored.hints
     task = _start(project, thread_id, material, messages, thread_meta, settings)
@@ -384,6 +438,11 @@ def schedule_for_material(
         return
     if not option_ids(material) or not hint_candidates(settings):
         return
+    # PUT の順に記録する (この関数は PUT の handler から同期で呼ばれる)。
+    _LATEST[(project, thread_id)] = (
+        str(material.get("head_msg_id") or ""),
+        material_fingerprint(material),
+    )
 
     async def _run() -> None:
         adapter = chatroom_tools._adapter()
@@ -409,7 +468,7 @@ def schedule_for_material(
             return
         # 同じ材料の PUT が繰り返されても推定し直さない (成功も失敗も保存済みなら
         # それを使う。get_hints と同じ規則)。進行中の重複は _start が弾く。
-        if await _stored(project, thread_id, str(material.get("head_msg_id") or ""), settings):
+        if await _stored(project, thread_id, material, settings) is not None:
             return
         await _start(project, thread_id, material, messages, thread_meta, settings)
 
