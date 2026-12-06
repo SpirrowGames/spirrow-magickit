@@ -45,7 +45,7 @@ _LATE_COLUMNS = (
     ("operator_task", "TEXT"),
     ("protocol_violation", "INTEGER"),
     ("jev_json", "TEXT"),
-    # 五ヶ条ルールファイルの snapshot hash (T-decision-page-escalation-
+    # Tier-C ルールファイルの snapshot hash (T-decision-page-escalation-
     # feedback-label msg-1407 §2 単位 A)。mindwire (単位 B) が送るまで NULL。
     # 受け取って保存するだけで、magickit は値を解釈しない。
     ("rules_hash", "TEXT"),
@@ -55,6 +55,32 @@ _LATE_COLUMNS = (
     # msg-2076 D1 v0.3)。届かなければ NULL = 「確認できなかった」。
     ("spawn_blocked_json", "TEXT"),
 )
+
+
+class RuleCatalogConflict(Exception):
+    """同じ ``rules_hash`` に、保存済みと違う条文一覧が届いた。
+
+    T-decision-label-form-missing-article-6 (msg-2062 Obj-1-3)。送信側の
+    hash と一覧の対応付けが壊れているので、判断材料の書き込みごと取り消す
+    (同じトランザクションで rollback する)。HTTP 層が 409 にする。
+    """
+
+    def __init__(self, rules_hash: str) -> None:
+        super().__init__(f"rules_hash {rules_hash!r} already maps to a different rule list")
+        self.rules_hash = rules_hash
+
+
+def canonical_rules_json(rules: list[dict[str, str]]) -> str:
+    """条文一覧の正規化した JSON (比較と保存の両方に使う 1 か所)。
+
+    要素は ``{"id", "text"}`` の 2 キーだけ、送られてきた順のまま。
+    """
+    return json.dumps(
+        [{"id": r["id"], "text": r["text"]} for r in rules],
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    )
 
 
 def _bool_or_none(value: Any) -> bool | None:
@@ -139,6 +165,17 @@ class DecisionMaterialStore:
                 await conn.execute(
                     f"ALTER TABLE decision_materials ADD COLUMN {name} {sql_type}"
                 )
+        # Tier-C の条文一覧 (T-decision-label-form-missing-article-6 rev.3)。
+        # rules_hash ごとに 1 行、書き換えない。旧版の一覧も残す: 判断材料の
+        # hash に一致する一覧だけを表示に使うので、最新 1 件では過去の材料
+        # の条文を再現できない (msg-2061 (c))。
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS tierc_rule_catalogs (
+                rules_hash    TEXT PRIMARY KEY,
+                rules_json    TEXT NOT NULL,
+                first_seen_at TEXT NOT NULL
+            )
+        """)
         # No index on (project, thread_id) beyond UNIQUE -- SQLite creates an
         # implicit index for UNIQUE, and that is the only lookup pattern.
         await conn.commit()
@@ -157,6 +194,7 @@ class DecisionMaterialStore:
         protocol_violation: bool | None = None,
         jev: dict[str, Any] | None = None,
         rules_hash: str | None = None,
+        rules: list[dict[str, str]] | None = None,
         spawn_blocked: dict[str, str] | None = None,
         options: list[dict[str, Any]] | None,
         recommendation: str | None,
@@ -173,7 +211,17 @@ class DecisionMaterialStore:
         ``UNIQUE`` constraint. No lock, no read-check-write. This is the
         same shape ``state_manager.save_task`` uses (L109) -- one place to
         remember the concurrency story, not two.
+
+        ``rules`` (条文一覧、HTTP 層で検証済み) が来たら、``rules_hash`` を
+        キーに ``tierc_rule_catalogs`` へ書く。同じ hash の行がもうあれば
+        内容を比べ、違えば :class:`RuleCatalogConflict` を投げて判断材料も
+        書かない (同じトランザクション)。``INSERT OR IGNORE`` を先に打って
+        から読み直すので、同じ hash の並行 PUT でも主キー違反にならない。
+        Pinned by ``tests/unit/test_tierc_rule_catalog.py::
+        test_conflicting_catalog_rolls_back_material``.
         """
+        if rules is not None and not rules_hash:
+            raise ValueError("rules requires rules_hash")
         stored_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         options_json = json.dumps(options) if options is not None else None
         unknowns_json = json.dumps(unknowns) if unknowns is not None else None
@@ -199,6 +247,22 @@ class DecisionMaterialStore:
             )
             prior = await cursor.fetchone()
             replaced = prior is not None
+
+            if rules is not None:
+                rules_json = canonical_rules_json(rules)
+                await conn.execute(
+                    "INSERT OR IGNORE INTO tierc_rule_catalogs "
+                    "(rules_hash, rules_json, first_seen_at) VALUES (?, ?, ?)",
+                    (rules_hash, rules_json, stored_at),
+                )
+                cursor = await conn.execute(
+                    "SELECT rules_json FROM tierc_rule_catalogs WHERE rules_hash = ?",
+                    (rules_hash,),
+                )
+                existing = await cursor.fetchone()
+                if existing is None or existing[0] != rules_json:
+                    await conn.rollback()
+                    raise RuleCatalogConflict(str(rules_hash))
 
             await conn.execute(
                 """
@@ -301,6 +365,22 @@ class DecisionMaterialStore:
             "stored_at": row["stored_at"],
         }
 
+    async def get_rule_catalog(self, rules_hash: str) -> list[dict[str, str]] | None:
+        """``rules_hash`` に一致する条文一覧 (送られてきた順)。無ければ ``None``。
+
+        他の hash への切り替えはしない (msg-2061 Obj-1-2)。
+        """
+        async with aiosqlite.connect(self.db_path) as conn:
+            await self._create_tables(conn)
+            cursor = await conn.execute(
+                "SELECT rules_json FROM tierc_rule_catalogs WHERE rules_hash = ?",
+                (rules_hash,),
+            )
+            row = await cursor.fetchone()
+        if row is None:
+            return None
+        return list(json.loads(row[0]))
+
     async def list_materials(self) -> list[dict[str, Any]]:
         """Every material row, newest first. Cross-project.
 
@@ -340,4 +420,4 @@ class DecisionMaterialStore:
         return materials
 
 
-__all__ = ["DecisionMaterialStore"]
+__all__ = ["DecisionMaterialStore", "RuleCatalogConflict", "canonical_rules_json"]

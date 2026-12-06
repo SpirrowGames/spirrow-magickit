@@ -22,6 +22,7 @@
   .esc-label label.esc-label-choice,
   .esc-label label.esc-label-tag { display: inline-flex; align-items: center; gap: 0.3rem; margin: 0.2rem 0; font-weight: 400; min-height: 2rem; }
   .esc-label .esc-label-tags { display: flex; flex-wrap: wrap; gap: 0 1rem; margin-top: 0.5rem; }
+  .esc-label .esc-label-rules-notice { flex-basis: 100%; margin: 0.25rem 0 0; font-size: 0.8125rem; color: #9a6700; }
   .esc-label .esc-label-tags-heading { flex-basis: 100%; margin: 0.5rem 0 0; font-size: 0.875rem; color: #57606a; }
   .esc-label label.esc-label-note-label { display: block; margin: 0.75rem 0 0.3rem; font-weight: 600; }
   .esc-label .esc-label-note { width: 100%; padding: 0.5rem 0.6rem; font-size: 1rem; border: 1px solid #d0d7de; border-radius: 6px; box-sizing: border-box; }
@@ -63,8 +64,11 @@
       </label>
     {% endfor %}
     <p class="esc-label-tags-heading">「聞くべきだった」の当たる条</p>
-    {% for value, text in esc.tags_should_ask %}
-      <label class="esc-label-tag">
+    {% if esc.rules_notice %}
+      <p class="esc-label-rules-notice">{{ esc.rules_notice }}</p>
+    {% endif %}
+    {% for value, text, title in esc.tags_should_ask %}
+      <label class="esc-label-tag"{% if title %} title="{{ title }}"{% endif %}>
         <input type="checkbox" name="_esc_tags" value="{{ value }}"
                {% if value in esc.selected_tags %}checked{% endif %}>
         {{ text }}
