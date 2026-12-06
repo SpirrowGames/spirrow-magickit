@@ -88,6 +88,12 @@ _INFLIGHT: dict[tuple[str, str, str, str], asyncio.Task[NextHints]] = {}
 #: プロセス内の記録 ∴ 再起動後の最初の PUT までは制限しない。
 _LATEST: dict[tuple[str, str], tuple[str, str]] = {}
 
+#: スレッドごとの保存の鍵。:data:`_LATEST` との比較と保存 (await を挟む) を
+#: ひとまとめにする。比較を通った古い推定が保存の途中で譲っている間に、新しい
+#: 材料の推定が先に保存し、それを古い方が後から上書きする、を防ぐ
+#: (tests/unit/test_decision_next.py::test_an_older_estimate_in_the_middle_of_storing_does_not_evict_the_newer)。
+_STORE_LOCKS: dict[tuple[str, str], asyncio.Lock] = {}
+
 #: :func:`schedule_for_material` の task の参照置き場 (同じく GC 対策)。
 _BACKGROUND: set[asyncio.Task[None]] = set()
 
@@ -329,33 +335,35 @@ async def _compute_and_store(
             "decision next hints failed",
             project=project, thread_id=thread_id, head_msg_id=head, error=error,
         )
-    latest = _LATEST.get((project, thread_id))
-    if latest is not None and latest != (head, fp):
-        # 推定中に材料が差し替えられた。この結果は今回の呼び手には返すが、
-        # 新しい材料の行を上書きしない。
-        logger.info(
-            "decision next hints superseded, not stored",
-            project=project, thread_id=thread_id, head_msg_id=head,
-        )
-        return NextHints(
-            head_msg_id=head, material_fp=fp, hints=hints, error=error,
-            tier=REQUESTED_TIER, generated_at="",
-        )
-    try:
-        await _store(settings).put(
-            project=project,
-            thread_id=thread_id,
-            head_msg_id=head,
-            material_fp=fp,
-            hints=hints,
-            error=error,
-            tier=REQUESTED_TIER,
-        )
-    except Exception as e:  # noqa: BLE001 - 保存できなくても今回の推定は使える
-        logger.warning(
-            "decision next hints not stored",
-            project=project, thread_id=thread_id, error=str(e),
-        )
+    lock = _STORE_LOCKS.setdefault((project, thread_id), asyncio.Lock())
+    async with lock:
+        latest = _LATEST.get((project, thread_id))
+        if latest is not None and latest != (head, fp):
+            # 推定中に材料が差し替えられた。この結果は今回の呼び手には返すが、
+            # 新しい材料の行を上書きしない。
+            logger.info(
+                "decision next hints superseded, not stored",
+                project=project, thread_id=thread_id, head_msg_id=head,
+            )
+            return NextHints(
+                head_msg_id=head, material_fp=fp, hints=hints, error=error,
+                tier=REQUESTED_TIER, generated_at="",
+            )
+        try:
+            await _store(settings).put(
+                project=project,
+                thread_id=thread_id,
+                head_msg_id=head,
+                material_fp=fp,
+                hints=hints,
+                error=error,
+                tier=REQUESTED_TIER,
+            )
+        except Exception as e:  # noqa: BLE001 - 保存できなくても今回の推定は使える
+            logger.warning(
+                "decision next hints not stored",
+                project=project, thread_id=thread_id, error=str(e),
+            )
     logger.info(
         "decision next hints",
         project=project, thread_id=thread_id, head_msg_id=head,

@@ -464,6 +464,53 @@ async def test_an_older_estimate_does_not_overwrite_the_newer_material(
     ) is None
 
 
+@pytest.mark.asyncio
+async def test_an_older_estimate_in_the_middle_of_storing_does_not_evict_the_newer(
+    isolate_decision_next_hints,
+):
+    """古い推定が _LATEST の比較を通って保存の途中で譲っている間に材料が差し替わっても、
+    新しい材料の行は古い方の保存の後に書かれる (比較と保存を鍵でまとめる)。"""
+    infer = isolate_decision_next_hints
+    settings = _hint_settings()
+    store = decision_next._store(settings)
+    real_put = store.put
+    old_fp = decision_next.material_fingerprint(MATERIAL)
+    in_put = asyncio.Event()
+    gate = asyncio.Event()
+
+    async def slow_old_put(**kw: Any) -> None:
+        if kw["material_fp"] == old_fp:
+            in_put.set()
+            await gate.wait()  # 古い方は比較を通った後、保存の途中で譲る
+        await real_put(**kw)
+
+    async def by_material(material: dict[str, Any], *_: Any, **__: Any) -> dict[str, str]:
+        return {"A": "Bohr"} if material is MATERIAL else {"A": "Heisenberg"}
+
+    infer.side_effect = by_material
+    adapter = _ThreadAdapter({"thread": THREAD, "messages": MESSAGES})
+    with patch.object(chatroom_tools, "_adapter", return_value=adapter), patch.object(
+        decision_next, "get_settings", return_value=settings
+    ), patch.object(store, "put", side_effect=slow_old_put):
+        REAL_SCHEDULE_FOR_MATERIAL("p", "T-1", MATERIAL)
+        await asyncio.wait_for(in_put.wait(), timeout=5)
+        REAL_SCHEDULE_FOR_MATERIAL("p", "T-1", REPLACED)
+        # 鍵が無ければ、この間に新しい材料の推定が保存まで終わる。
+        for _ in range(20):
+            await asyncio.sleep(0.01)
+        gate.set()
+        await asyncio.wait_for(
+            asyncio.gather(*decision_next.drain_for_tests()), timeout=5
+        )
+
+    assert infer.await_count == 2
+    newer = await store.get(
+        project="p", thread_id="T-1", head_msg_id="msg-9",
+        material_fp=decision_next.material_fingerprint(REPLACED),
+    )
+    assert newer is not None and newer.hints == {"A": "Heisenberg"}
+
+
 # --- 材料の PUT の直後に裏で始める ------------------------------------------------------
 
 

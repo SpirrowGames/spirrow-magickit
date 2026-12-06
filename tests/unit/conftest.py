@@ -231,6 +231,8 @@ def isolate_decision_next_hints(monkeypatch, tmp_path):
     )
     _decision_next_module._INFLIGHT.clear()
     _decision_next_module._LATEST.clear()
+    _decision_next_module._STORE_LOCKS.clear()
     yield infer
     _decision_next_module._INFLIGHT.clear()
     _decision_next_module._LATEST.clear()
+    _decision_next_module._STORE_LOCKS.clear()
