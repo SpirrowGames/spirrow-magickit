@@ -43,8 +43,11 @@ from magickit.utils.logging import get_logger
 from magickit.web.decisions import (
     _FREEFORM_ONLY_VALUE,
     _compose_decision_body,
+    _load_material,
     _maybe_append_next,
     no_target_refusal,
+    spawn_blocked_of,
+    unspawnable_ack_refusal,
 )
 
 # 「聞くべきだったか」ラベル (T-decision-page-escalation-feedback-label)。
@@ -127,6 +130,7 @@ async def _render_decision_error(
     next_participant_value: str,
     error_message: str,
     label_input: Any = None,
+    ack_target: str = "",
 ) -> HTMLResponse:
     """D-31: 判断ページを入力保持のまま再描画する。
 
@@ -148,6 +152,7 @@ async def _render_decision_error(
         error_message=error_message,
         status_code=400,
         label_input=label_input,
+        ack_target=ack_target,
     )
 
 
@@ -407,6 +412,10 @@ async def post_message(
     # 受け付けるのは受信箱の URL だけ (:func:`_safe_return_to`)。それ以外は
     # 黙って従来どおり /ui のスレッドページへ着地する。
     return_to: Annotated[str | None, Form(alias="_return_to")] = None,
+    # 起動できない宛先の確認 (T-decision-page-warns-unspawnable-next-participant
+    # msg-2074 Obj-1-1)。値は確認した実効宛先の正規化キー。判断ページ由来の
+    # 分岐の中でだけ読む (G-1)。
+    ack_unspawnable: Annotated[str | None, Form(alias="_ack_unspawnable")] = None,
 ) -> Response:
     """Post a message from the browser, through every gate that applies.
 
@@ -498,6 +507,28 @@ async def post_message(
                 next_participant_value=next_participant,
                 label_input=label_input,
                 error_message=refusal,
+            )
+
+        # 実効宛先が Conductor の起動できない identity なら、その宛先への確認を
+        # 求める。判定はこのカードの材料が運ぶ Conductor の判定だけを使い、
+        # 材料が読めない / 判定が無いときは求めない (推測で止めない)。
+        material, _material_ok = await _load_material(project, thread_id)
+        ack_refusal, ack_target = unspawnable_ack_refusal(
+            spawn_blocked=spawn_blocked_of(material),
+            next_participant=next_participant,
+            body=content,
+            ack=ack_unspawnable or "",
+        )
+        if ack_refusal is not None:
+            return await _render_decision_error(
+                request,
+                project=project, thread_id=thread_id,
+                content_value=original_content,
+                freeform_value=original_freeform,
+                next_participant_value=next_participant,
+                label_input=label_input,
+                error_message=ack_refusal,
+                ack_target=ack_target,
             )
 
     if _embodiment_missing(msg_type=type, author=author, embodiment=embodiment):

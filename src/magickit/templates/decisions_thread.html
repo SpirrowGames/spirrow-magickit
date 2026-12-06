@@ -174,11 +174,13 @@
           <select id="nw-np-select" name="next_participant">
             {% for name in participant_choices %}
               <option value="{{ name }}"
-                {% if name == next_participant_value %}selected{% endif %}>{{ name }}</option>
+                {% if name in unspawnable_names %}data-unspawnable="{{ unspawnable_names[name] }}"{% endif %}
+                {% if name == next_participant_value %}selected{% endif %}>{{ name }}{% if name in unspawnable_names %}{{ unspawnable_label_suffix }}{% endif %}</option>
             {% endfor %}
             <option value="{{ no_target_value }}"
               {% if next_participant_value == no_target_value %}selected{% endif %}>{{ no_target_label }}</option>
           </select>
+          {% include "partials/decision_unspawnable.html" %}
           {% if verification_unavailable %}
             <div class="decision-verify-warning" role="status">
               宛先候補を検証できませんでした. 表示している候補は限定的です;

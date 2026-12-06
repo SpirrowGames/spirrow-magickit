@@ -1,0 +1,29 @@
+{# 起動できない次の担当の警告と確認 (T-decision-page-warns-unspawnable-
+   next-participant msg-2076 v0.3)。判断ページ・書き足すフォーム・やることの
+   右ペインが同じものを描く。
+   * 判定は材料の spawn_blocked (Conductor の判定) だけ. 無ければ 1 行の notice
+     だけで, 確認は求めない.
+   * 確認 checkbox の値は確認する実効宛先の正規化キー. サーバはそれが送信時の
+     実効宛先と一致するときだけ通す (宛先を変えたら確認し直し).
+   * JS (static/js/decision.js) が select / 本文の変化に合わせて表示と値を
+     切り替える. JS が無ければサーバが描いた状態のまま (400 で描き直す). #}
+<div class="decision-spawn"
+     data-spawn-blocked="{{ spawn_blocked_keys | tojson | forceescape }}"
+     data-spawn-known="{{ '1' if spawn_known else '' }}">
+  {% if not spawn_known %}
+    <p class="decision-next-help decision-spawn-unknown" role="status">{{ spawnability_unknown_notice }}</p>
+  {% endif %}
+  <div class="decision-verify-warning decision-spawn-ack" role="alert"
+       {% if not ack_target %}hidden{% endif %}>
+    <p>{{ unspawnable_warning }}</p>
+    {% if spawn_verdict_at %}
+      <p class="decision-spawn-at">この判断材料の作成時点（{{ spawn_verdict_at }}）の Conductor の判定です。</p>
+    {% endif %}
+    <label>
+      <input type="checkbox" name="{{ ack_field }}" value="{{ ack_target }}"
+             {% if not ack_target %}disabled{% endif %}>
+      自動では起動されないことを確認しました
+    </label>
+  </div>
+  <p class="decision-verify-warning decision-spawn-mention" role="status" hidden></p>
+</div>

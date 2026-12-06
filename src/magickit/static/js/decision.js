@@ -48,3 +48,103 @@
         if (hasOption(select, next)) select.value = next;
     });
 })();
+
+/* 起動できない次の担当の警告と確認 (T-decision-page-warns-unspawnable-
+ * next-participant msg-2076 v0.3)。
+ *
+ * - 判定は材料が運ぶ Conductor の判定 (.decision-spawn の data-spawn-blocked、
+ *   正規化キーの配列) だけを使う。ここで判定はしない。
+ * - 実効宛先 = select の値。「宛先を送らない」なら本文の最後の単独行 NEXT:。
+ *   それが判定に載っていれば警告と確認 checkbox を出し、checkbox の値を
+ *   その宛先のキーにする。宛先が変わったら印を外す (確認し直し)。
+ * - 本文の途中の行だけが載っている名前を指すときは、警告だけを出す。
+ * - 送信の可否を決めるのはサーバ (chatroom_writes の確認検査)。これは表示だけ。
+ */
+(function () {
+    "use strict";
+
+    var FREEFORM_ONLY = "(自由記述のみ)";
+    var HUMANS = ["human"];
+    var NEXT_RE = /^\s*NEXT:\s+(\S+)/i;
+    var NEXT_LINE_RE = /^\s*NEXT:\s/i;
+
+    // ADR-11 の正規化 (core/identity_normalize.py) の表示用の写し。
+    // 照合の正はサーバ側で、ここが外れても起きるのは表示のずれだけ。
+    function norm(name) {
+        return (name || "").trim().replace(/[\s_-]+/g, "-").toLowerCase();
+    }
+
+    function nextTargets(body) {
+        var out = [];
+        (body || "").split(/\r?\n/).forEach(function (line) {
+            if (!NEXT_LINE_RE.test(line)) return;
+            var m = NEXT_RE.exec(line);
+            out.push(m ? m[1].replace(/^[*_`.,;:!。、]+|[*_`.,;:!。、]+$/g, "") : "");
+        });
+        return out;
+    }
+
+    function composedBody(form) {
+        var content = "";
+        var checked = form.querySelector("input[name='content']:checked")
+            || form.querySelector("input[type='hidden'][name='content']");
+        if (checked && checked.value !== FREEFORM_ONLY) content = checked.value;
+        var free = form.querySelector("textarea[name='_freeform']");
+        var freeform = free ? free.value : "";
+        if (!content) return freeform;
+        if (!freeform) return content;
+        return content + "\n\n" + freeform;
+    }
+
+    function refresh(form) {
+        var box = form.querySelector(".decision-spawn");
+        var select = form.querySelector("select[name='next_participant']");
+        if (!box || !select || !box.getAttribute("data-spawn-known")) return;
+        var blocked;
+        try { blocked = JSON.parse(box.getAttribute("data-spawn-blocked") || "[]"); }
+        catch (err) { return; }
+        function isBlocked(key) {
+            return key && HUMANS.indexOf(key) < 0 && blocked.indexOf(key) >= 0;
+        }
+        var targets = nextTargets(composedBody(form));
+        var effective = select.value
+            ? norm(select.value)
+            : norm(targets.length ? targets[targets.length - 1] : "");
+
+        var ack = box.querySelector(".decision-spawn-ack");
+        var checkbox = ack && ack.querySelector("input[type='checkbox']");
+        if (ack && checkbox) {
+            if (isBlocked(effective)) {
+                if (checkbox.value !== effective) checkbox.checked = false;
+                checkbox.value = effective;
+                checkbox.disabled = false;
+                ack.hidden = false;
+            } else {
+                checkbox.checked = false;
+                checkbox.disabled = true;
+                ack.hidden = true;
+            }
+        }
+
+        var mention = box.querySelector(".decision-spawn-mention");
+        if (mention) {
+            var named = targets.map(norm).filter(function (k, i, all) {
+                return isBlocked(k) && k !== effective && all.indexOf(k) === i;
+            });
+            mention.hidden = named.length === 0;
+            mention.textContent = named.length
+                ? "本文の NEXT: 行の " + named.join(", ")
+                  + " は自動では起動されません（今の宛先には効かない行です）。"
+                : "";
+        }
+    }
+
+    function onEvent(e) {
+        var el = e.target;
+        if (!el || !el.closest) return;
+        var form = el.closest("form");
+        if (form) refresh(form);
+    }
+    document.addEventListener("change", onEvent);
+    document.addEventListener("input", onEvent);
+})();
