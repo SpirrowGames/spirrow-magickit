@@ -397,8 +397,8 @@ class TestPrismindAdapter:
 
     @pytest.mark.asyncio
     async def test_upsert_identity_forwards_required_and_optional_fields(self):
-        """upsert_identity passes embodiment / independence_class / allowed_roles
-        through, plus optional persona_description / user when provided."""
+        """upsert_identity passes independence_class / allowed_roles through,
+        plus optional persona_description / user when provided."""
         adapter = PrismindAdapter(sse_url="http://localhost:8112")
         adapter._call_tool_safe = AsyncMock(
             return_value=(
@@ -420,7 +420,6 @@ class TestPrismindAdapter:
 
         result = await adapter.upsert_identity(
             identity_name="Heisenberg",
-            embodiment="terminal_coding_agent",
             independence_class="main-chain",
             allowed_roles=["proposer", "reviewer"],
             persona_description="Heisenberg",
@@ -431,7 +430,7 @@ class TestPrismindAdapter:
         tool_name, args = adapter._call_tool_safe.call_args[0]
         assert tool_name == "upsert_identity"
         assert args["identity_name"] == "Heisenberg"
-        assert args["embodiment"] == "terminal_coding_agent"
+        assert "embodiment" not in args
         assert args["independence_class"] == "main-chain"
         assert args["allowed_roles"] == ["proposer", "reviewer"]
         assert args["persona_description"] == "Heisenberg"
@@ -451,7 +450,6 @@ class TestPrismindAdapter:
 
         await adapter.upsert_identity(
             identity_name="Heisenberg",
-            embodiment="terminal_coding_agent",
             independence_class="main-chain",
             keep_allowed_roles=True,
         )
@@ -460,7 +458,6 @@ class TestPrismindAdapter:
         # Required fields present, optional fields absent
         assert args == {
             "identity_name": "Heisenberg",
-            "embodiment": "terminal_coding_agent",
             "independence_class": "main-chain",
             "keep_allowed_roles": True,
         }
@@ -475,7 +472,6 @@ class TestPrismindAdapter:
 
         await adapter.upsert_identity(
             identity_name="silent-actor",
-            embodiment="web_ai_chat",
             independence_class="independent",
             allowed_roles=[],
         )
@@ -492,7 +488,6 @@ class TestPrismindAdapter:
         with pytest.raises(ValueError):
             await adapter.upsert_identity(
                 identity_name="",
-                embodiment="web_ai_chat",
                 independence_class="main-chain",
                 allowed_roles=["proposer"],
             )
@@ -500,26 +495,21 @@ class TestPrismindAdapter:
         adapter._call_tool_safe.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_upsert_identity_no_embodiment_raise(self):
-        """ADR-12 partial-rollback of F-03: omitting embodiment is now OK
-        (the field is deprecated and optional). identity_name and
-        independence_class still raise symmetrically."""
+    async def test_upsert_identity_has_no_embodiment_parameter(self):
+        """G2' (T-adr12-step3-embodiment-column-drop): the adapter no longer
+        accepts ``embodiment`` at all, so it cannot forward one to Prismind."""
         adapter = PrismindAdapter(sse_url="http://localhost:8112")
-        adapter._call_tool_safe = AsyncMock(
-            return_value=(True, {"success": True, "identity": {}, "created": True})
-        )
+        adapter._call_tool_safe = AsyncMock()
 
-        # No raise -- the call proceeds through to the wire with embodiment
-        # absent from the arguments (the adapter forwards None as omit).
-        await adapter.upsert_identity(
-            identity_name="Heisenberg",
-            independence_class="main-chain",
-            allowed_roles=["proposer"],
-        )
+        with pytest.raises(TypeError, match="embodiment"):
+            await adapter.upsert_identity(  # type: ignore[call-arg]
+                identity_name="Heisenberg",
+                independence_class="main-chain",
+                allowed_roles=["proposer"],
+                embodiment="terminal_coding_agent",
+            )
 
-        adapter._call_tool_safe.assert_called_once()
-        _, args = adapter._call_tool_safe.call_args[0]
-        assert "embodiment" not in args
+        adapter._call_tool_safe.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_upsert_identity_requires_independence_class(self):
@@ -530,7 +520,6 @@ class TestPrismindAdapter:
         with pytest.raises(ValueError, match="independence_class"):
             await adapter.upsert_identity(
                 identity_name="Heisenberg",
-                embodiment="web_ai_chat",
                 independence_class="",
                 allowed_roles=["proposer"],
             )

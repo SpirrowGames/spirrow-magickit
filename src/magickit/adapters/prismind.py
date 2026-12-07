@@ -1015,7 +1015,6 @@ class PrismindAdapter(MCPBaseAdapter):
         allowed_roles: list[str] | None = None,
         keep_allowed_roles: bool = False,
         persona_description: str | None = None,
-        embodiment: str | None = None,
         user: str = "",
     ) -> dict[str, Any]:
         """Create or update an identity record on Prismind.
@@ -1034,12 +1033,12 @@ class PrismindAdapter(MCPBaseAdapter):
         ``keep_allowed_roles=True`` (mutually exclusive with passing a list).
         ``persona_description`` preserves existing on ``None``.
 
-        ``embodiment`` is **DEPRECATED** by ADR-2026-05-29-12 and is now
-        optional (default ``None``); runtime self-declaration on the five
-        APIs (checkpoint / resume / chatroom_*) is the new source. The
-        early raise on empty embodiment from Einstein F-03 is removed --
-        embodiment is no longer a required field, so the symmetric raise
-        no longer applies.
+        ``embodiment`` is no longer a parameter here and is never forwarded
+        (T-adr12-step3-embodiment-column-drop, step G2'). ADR-2026-05-29-12
+        moved the runtime form off the identity record onto the five APIs
+        (checkpoint / resume / chatroom_*); this adapter stopped writing it
+        before Prismind drops the field (G1), so no window exists in which
+        Magickit sends an argument Prismind no longer accepts.
 
         Args:
             identity_name: Stable identity slug (e.g. "Heisenberg").
@@ -1049,16 +1048,14 @@ class PrismindAdapter(MCPBaseAdapter):
                 with ``allowed_roles``; only valid on update).
             persona_description: Optional human-readable note. ``None``
                 preserves existing value.
-            embodiment: DEPRECATED. Pass omit or null.
             user: Owning user (empty defers to the upstream's configured user).
 
         Returns:
             Dict with success status, the persisted identity, a ``created``
             flag, and a status message.
         """
-        # Early raises kept for identity_name and independence_class (the
-        # remaining required fields). embodiment is no longer required
-        # (ADR-12 partial-rollback of F-03 adapter symmetry).
+        # Early raises for the required fields identity_name and
+        # independence_class.
         if not identity_name:
             raise ValueError("identity_name is required")
         if not independence_class:
@@ -1076,8 +1073,6 @@ class PrismindAdapter(MCPBaseAdapter):
             arguments["keep_allowed_roles"] = True
         if persona_description is not None:
             arguments["persona_description"] = persona_description
-        if embodiment is not None:
-            arguments["embodiment"] = embodiment
         if user:
             arguments["user"] = user
 

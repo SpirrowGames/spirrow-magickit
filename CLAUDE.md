@@ -191,8 +191,9 @@ schema は `allowed_roles` / `independence_class` / `persona_description` の 3 
 close_thread が emit する decide) では非 human 著者は申告必須 (Magickit 側で
 `EmbodimentRequiredError` envelope で reject、F-04 enforcement の延長)。enum 初期値は
 `web_ai_chat` / `terminal_coding_agent` / `unknown` の 3 値、`browser_ui_automation_gui` は
-T15 採用時に拡張 ADR で追加。`upsert_identity` の `embodiment` は deprecated 残置
-(段階移行 step (i) / nullable + 後続版で列削除)。
+T15 採用時に拡張 ADR で追加。`upsert_identity` の `embodiment` 引数と Prismind への転送は撤去済み
+(T-adr12-step3-embodiment-column-drop の G2'。引数を渡すと FastMCP の引数検証で拒否される)。
+Prismind 側のフィールド撤去 (G1) は別 PR で、merge と適用は人が行う。
 
 **Magickit は role × allowed_roles および embodiment mandatory-on-state-transition 検証の唯一の
 発火点。Prismind は identity レコードを永続化するのみで role 検証ロジックを持たず、Conclair は
