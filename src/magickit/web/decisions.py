@@ -107,6 +107,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 
 from magickit.config import get_settings
 from magickit.core.decision_materials import DecisionMaterialStore, RuleCatalogConflict
+from magickit.core.identity_normalize import normalize_identity_key
 from magickit.core.parked_index import ParkedIndexStore
 from magickit.mcp.tools import chatroom as chatroom_tools
 from magickit.utils.logging import get_logger
@@ -298,6 +299,158 @@ def no_target_refusal(body: str) -> str | None:
     if target.casefold() == _RETIRED_NONE_TARGET:
         return RETIRED_NONE_HANDOFF_MESSAGE
     return None
+
+
+# --- 起動できない宛先の警告と確認 -----------------------------------------
+#
+# T-decision-page-warns-unspawnable-next-participant (Bohr msg-2076 v0.3 /
+# Einstein msg-2073 obj 1)。判定は mindwire の Conductor (``_spawn_blocked()``)
+# の 1 か所だけにあり、材料の ``spawn_blocked`` field (``{正規化キー:
+# embodiment}``) で届く。ここは照合だけをする: 判定を書き直さない。
+# 効く範囲はそのカードの警告と確認だけで、既定の宛先の選び方には入らない。
+
+#: 確認 checkbox の wire name。値は確認した「実効宛先」の正規化キー
+#: (msg-2074 Obj-1-1: 宛先を変えたら前の確認では通らない)。
+ACK_UNSPAWNABLE_FIELD = "_ack_unspawnable"
+
+#: 依頼 (msg-2055 求めること 1) の文言そのまま。
+UNSPAWNABLE_WARNING = (
+    "この担当は自動では起動されません。誰かがその本人として投稿するまで止まります。"
+)
+
+#: select の option に付ける印 (msg-2072 D2)。
+UNSPAWNABLE_LABEL_SUFFIX = "（自動では起動されません）"
+
+#: 材料に判定が無い (届く前の材料 / 材料なし) ときの 1 行 (msg-2076 Obj-1-3)。
+SPAWNABILITY_UNKNOWN_NOTICE = "次の担当が自動で起動されるかを確認できませんでした。"
+
+
+def _is_spawn_blocked_shape(value: Any) -> bool:
+    """``spawn_blocked`` の形: 文字列キーと文字列値の object (空も可)。"""
+    return isinstance(value, dict) and all(
+        isinstance(k, str) and isinstance(v, str) for k, v in value.items()
+    )
+
+
+def spawn_blocked_of(material: dict[str, Any] | None) -> dict[str, str] | None:
+    """材料が運ぶ判定を正規化キーの dict で返す。判定が無ければ ``None``。
+
+    ``None`` は「確認できなかった」で、空 dict (「起動できない人はいない」)
+    とは別物。キーは受け取る側でももう一度正規化する ——— 照合の規則を
+    ADR-11 の 1 本に保つため (送り手の正規化に頼らない)。
+    """
+    raw = (material or {}).get("spawn_blocked")
+    if not _is_spawn_blocked_shape(raw):
+        return None
+    return {normalize_identity_key(k): v for k, v in raw.items() if k}
+
+
+def unspawnable_key(name: str, spawn_blocked: dict[str, str] | None) -> str | None:
+    """``name`` が起動できない宛先なら、その正規化キー。そうでなければ ``None``。
+
+    human は対象外: 止まるための正規の宛先 (msg-2072 D3)。
+    """
+    if not name or not spawn_blocked:
+        return None
+    key = normalize_identity_key(name)
+    if key in {normalize_identity_key(h) for h in _HUMAN_IDENTITIES}:
+        return None
+    return key if key in spawn_blocked else None
+
+
+def effective_target(next_participant: str, body: str) -> str:
+    """Conductor に実際に効く宛先 (msg-2072 D3)。
+
+    select の値があればそれ。「宛先を送らない」なら本文の最後の単独行
+    handoff-target (I-20 と同じ抽出)。どちらも無ければ空。
+    """
+    if next_participant:
+        return next_participant
+    return _last_next_target(body) or ""
+
+
+def _standalone_next_targets(body: str) -> list[str]:
+    """本文の単独行 handoff-target が名指す語を、出てきた順にすべて返す。
+
+    行の数え方と語の切り出しは :func:`_last_next_target` と同じ規則
+    (あちらはこの最後の 1 つだけを見る)。
+    """
+    targets: list[str] = []
+    for line in body.splitlines():
+        if not _NEXT_LINE_RE.match(line):
+            continue
+        match = _NEXT_TARGET_RE.match(line)
+        targets.append(
+            match.group("target").strip("*_`.,;:!。、") if match is not None else ""
+        )
+    return targets
+
+
+def unspawnable_mentions(
+    *, spawn_blocked: dict[str, str] | None, next_participant: str, body: str
+) -> list[str]:
+    """本文の単独行 ``NEXT:`` のうち、実効宛先ではないのに起動できない名前のキー。
+
+    Conductor はこれらの行を読まない ∴ 確認は求めず、警告だけを出す
+    (msg-2072 D3)。重複は落とし、出てきた順を保つ。サーバが初回描画で
+    この警告を描く ∴ JS を待たずに見える (PR #154 gate round 1 obj 1)。
+    Pinned by ``tests/unit/test_decision_unspawnable_next.py::
+    test_mid_body_line_warning_is_rendered_by_the_server``.
+    """
+    effective = unspawnable_key(effective_target(next_participant, body), spawn_blocked)
+    keys: list[str] = []
+    for name in _standalone_next_targets(body):
+        key = unspawnable_key(name, spawn_blocked)
+        if key is not None and key != effective and key not in keys:
+            keys.append(key)
+    return keys
+
+
+def unspawnable_mention_text(keys: list[str]) -> str:
+    """本文の途中の行への警告文。``decision.js`` の同じ文と揃える。"""
+    if not keys:
+        return ""
+    return (
+        f"本文の NEXT: 行の {', '.join(keys)} は自動では起動されません"
+        "（今の宛先には効かない行です）。"
+    )
+
+
+def unspawnable_ack_refusal(
+    *,
+    spawn_blocked: dict[str, str] | None,
+    next_participant: str,
+    body: str,
+    ack: str,
+) -> tuple[str | None, str]:
+    """起動できない実効宛先への送信を、確認が無ければ拒否する理由。
+
+    Returns ``(refusal, ack_target)``。``refusal`` が ``None`` なら通す。
+    ``ack_target`` は確認を求める宛先の正規化キー (拒否しないときは空)。
+
+    - 判定が無い (``spawn_blocked is None``) → 通す (推測で止めない)。
+    - 実効宛先が起動できない名前で、``ack`` がその正規化キーと一致しない →
+      拒否。確認値を宛先に結び付けるので、Fermi を確認した後に別の起動
+      できない名前へ変えると、前の確認では通らない (msg-2073 obj 1)。
+    - 本文の途中の行だけが起動できない名前を指す場合は確認を求めない
+      (Conductor はその行を読まない)。
+
+    Pinned by ``tests/unit/test_decision_unspawnable_next.py``:
+    ``test_ack_for_another_target_does_not_carry_over``,
+    ``test_body_last_next_line_needs_ack_and_rebinds_on_edit``,
+    ``test_mid_body_line_alone_needs_no_ack``,
+    ``test_spawnable_target_and_human_need_no_ack``,
+    ``test_no_verdict_needs_no_ack``.
+    """
+    key = unspawnable_key(effective_target(next_participant, body), spawn_blocked)
+    if key is None:
+        return None, ""
+    if normalize_identity_key(ack) == key:
+        return None, key
+    return (
+        f"{UNSPAWNABLE_WARNING} 送るときは「確認しました」に印を付けてください。",
+        key,
+    )
 
 
 def _compose_decision_body(content: str, freeform: str) -> str:
@@ -1124,6 +1277,7 @@ async def _render_decision_page(
     submitted_freeform_value = submitted.get("freeform_value", "")
     submitted_next_participant_value = submitted.get("next_participant_value", "")
     submitted_label = submitted.get("label_input")
+    submitted_ack_target = submitted.get("ack_target", "")
     thread_ui_url = _thread_page_url(project, thread_id)
 
     adapter = chatroom_tools._adapter()
@@ -1220,6 +1374,7 @@ async def _render_decision_page(
             is_post_rerender=is_post_rerender,
             submitted_freeform_value=submitted_freeform_value,
             submitted_next_participant_value=submitted_next_participant_value,
+            submitted_ack_target=submitted_ack_target,
         )
     return await _render_judgement_view(
         request,
@@ -1234,6 +1389,7 @@ async def _render_decision_page(
         submitted_freeform_value=submitted_freeform_value,
         submitted_next_participant_value=submitted_next_participant_value,
         submitted_label=submitted_label,
+        submitted_ack_target=submitted_ack_target,
     )
 
 
@@ -1283,6 +1439,57 @@ async def _is_waiting_on_the_human(
 _MATERIAL_NOT_LOADED: Any = object()
 
 
+def spawnability_context(
+    material: dict[str, Any] | None,
+    participant_choices: list[str],
+    selected_target: str,
+    ack_target: str = "",
+    body: str = "",
+) -> dict[str, Any]:
+    """select の警告・確認を描くための context (judgement / not_waiting 共通)。
+
+    ``material`` は鮮度を問わずそのカードの材料 (J-stale でも判定は使う:
+    選択肢の文面と違って、判定は人に誤った問いを見せない)。判定の時刻は
+    材料の ``stored_at`` で、新しい時刻管理は持たない (msg-2075 advisory)。
+    ``ack_target`` は POST が拒否したときの確認対象。無ければ、描く時点の
+    実効宛先 (select の値、「宛先を送らない」なら ``body`` の最後の単独行
+    ``NEXT:``; :func:`effective_target`) が起動できないならそれを確認対象に
+    する (PR #154 gate round 3 obj 1)。Pinned by
+    ``tests/unit/test_decision_unspawnable_next.py::
+    test_body_derived_target_gets_the_ack_on_server_render``.
+    ``body`` はこの描画でフォームが運ぶ本文 (選ばれた選択肢 + 自由記述)。
+    表示と確認はすべてサーバが描く: ブラウザは実効宛先を解釈しない (gate
+    round 3 obj 2)。描いた後に人が入力を変えたら、送信時の検査
+    (:func:`unspawnable_ack_refusal`) が 400 で描き直して合わせる。
+    """
+    spawn_blocked = spawn_blocked_of(material)
+    select_value = "" if selected_target == NO_TARGET_VALUE else selected_target
+    mention_keys = unspawnable_mentions(
+        spawn_blocked=spawn_blocked, next_participant=select_value, body=body
+    )
+    unspawnable_names = {
+        name: key
+        for name in participant_choices
+        if (key := unspawnable_key(name, spawn_blocked)) is not None
+    }
+    if not ack_target:
+        ack_target = (
+            unspawnable_key(effective_target(select_value, body), spawn_blocked) or ""
+        )
+    return {
+        "spawn_known": spawn_blocked is not None,
+        "spawn_blocked_keys": sorted(spawn_blocked or {}),
+        "unspawnable_names": unspawnable_names,
+        "ack_target": ack_target,
+        "spawn_verdict_at": (material or {}).get("stored_at") or "",
+        "ack_field": ACK_UNSPAWNABLE_FIELD,
+        "unspawnable_warning": UNSPAWNABLE_WARNING,
+        "unspawnable_label_suffix": UNSPAWNABLE_LABEL_SUFFIX,
+        "spawnability_unknown_notice": SPAWNABILITY_UNKNOWN_NOTICE,
+        "spawn_mention_text": unspawnable_mention_text(mention_keys),
+    }
+
+
 async def build_judgement_context(
     *,
     project: str,
@@ -1297,6 +1504,7 @@ async def build_judgement_context(
     submitted_freeform_value: str = "",
     submitted_next_participant_value: str = "",
     submitted_label: Any = None,
+    submitted_ack_target: str = "",
 ) -> dict[str, Any]:
     """``mode="judgement"`` の描画 context を組む。
 
@@ -1417,7 +1625,15 @@ async def build_judgement_context(
             fallback=next_fallback,
         )
 
+    spawn_ctx = spawnability_context(
+        material, participant_choices, selected_target, submitted_ack_target,
+        body=_compose_decision_body(
+            "" if checked_choice_value == _FREEFORM_ONLY_VALUE else checked_choice_value,
+            freeform_value,
+        ),
+    )
     return {
+        **spawn_ctx,
         "mode": "judgement",
         "project": project,
         "thread_id": thread_id,
@@ -1477,6 +1693,7 @@ async def _render_judgement_view(
     submitted_freeform_value: str,
     submitted_next_participant_value: str,
     submitted_label: Any = None,
+    submitted_ack_target: str = "",
 ) -> Response:
     """Render the ``mode="judgement"`` branch for both GET and POST re-render.
 
@@ -1495,6 +1712,7 @@ async def _render_judgement_view(
         submitted_freeform_value=submitted_freeform_value,
         submitted_next_participant_value=submitted_next_participant_value,
         submitted_label=submitted_label,
+        submitted_ack_target=submitted_ack_target,
     )
     return templates.TemplateResponse(
         request,
@@ -1517,6 +1735,7 @@ async def _render_not_waiting_view(
     is_post_rerender: bool,
     submitted_freeform_value: str,
     submitted_next_participant_value: str,
+    submitted_ack_target: str = "",
 ) -> Response:
     """Render the ``mode="not_waiting"`` branch for both GET and POST re-render.
 
@@ -1579,6 +1798,10 @@ async def _render_not_waiting_view(
         request,
         "decisions_thread.html",
         {
+            **spawnability_context(
+                material, nw_participant_choices, selected_target,
+                submitted_ack_target, body=freeform_value,
+            ),
             "mode": "not_waiting",
             "project": project,
             "thread_id": thread_id,
@@ -1682,6 +1905,7 @@ async def _render_decision_error_page(
     error_message: str,
     status_code: int = 400,
     label_input: Any = None,
+    ack_target: str = "",
 ) -> Response:
     """D-31 POST-error re-render (back-compat shim over ``_render_decision_page``).
 
@@ -1708,6 +1932,7 @@ async def _render_decision_error_page(
             "freeform_value": freeform_value,
             "next_participant_value": next_participant_value,
             "label_input": label_input,
+            "ack_target": ack_target,
         },
         post_error_message=error_message,
     )
@@ -1990,6 +2215,21 @@ async def put_decision_material(
             )
         rules = [{"id": r["id"], "text": r["text"]} for r in rules_raw]
 
+    # Conductor が起動できない identity の判定 (msg-2076 D1 v0.3)。
+    # ``{正規化キー: embodiment}``。受け取る側では形だけを確かめ、中身は
+    # 判定しない: 判定は mindwire の ``_spawn_blocked()`` の 1 か所だけにある。
+    # 効く範囲はこの材料のカードの警告と確認だけで、既定の宛先の選び方には
+    # 入らない (msg-2076 D2 の変更)。Pinned by tests/unit/test_decision_unspawnable_next.py::
+    # test_malformed_spawn_blocked_is_refused_and_nothing_stored /
+    # test_another_threads_verdict_does_not_reach_this_page /
+    # test_default_target_is_not_changed_by_the_verdict.
+    spawn_blocked = body.get("spawn_blocked")
+    if spawn_blocked is not None and not _is_spawn_blocked_shape(spawn_blocked):
+        return _bad_request(
+            "InvalidMaterialPayload",
+            "spawn_blocked must be an object of string to string when present",
+        )
+
     store = _get_material_store()
     try:
         result = await store.put_material(
@@ -2004,6 +2244,7 @@ async def put_decision_material(
             jev=jev,
             rules_hash=rules_hash,
             rules=rules,
+            spawn_blocked=spawn_blocked,
             question=question,
             options=options,
             recommendation=recommendation,

@@ -1104,7 +1104,6 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
         allowed_roles: list[str] | None = None,
         keep_allowed_roles: bool = False,
         persona_description: str = "",
-        embodiment: str = "",
         user: str = "",
     ) -> dict[str, Any]:
         """Create or update a cross-project identity record (actor declaration).
@@ -1124,11 +1123,14 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
           `keep_allowed_roles=True`.
         - `persona_description` is optional human-readable note --
           preserve-on-empty.
-        - `embodiment` is **DEPRECATED** by ADR-2026-05-29-12. Runtime form
-          is now self-declared on the five APIs (checkpoint / resume /
-          chatroom_*) rather than fixed on the identity record. Pass omit
-          or empty; the field is preserved in the schema only for the
-          staged migration window.
+        - `embodiment` is not a parameter of this tool (removed by
+          T-adr12-step3-embodiment-column-drop, step G2'). Per
+          ADR-2026-05-29-12 the runtime form is self-declared on the five
+          APIs (checkpoint / resume / chatroom_*), not stored on the
+          identity record. A call that still passes `embodiment` is
+          refused by argument validation before anything reaches Prismind
+          (tests/unit/test_mcp_session_identity.py::
+          TestUpsertIdentityEmbodimentRemoved::test_embodiment_argument_is_refused).
 
         Field semantics:
         - `independence_class`: required on every call. Invalid enum
@@ -1143,7 +1145,6 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
           Conflicts with passing `allowed_roles`.
         - `persona_description=""` (empty): preserve existing value. Pass a
           non-empty string to update.
-        - `embodiment=""` (empty): DEPRECATED; treated as absent.
 
         Args:
             identity_name: Stable identity slug (e.g. "Heisenberg"). Same
@@ -1158,7 +1159,6 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
                 valid on update.
             persona_description: Optional human-readable persona note.
                 Empty preserves existing.
-            embodiment: DEPRECATED. Pass empty.
             user: Owning user (empty defers to upstream's configured user).
 
         Returns:
@@ -1222,7 +1222,6 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
                 allowed_roles=allowed_roles,
                 keep_allowed_roles=keep_allowed_roles,
                 persona_description=persona_description if persona_description else None,
-                embodiment=embodiment if embodiment else None,
                 user=user,
             )
         except Exception as e:

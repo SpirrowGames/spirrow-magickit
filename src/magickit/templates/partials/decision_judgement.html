@@ -259,7 +259,8 @@
           aria-describedby="np-help">
     {% for name in participant_choices %}
       <option value="{{ name }}"
-        {% if name == next_participant_value %}selected{% endif %}>{{ name }}</option>
+        {% if name in unspawnable_names %}data-unspawnable="{{ unspawnable_names[name] }}"{% endif %}
+        {% if name == next_participant_value %}selected{% endif %}>{{ name }}{% if name in unspawnable_names %}{{ unspawnable_label_suffix }}{% endif %}</option>
     {% endfor %}
     {# I-20 sentinel: "宛先を送らない" は空文字 (`_check_next_participant`
        が opt-out として扱う既存の値). 選ぶと handler 側 (I-20) は本文の
@@ -279,6 +280,7 @@
       既定の担当を決められませんでした。送り先を選んでください。
     {%- endif -%}
   </p>
+  {% include "partials/decision_unspawnable.html" %}
   {% if verification_unavailable %}
     <div class="decision-verify-warning" role="status">
       宛先候補を検証できませんでした. 表示している候補は限定的です;
