@@ -15,6 +15,18 @@ Three tables, and only these three:
   ``claimed``. There is no FK on ``executor``: the ledger is not in a
   database, and refusing a name the ledger does not know is the
   Conductor's job (ADR §7(f)).
+
+  Unit 4 adds idempotency for the Conductor's retries: a caller-chosen
+  id on create (a repeat returns the row as it stands now), the
+  withdrawal :meth:`ExecutorPoolStore.withdraw_idempotent` (which leaves
+  a ``withdrawn`` tombstone, ``origin='withdraw'``, for an id not created
+  yet), and :meth:`ExecutorPoolStore.ack` (``acked_at`` set, ``result``
+  dropped, state stays ``done``, the row kept). These three answer with
+  the row or a named 409, not ``{"transitioned": false}``. Every row read
+  carries ``status``: the state, with ``queued`` as ``pending`` and
+  ``done`` as ``completed`` / ``acked``. Every test named as a pin in this
+  module's unit-4 comments lives in
+  ``tests/unit/test_turn_request_idempotency.py``.
 - ``executor_reservations`` -- one row per executor, no history. Whether
   a reservation is in force is decided at read time by
   ``released_at IS NULL AND expires_at > :now``.
@@ -53,6 +65,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import sqlite3
 import uuid
 from collections.abc import AsyncIterator, Callable
@@ -66,6 +79,18 @@ import aiosqlite
 #: All six states. The last four are terminal.
 STATES = ("queued", "claimed", "done", "rejected", "withdrawn", "lost")
 TERMINAL_STATES = ("done", "rejected", "withdrawn", "lost")
+
+#: Form of a caller-supplied turn-request id.
+REQUEST_ID_PATTERN = r"^[A-Za-z0-9_-]{1,64}$"
+_REQUEST_ID_RE = re.compile(REQUEST_ID_PATTERN)
+
+#: ``status``: the caller-facing name of a row's state. Only ``queued`` and
+#: ``done`` are renamed, and ``done`` splits on ``acked_at``.
+_STATUS = {"queued": "pending", "claimed": "claimed", "rejected": "rejected",
+           "withdrawn": "withdrawn", "lost": "lost"}
+
+#: The three answers of :meth:`ExecutorPoolStore.withdraw_idempotent`.
+WITHDRAW_OUTCOMES = ("withdrawn", "claimed", "completed")
 
 #: Reason written by reservation creation; nothing else writes it.
 EXECUTOR_RESERVED = "executor_reserved"
@@ -225,6 +250,9 @@ class ExecutorPoolStore:
                 instance_id   TEXT,
                 identity      TEXT,
                 finished_at   TEXT,
+                acked_at      TEXT CHECK (acked_at IS NULL OR state = 'done'),
+                origin        TEXT NOT NULL DEFAULT 'create'
+                    CHECK (origin IN ('create', 'withdraw')),
                 CHECK (state <> 'claimed' OR (claimed_at IS NOT NULL
                     AND heartbeat_at IS NOT NULL AND instance_id IS NOT NULL
                     AND identity IS NOT NULL)),
@@ -235,6 +263,18 @@ class ExecutorPoolStore:
                     AND identity IS NULL))
             )
         """)
+        # A database created before ``acked_at`` / ``origin`` existed keeps its
+        # old table (``CREATE TABLE IF NOT EXISTS`` does not touch it), so the
+        # two columns are added here. Their CHECKs are column constraints,
+        # the only kind ``ADD COLUMN`` can carry; existing rows have
+        # ``acked_at`` NULL and ``origin`` 'create' and satisfy both. Pin:
+        # test_old_database_is_migrated_and_new_checks_hold.
+        cur = await conn.execute("PRAGMA table_info(turn_requests)")
+        have = {r["name"] for r in await cur.fetchall()}
+        await cur.close()
+        for name, ddl in _ADDED_COLUMNS:
+            if name not in have:
+                await conn.execute(f"ALTER TABLE turn_requests ADD COLUMN {ddl}")
         await conn.execute("""
             CREATE UNIQUE INDEX IF NOT EXISTS ux_turn_requests_occupancy
                 ON turn_requests (project, thread_id)
@@ -320,10 +360,37 @@ class ExecutorPoolStore:
         executor: str,
         tag: str,
         payload: dict[str, Any],
+        request_id: str | None = None,
     ) -> dict[str, Any]:
         """Queue a request. Refuses while the executor is reserved, or while
-        the thread already has a ``queued``/``claimed`` request."""
+        the thread already has a ``queued``/``claimed`` request.
+
+        ``request_id`` (caller-chosen, :data:`REQUEST_ID_PATTERN`) makes the
+        call idempotent: if a row with that id exists, it is returned as it
+        stands now, whatever its state, with ``created: false`` -- judged
+        before the reservation and occupancy checks, so a retry is never
+        refused by the row it created itself. The existing row must name the
+        same ``(project, thread_id, executor)``, and, unless it is a
+        withdrawal tombstone (``origin='withdraw'``, which never runs and
+        has no tag or payload to compare), the same ``tag`` and ``payload``;
+        otherwise ``request_id_mismatch`` and nothing is written. Without
+        ``request_id`` the id is generated, as before. The answer carries
+        ``created: true`` when this call wrote the row.
+
+        Pinned by (tests in ``tests/unit/test_turn_request_idempotency.py``)
+        ``test_replay_is_judged_before_occupancy_and_reservation``,
+        ``test_same_id_other_content_is_mismatch_and_row_untouched``,
+        ``test_create_after_tombstone_returns_it_and_does_not_occupy`` and
+        ``test_concurrent_creates_of_one_id_make_one_row``."""
+        if request_id is not None:
+            _check_request_id(request_id)
+        stored_payload = json.dumps(payload, sort_keys=True)
+        target = {"project": project, "thread_id": thread_id, "executor": executor}
         async with self._tx() as (conn, now):
+            if request_id is not None:
+                existing = await self._find(conn, request_id)
+                if existing is not None:
+                    return _replayed(existing, target, tag, stored_payload)
             cur = await conn.execute(
                 _ACTIVE_RESERVATION, {"executor": executor, "now": now}
             )
@@ -331,28 +398,45 @@ class ExecutorPoolStore:
             await cur.close()
             if reserved is not None:
                 raise PoolConflictError(EXECUTOR_RESERVED)
+            new_id = uuid.uuid4().hex if request_id is None else request_id
             try:
                 cur = await conn.execute(
                     "INSERT INTO turn_requests (id, project, thread_id, executor,"
                     " tag, payload, state, created_at) VALUES"
                     " (?, ?, ?, ?, ?, ?, 'queued', ?) RETURNING *",
-                    (
-                        uuid.uuid4().hex,
-                        project,
-                        thread_id,
-                        executor,
-                        tag,
-                        json.dumps(payload, sort_keys=True),
-                        now,
-                    ),
+                    (new_id, project, thread_id, executor, tag, stored_payload, now),
                 )
                 row = await cur.fetchone()
                 await cur.close()
             except sqlite3.IntegrityError as exc:
-                if "UNIQUE" in str(exc):
+                # Which index was hit is read from the table, not the message:
+                # a row under this id means the primary key (judged as a
+                # replay); otherwise a UNIQUE hit can only be occupancy.
+                # Pin (tests/unit/test_turn_request_idempotency.py):
+                # test_primary_key_collision_on_create_is_judged_as_replay.
+                existing = await self._find(conn, new_id)
+                if existing is not None and request_id is not None:
+                    return _replayed(existing, target, tag, stored_payload)
+                if existing is None and "UNIQUE" in str(exc):
                     raise PoolConflictError("thread_occupied") from exc
                 raise
-        return _request_dict(row)
+        return {**_request_dict(row), "created": True}
+
+    async def _find(
+        self, conn: aiosqlite.Connection, request_id: str
+    ) -> aiosqlite.Row | None:
+        cur = await conn.execute(
+            "SELECT * FROM turn_requests WHERE id = ?", (request_id,)
+        )
+        row = await cur.fetchone()
+        await cur.close()
+        return row
+
+    async def get_turn_request(self, request_id: str) -> dict[str, Any] | None:
+        """One row by id, or ``None``."""
+        async with self._connect() as conn:
+            row = await self._find(conn, request_id)
+        return None if row is None else _request_dict(row)
 
     async def list_turn_requests(
         self,
@@ -471,6 +555,93 @@ class ExecutorPoolStore:
             {"id": request_id},
         )
 
+    async def withdraw_idempotent(
+        self, request_id: str, *, project: str, thread_id: str, executor: str
+    ) -> dict[str, Any]:
+        """Withdraw ``request_id``, leaving a tombstone if it does not exist
+        yet. Answers ``{"outcome", "turn_request"}``; ``outcome`` is the
+        state the request is in when this call runs:
+
+        - ``withdrawn`` -- it will never run: taken out of ``queued`` now,
+          already ``withdrawn`` or ``rejected``, or absent (a tombstone row is
+          written: ``state='withdrawn'``, ``origin='withdraw'``, empty tag
+          and payload; a create that arrives later returns it).
+        - ``claimed`` -- an executor has it and may be running it.
+        - ``completed`` -- ``done`` or ``lost`` (D5: a lost request is
+          parked, not re-routed); the row says which.
+
+        A repeat never writes and never causes a run; its outcome follows
+        the state at the time of the call, so ``claimed`` may later become
+        ``completed``. An existing row naming another ``(project,
+        thread_id, executor)`` is ``request_id_mismatch`` and is left
+        untouched. :meth:`withdraw` is unchanged and separate.
+
+        Pinned by (tests in ``tests/unit/test_turn_request_idempotency.py``)
+        ``test_withdrawal_outcome_per_state_and_repeats_write_nothing``,
+        ``test_withdrawal_for_another_target_is_mismatch_and_row_untouched``
+        and ``test_withdrawal_outcome_follows_claimed_to_completed``."""
+        _check_request_id(request_id)
+        target = {"project": project, "thread_id": thread_id, "executor": executor}
+        async with self._tx() as (conn, now):
+            row = await self._find(conn, request_id)
+            if row is None:
+                try:
+                    cur = await conn.execute(
+                        "INSERT INTO turn_requests (id, project, thread_id,"
+                        " executor, tag, payload, state, created_at,"
+                        " finished_at, origin) VALUES (?, ?, ?, ?, '', '{}',"
+                        " 'withdrawn', ?, ?, 'withdraw') RETURNING *",
+                        (request_id, project, thread_id, executor, now, now),
+                    )
+                    row = await cur.fetchone()
+                    await cur.close()
+                    return {"outcome": "withdrawn", "turn_request": _request_dict(row)}
+                except sqlite3.IntegrityError:
+                    # Defensive: BEGIN IMMEDIATE serialises writers, so the
+                    # row read above cannot appear in between; if it did,
+                    # judge it like any existing row. Pins:
+                    # test_race_withdrawal_then_create (serialised) and
+                    # test_primary_key_collision_on_tombstone_insert.
+                    row = await self._find(conn, request_id)
+                    if row is None:
+                        raise
+            _check_target(row, target)
+            if row["state"] == "queued":
+                cur = await conn.execute(
+                    "UPDATE turn_requests SET state = 'withdrawn',"
+                    " finished_at = :now WHERE id = :id AND state = 'queued'"
+                    " RETURNING *",
+                    {"id": request_id, "now": now},
+                )
+                row = await cur.fetchone()
+                await cur.close()
+        return {"outcome": _withdraw_outcome(row["state"]),
+                "turn_request": _request_dict(row)}
+
+    async def ack(self, request_id: str) -> dict[str, Any] | None:
+        """Acknowledge a ``done`` request's result: ``acked_at = now``,
+        ``result = NULL``. The row stays (terminal rows are the record).
+        Acking an acked row returns it unchanged. ``None`` if there is no
+        such row; ``not_completed`` if it is not ``done``. Pinned by
+        ``test_ack_drops_the_result_keeps_the_row_and_repeats`` and
+        ``test_ack_of_a_request_not_done_is_409``."""
+        async with self._tx() as (conn, now):
+            row = await self._find(conn, request_id)
+            if row is None:
+                return None
+            if row["state"] != "done":
+                raise PoolConflictError("not_completed")
+            if row["acked_at"] is None:
+                cur = await conn.execute(
+                    "UPDATE turn_requests SET acked_at = :now, result = NULL"
+                    " WHERE id = :id AND state = 'done' AND acked_at IS NULL"
+                    " RETURNING *",
+                    {"id": request_id, "now": now},
+                )
+                row = await cur.fetchone()
+                await cur.close()
+        return _request_dict(row)
+
     async def mark_lost(self, request_id: str) -> dict[str, Any] | None:
         """``claimed -> lost``, by the Conductor only (ADR D5). No lease
         takeover exists; a lost request is parked, not re-queued."""
@@ -559,6 +730,42 @@ class ExecutorPoolStore:
         return dict(row)
 
 
+_ADDED_COLUMNS = (
+    ("acked_at",
+     "acked_at TEXT CHECK (acked_at IS NULL OR state = 'done')"),
+    ("origin",
+     "origin TEXT NOT NULL DEFAULT 'create'"
+     " CHECK (origin IN ('create', 'withdraw'))"),
+)
+
+
+def _check_request_id(request_id: str) -> None:
+    if not isinstance(request_id, str) or not _REQUEST_ID_RE.fullmatch(request_id):
+        raise ValueError(f"request_id must match {REQUEST_ID_PATTERN}")
+
+
+def _check_target(row: aiosqlite.Row, target: dict[str, str]) -> None:
+    if any(row[k] != v for k, v in target.items()):
+        raise PoolConflictError("request_id_mismatch")
+
+
+def _replayed(
+    row: aiosqlite.Row, target: dict[str, str], tag: str, payload: str
+) -> dict[str, Any]:
+    _check_target(row, target)
+    if row["origin"] == "create" and (row["tag"] != tag or row["payload"] != payload):
+        raise PoolConflictError("request_id_mismatch")
+    return {**_request_dict(row), "created": False}
+
+
+def _withdraw_outcome(state: str) -> str:
+    if state in ("queued", "withdrawn", "rejected"):
+        return "withdrawn"
+    if state == "claimed":
+        return "claimed"
+    return "completed"
+
+
 def _check_ttl(ttl_minutes: int) -> None:
     if (
         not isinstance(ttl_minutes, int)
@@ -585,4 +792,8 @@ def _request_dict(row: aiosqlite.Row) -> dict[str, Any]:
     d = dict(row)
     d["payload"] = json.loads(d["payload"])
     d["result"] = None if d["result"] is None else json.loads(d["result"])
+    if d["state"] == "done":
+        d["status"] = "completed" if d["acked_at"] is None else "acked"
+    else:
+        d["status"] = _STATUS[d["state"]]
     return d
