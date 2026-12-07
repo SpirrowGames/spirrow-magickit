@@ -152,7 +152,7 @@ async def test_page_marks_unspawnable_option_and_dates_the_verdict():
     # 起動できる名前と human には印が付かない。
     assert f"Bohr{decisions.UNSPAWNABLE_LABEL_SUFFIX}" not in r.text
     assert f"human{decisions.UNSPAWNABLE_LABEL_SUFFIX}" not in r.text
-    # 警告文 (JS が出し入れする) と、判定の時点 (msg-2075 advisory)。
+    # 警告文 (サーバが描く) と、判定の時点 (msg-2075 advisory)。
     assert WARNING in r.text
     assert "この判断材料の作成時点" in r.text
     assert decisions.SPAWNABILITY_UNKNOWN_NOTICE not in r.text
@@ -343,7 +343,7 @@ def _mention_elements(page: str) -> list[tuple[bool, str]]:
 async def test_mid_body_line_warning_is_rendered_by_the_server():
     """入力を触らずに読む・送る人にも、本文の途中の行への警告が見える。
 
-    JS の change / input を待たない: サーバが描いた HTML に、hidden でない
+    入力の変化を待たない: サーバが描いた HTML に、hidden でない
     警告文が入っている。宛先 Einstein (起動できない) を確認なしで送って 400
     で描き直された画面で、本文の途中の NEXT: Fermi に警告が付く。
     """
@@ -384,3 +384,80 @@ def test_unspawnable_mentions_skip_effective_human_and_duplicates():
     assert decisions.unspawnable_mentions(
         spawn_blocked=None, next_participant="", body=body
     ) == []
+
+
+# --- 本文由来の実効宛先も、サーバの描画で確認を出す (PR #154 gate round 3) ---
+
+
+class _AckParser(HTMLParser):
+    """decision-spawn-ack の (hidden か, checkbox の value, disabled か) を集める。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.found: list[tuple[bool, str, bool]] = []
+        self._hidden: bool | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        a = dict(attrs)
+        if "decision-spawn-ack" in (a.get("class") or "").split():
+            self._hidden = "hidden" in a
+        elif (
+            self._hidden is not None
+            and tag == "input"
+            and a.get("type") == "checkbox"
+        ):
+            self.found.append((self._hidden, a.get("value") or "", "disabled" in a))
+            self._hidden = None
+
+
+def _ack_elements(page: str) -> list[tuple[bool, str, bool]]:
+    parser = _AckParser()
+    parser.feed(page)
+    return parser.found
+
+
+def test_body_derived_target_gets_the_ack_on_server_render():
+    """select が空 (宛先を送らない) で本文の最後の単独行が NEXT: Fermi なら、
+    Fermi が実効宛先 ∴ サーバの描画で確認の対象にする。"""
+    ctx = decisions.spawnability_context(
+        {"spawn_blocked": {"fermi": "web_ai_chat"}}, ["Bohr", "Fermi"],
+        decisions.NO_TARGET_VALUE, body="決めました。\nNEXT: Fermi",
+    )
+    assert ctx["ack_target"] == "fermi"
+    # 実効宛先は確認で扱う ∴ 途中の行の警告には重ねない。
+    assert ctx["spawn_mention_text"] == ""
+    # select に起動できる宛先があれば、本文の行は実効宛先ではない。
+    ctx = decisions.spawnability_context(
+        {"spawn_blocked": {"fermi": "web_ai_chat"}}, ["Bohr", "Fermi"],
+        "Bohr", body="NEXT: Fermi",
+    )
+    assert ctx["ack_target"] == ""
+
+
+@pytest.mark.asyncio
+async def test_body_derived_target_ack_is_rendered_visible_and_enabled():
+    """選択なし + 本文 NEXT: Fermi を確認付きで送り、投稿が失敗して描き直された
+    画面 (拒否の確認対象を持たない経路) でも、確認がサーバの HTML に出ている。"""
+    await _put_material(spawn_blocked=BLOCKED)
+    adapter = _adapter()
+    adapter.post_message = AsyncMock(
+        return_value={"error_type": "Upstream", "error": "boom"}
+    )
+    data = {
+        "type": "decide", "author": "human", "_decision_form": "1",
+        "content": "(自由記述のみ)", "_freeform": "決めました。\nNEXT: Fermi",
+        "next_participant": "", "_ack_unspawnable": "fermi",
+    }
+    with (
+        patch.object(chatroom_tools, "_check_role_allowed", _gate()),
+        patch.object(chatroom_tools, "_check_next_participant",
+                     AsyncMock(return_value=None)),
+        patch.object(chatroom_tools, "_adapter", return_value=adapter),
+    ):
+        r = await _client_call(
+            "POST", f"/ui/projects/{PROJECT}/threads/{THREAD}/messages", data=data
+        )
+    assert r.status_code == 400
+    acks = _ack_elements(r.text)
+    assert acks, "ack element missing"
+    assert (False, "fermi", False) in acks

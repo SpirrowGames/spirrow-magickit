@@ -1451,10 +1451,16 @@ def spawnability_context(
     ``material`` は鮮度を問わずそのカードの材料 (J-stale でも判定は使う:
     選択肢の文面と違って、判定は人に誤った問いを見せない)。判定の時刻は
     材料の ``stored_at`` で、新しい時刻管理は持たない (msg-2075 advisory)。
-    ``ack_target`` は POST が拒否したときの確認対象。無ければ、既に選ばれて
-    いる宛先が起動できないならそれを確認対象にする (JS が無くても確認できる)。
-    ``body`` は初回描画時にフォームが運ぶ本文 (選ばれた選択肢 + 自由記述)。
-    本文の途中の ``NEXT:`` 行への警告はここからサーバが描く。
+    ``ack_target`` は POST が拒否したときの確認対象。無ければ、描く時点の
+    実効宛先 (select の値、「宛先を送らない」なら ``body`` の最後の単独行
+    ``NEXT:``; :func:`effective_target`) が起動できないならそれを確認対象に
+    する (PR #154 gate round 3 obj 1)。Pinned by
+    ``tests/unit/test_decision_unspawnable_next.py::
+    test_body_derived_target_gets_the_ack_on_server_render``.
+    ``body`` はこの描画でフォームが運ぶ本文 (選ばれた選択肢 + 自由記述)。
+    表示と確認はすべてサーバが描く: ブラウザは実効宛先を解釈しない (gate
+    round 3 obj 2)。描いた後に人が入力を変えたら、送信時の検査
+    (:func:`unspawnable_ack_refusal`) が 400 で描き直して合わせる。
     """
     spawn_blocked = spawn_blocked_of(material)
     select_value = "" if selected_target == NO_TARGET_VALUE else selected_target
@@ -1467,7 +1473,9 @@ def spawnability_context(
         if (key := unspawnable_key(name, spawn_blocked)) is not None
     }
     if not ack_target:
-        ack_target = unspawnable_key(selected_target, spawn_blocked) or ""
+        ack_target = (
+            unspawnable_key(effective_target(select_value, body), spawn_blocked) or ""
+        )
     return {
         "spawn_known": spawn_blocked is not None,
         "spawn_blocked_keys": sorted(spawn_blocked or {}),

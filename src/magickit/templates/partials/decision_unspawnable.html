@@ -5,8 +5,10 @@
      だけで, 確認は求めない.
    * 確認 checkbox の値は確認する実効宛先の正規化キー. サーバはそれが送信時の
      実効宛先と一致するときだけ通す (宛先を変えたら確認し直し).
-   * JS (static/js/decision.js) が select / 本文の変化に合わせて表示と値を
-     切り替える. JS が無ければサーバが描いた状態のまま (400 で描き直す). #}
+   * 表示と値はサーバだけが描く (ブラウザは実効宛先を解釈しない; PR #154
+     gate round 3 obj 2). 描いた後に入力が変われば, 送信時の検査が 400 で
+     描き直して合わせる. select の起動できない名前には option の文言に印が
+     付くので, 選ぶ時点で見える. #}
 <div class="decision-spawn"
      data-spawn-blocked="{{ spawn_blocked_keys | tojson | forceescape }}"
      data-spawn-known="{{ '1' if spawn_known else '' }}">
@@ -25,8 +27,8 @@
       自動では起動されないことを確認しました
     </label>
   </div>
-  {# 本文の途中の NEXT: 行への警告. 初回はサーバが描く (JS を待たない;
-     PR #154 gate round 1 obj 1). 以後の変化は JS が追う. #}
+  {# 本文の途中の NEXT: 行への警告. サーバが描く (PR #154 gate round 1
+     obj 1). Conductor はこの行を読まない ∴ 警告だけで確認は求めない. #}
   <p class="decision-verify-warning decision-spawn-mention" role="status"
      {% if not spawn_mention_text %}hidden{% endif %}>{{ spawn_mention_text | default("") }}</p>
 </div>
