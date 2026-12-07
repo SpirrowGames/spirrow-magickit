@@ -2,9 +2,11 @@
 
 Caller-chosen ids on create, the tombstone-leaving withdrawal
 (``PUT .../withdrawal``), ``GET .../{id}`` with ``status``, and ``ack``.
-Races are reproduced with a sync point: one transaction is held open
-inside its ``BEGIN IMMEDIATE`` while the other is started, so the order in
-which the two commit is fixed by the test, not by scheduling luck.
+Races use a sync point: one transaction is held open inside its ``BEGIN
+IMMEDIATE`` until the competing call has entered the store's transaction
+helper. What the test fixes is the order -- the holder commits first, the
+competitor reads the holder's committed result -- not that the competitor
+was already blocked on SQLite's lock when the holder was released.
 """
 
 from __future__ import annotations
@@ -256,17 +258,22 @@ async def test_legacy_withdraw_is_unchanged(pool):
 
 class GatedStore(ExecutorPoolStore):
     """Once ``armed``, the next transaction stops right after ``BEGIN
-    IMMEDIATE`` -- holding the write lock -- until ``release`` is set, so the
-    competitor is started while the holder has not read or written yet."""
+    IMMEDIATE`` -- holding the write lock -- until ``release`` is set.
+    ``contending`` is set by any other transaction just before it opens its
+    connection and issues its own ``BEGIN IMMEDIATE`` while the holder is
+    held; it cannot read or write until the holder has committed."""
 
     def __init__(self, *a: Any, **kw: Any) -> None:
         super().__init__(*a, **kw)
         self.entered = asyncio.Event()
+        self.contending = asyncio.Event()
         self.release = asyncio.Event()
         self.armed = False
 
     @asynccontextmanager
     async def _tx(self):
+        if self.entered.is_set() and not self.release.is_set():
+            self.contending.set()
         async with super()._tx() as (conn, now):
             if self.armed:
                 self.armed = False
@@ -289,8 +296,8 @@ async def _race(pool: IdemPool, first, second):
     a = asyncio.create_task(first())
     await pool.store.entered.wait()        # first holds the write lock
     b = asyncio.create_task(second())
-    await asyncio.sleep(0.2)
-    assert not b.done()                    # second waits on the lock
+    await pool.store.contending.wait()     # second is about to BEGIN IMMEDIATE
+    assert not b.done()                    # ...and has read nothing yet
     pool.store.release.set()
     return await a, await b
 
