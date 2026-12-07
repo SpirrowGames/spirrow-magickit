@@ -53,9 +53,9 @@ def tools(settings: Settings) -> dict[str, Any]:
 class TestUpsertIdentityTool:
     """upsert_identity MCP wrapper forwards through to PrismindAdapter.
 
-    Shape locked by msg-002 §1.1 / msg-005 D-5 (α): embodiment and
-    independence_class are required, allowed_roles is required unless
-    keep_allowed_roles=True.
+    Shape locked by msg-002 §1.1 / msg-005 D-5 (α): independence_class is
+    required, allowed_roles is required unless keep_allowed_roles=True.
+    ``embodiment`` was removed by T-adr12-step3-embodiment-column-drop G2'.
     """
 
     @pytest.mark.asyncio
@@ -66,7 +66,6 @@ class TestUpsertIdentityTool:
                 "identity_name": "Heisenberg",
                 "user": "u",
                 "allowed_roles": ["proposer", "reviewer"],
-                "embodiment": "terminal_coding_agent",
                 "independence_class": "main-chain",
                 "persona_description": "Heisenberg",
             },
@@ -80,7 +79,6 @@ class TestUpsertIdentityTool:
 
             result = await tools["upsert_identity"](
                 identity_name="Heisenberg",
-                embodiment="terminal_coding_agent",
                 independence_class="main-chain",
                 allowed_roles=["proposer", "reviewer"],
                 persona_description="Heisenberg",
@@ -90,7 +88,7 @@ class TestUpsertIdentityTool:
             inst.upsert_identity.assert_awaited_once()
             kwargs = inst.upsert_identity.call_args.kwargs
             assert kwargs["identity_name"] == "Heisenberg"
-            assert kwargs["embodiment"] == "terminal_coding_agent"
+            assert "embodiment" not in kwargs
             assert kwargs["independence_class"] == "main-chain"
             assert kwargs["allowed_roles"] == ["proposer", "reviewer"]
             # Non-empty persona_description forwarded as-is
@@ -102,7 +100,6 @@ class TestUpsertIdentityTool:
         assert result["success"] is True
         assert result["created"] is True
         assert result["identity"]["allowed_roles"] == ["proposer", "reviewer"]
-        assert result["identity"]["embodiment"] == "terminal_coding_agent"
         assert result["message"] == "ok"
 
     @pytest.mark.asyncio
@@ -116,7 +113,6 @@ class TestUpsertIdentityTool:
 
             await tools["upsert_identity"](
                 identity_name="Heisenberg",
-                embodiment="terminal_coding_agent",
                 independence_class="main-chain",
                 allowed_roles=["proposer"],
             )
@@ -137,7 +133,6 @@ class TestUpsertIdentityTool:
 
             await tools["upsert_identity"](
                 identity_name="Heisenberg",
-                embodiment="terminal_coding_agent",
                 independence_class="main-chain",
                 keep_allowed_roles=True,
             )
@@ -156,7 +151,6 @@ class TestUpsertIdentityTool:
 
             result = await tools["upsert_identity"](
                 identity_name="",
-                embodiment="terminal_coding_agent",
                 independence_class="main-chain",
                 allowed_roles=["proposer"],
             )
@@ -175,7 +169,6 @@ class TestUpsertIdentityTool:
 
             result = await tools["upsert_identity"](
                 identity_name="Heisenberg",
-                embodiment="terminal_coding_agent",
                 independence_class="main-chain",
                 allowed_roles=["proposer"],
             )
@@ -193,8 +186,8 @@ class TestUpsertIdentityTool:
         msg-010 D-9."""
         envelope = {
             "error_type": "UpstreamValidationError",
-            "error": "Input validation error: 'cli_robot' is not one of ['web_ai_chat', 'terminal_coding_agent']",
-            "details": {"field": "embodiment", "value": "cli_robot"},
+            "error": "Input validation error: 'cli_robot' is not one of ['main-chain', 'independent', 'human']",
+            "details": {"field": "independence_class", "value": "cli_robot"},
         }
 
         with patch.object(session_tools, "PrismindAdapter") as MockAdapter:
@@ -203,8 +196,7 @@ class TestUpsertIdentityTool:
 
             result = await tools["upsert_identity"](
                 identity_name="Heisenberg",
-                embodiment="cli_robot",
-                independence_class="main-chain",
+                independence_class="cli_robot",
                 allowed_roles=["proposer"],
             )
 
@@ -214,7 +206,45 @@ class TestUpsertIdentityTool:
         assert "cli_robot" in result["message"]
         # Structured fields propagated so callers can branch on error class
         assert result["error_type"] == "UpstreamValidationError"
-        assert result["details"] == {"field": "embodiment", "value": "cli_robot"}
+        assert result["details"] == {"field": "independence_class", "value": "cli_robot"}
+
+
+class TestUpsertIdentityEmbodimentRemoved:
+    """G2' of T-adr12-step3-embodiment-column-drop (Bohr msg-2186 R1).
+
+    The tool no longer declares ``embodiment``. Through the real FastMCP
+    argument validation a caller that still passes it is refused, and the
+    refusal happens before PrismindAdapter is constructed -- nothing is
+    forwarded to Prismind.
+    """
+
+    @pytest.mark.asyncio
+    async def test_embodiment_argument_is_refused(self, settings):
+        from fastmcp import Client, FastMCP
+        from fastmcp.exceptions import ToolError
+
+        server = FastMCP("t")
+        session_tools.register_tools(server, settings)
+
+        with patch.object(session_tools, "PrismindAdapter") as MockAdapter:
+            async with Client(server) as client:
+                with pytest.raises(ToolError, match="embodiment"):
+                    await client.call_tool(
+                        "upsert_identity",
+                        {
+                            "identity_name": "Heisenberg",
+                            "independence_class": "main-chain",
+                            "keep_allowed_roles": True,
+                            "embodiment": "terminal_coding_agent",
+                        },
+                    )
+            MockAdapter.assert_not_called()
+
+    def test_tool_signature_has_no_embodiment(self, tools):
+        import inspect
+
+        params = inspect.signature(tools["upsert_identity"]).parameters
+        assert "embodiment" not in params
 
 
 class TestListContextAuthorsTool:
