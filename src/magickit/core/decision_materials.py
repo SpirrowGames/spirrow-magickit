@@ -49,6 +49,11 @@ _LATE_COLUMNS = (
     # feedback-label msg-1407 §2 単位 A)。mindwire (単位 B) が送るまで NULL。
     # 受け取って保存するだけで、magickit は値を解釈しない。
     ("rules_hash", "TEXT"),
+    # Conductor が起動できない identity の判定 (``{正規化キー: embodiment}``)。
+    # mindwire の ``_spawn_blocked()`` の結果をそのまま受けて保存するだけで、
+    # magickit は判定しない (T-decision-page-warns-unspawnable-next-participant
+    # msg-2076 D1 v0.3)。届かなければ NULL = 「確認できなかった」。
+    ("spawn_blocked_json", "TEXT"),
 )
 
 
@@ -139,6 +144,7 @@ class DecisionMaterialStore:
                 protocol_violation INTEGER,
                 jev_json       TEXT,
                 rules_hash     TEXT,
+                spawn_blocked_json TEXT,
                 question       TEXT,
                 options_json   TEXT,
                 recommendation TEXT,
@@ -189,6 +195,7 @@ class DecisionMaterialStore:
         jev: dict[str, Any] | None = None,
         rules_hash: str | None = None,
         rules: list[dict[str, str]] | None = None,
+        spawn_blocked: dict[str, str] | None = None,
         options: list[dict[str, Any]] | None,
         recommendation: str | None,
         recommendation_reason: str | None,
@@ -224,6 +231,12 @@ class DecisionMaterialStore:
         # without jev clears a previous head's p rather than leaving it to be
         # shown against a head it was not computed for.
         jev_json = json.dumps(jev) if jev is not None else None
+        # Same INSERT OR REPLACE story as jev: a PUT without spawn_blocked
+        # clears the previous head's verdict instead of carrying it over
+        # (pinned by tests/unit/test_decision_unspawnable_next.py::test_a_later_put_without_spawn_blocked_clears_it).
+        spawn_blocked_json = (
+            json.dumps(spawn_blocked) if spawn_blocked is not None else None
+        )
 
         async with aiosqlite.connect(self.db_path) as conn:
             await self._create_tables(conn)
@@ -256,9 +269,10 @@ class DecisionMaterialStore:
                 INSERT OR REPLACE INTO decision_materials (
                     project, thread_id, head_msg_id, signature, stop_reason,
                     parked_lane, operator_task, protocol_violation, jev_json,
-                    rules_hash, question, options_json, recommendation,
-                    recommendation_reason, unknowns_json, stored_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    rules_hash, spawn_blocked_json, question, options_json,
+                    recommendation, recommendation_reason, unknowns_json,
+                    stored_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     project,
@@ -271,6 +285,7 @@ class DecisionMaterialStore:
                     None if protocol_violation is None else int(protocol_violation),
                     jev_json,
                     rules_hash,
+                    spawn_blocked_json,
                     question,
                     options_json,
                     recommendation,
@@ -307,8 +322,9 @@ class DecisionMaterialStore:
                 """
                 SELECT project, thread_id, head_msg_id, signature, stop_reason,
                        parked_lane, operator_task, protocol_violation, jev_json,
-                       rules_hash, question, options_json, recommendation,
-                       recommendation_reason, unknowns_json, stored_at
+                       rules_hash, spawn_blocked_json, question, options_json,
+                       recommendation, recommendation_reason, unknowns_json,
+                       stored_at
                 FROM decision_materials
                 WHERE project = ? AND thread_id = ?
                 """,
@@ -332,6 +348,11 @@ class DecisionMaterialStore:
             # must not reach json.loads -- it would raise TypeError.
             "jev": json.loads(row["jev_json"]) if row["jev_json"] else None,
             "rules_hash": row["rules_hash"],
+            "spawn_blocked": (
+                json.loads(row["spawn_blocked_json"])
+                if row["spawn_blocked_json"]
+                else None
+            ),
             "question": row["question"],
             "options": (
                 json.loads(row["options_json"]) if row["options_json"] else None
