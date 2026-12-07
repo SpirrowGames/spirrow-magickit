@@ -54,7 +54,26 @@ _COLUMNS = (
     "tags_mismatch",
     "target_moved",
     "labeled_at",
+    # T-fallback-cards-get-label-form-and-route 設計 v3 (msg-2248)。
+    "anchor_msg_id",
+    "route_at_save",
+    "route_detail",
+    "heads_revision",
 )
+#: 後から足した列 (guarded ADD COLUMN、``decision_materials`` と同じ作法)。
+#: 名前は literal なので f-string の ALTER は安全。既存の行は NULL で読まれる:
+#: ``anchor_msg_id`` NULL = 「anchor は target 自身」、``route_at_save`` NULL =
+#: ``next_human`` (それまでの述語では ``NEXT: human`` の msg にしか書けなかった)。
+_LATE_COLUMNS = (
+    ("anchor_msg_id", "TEXT"),
+    ("route_at_save", "TEXT"),
+    ("route_detail", "TEXT"),
+    ("heads_revision", "INTEGER"),
+)
+#: ラベルのイベントの key。``anchor_msg_id`` が NULL の行 (この列より前の行) は
+#: anchor = target として読む (設計 v3 Obj-2-1: 明示的な ``NEXT: human`` の
+#: msg はそれ自身が anchor)。
+_EVENT_ANCHOR_SQL = "COALESCE(anchor_msg_id, target_msg_id)"
 _INSERT_COLUMNS = _COLUMNS[1:]  # id は AUTOINCREMENT
 _SELECT = ", ".join(_COLUMNS)
 
@@ -70,6 +89,8 @@ def _row_to_dict(row: aiosqlite.Row) -> dict[str, Any]:
     out["reason_tags"] = json.loads(raw) if raw else []
     out["tags_mismatch"] = bool(out["tags_mismatch"])
     out["target_moved"] = bool(out["target_moved"])
+    detail = out.get("route_detail")
+    out["route_detail"] = json.loads(detail) if detail else None
     return out
 
 
@@ -104,6 +125,13 @@ class EscalationLabelStore:
                 labeled_at         TEXT NOT NULL
             )
         """)
+        cursor = await conn.execute("PRAGMA table_info(escalation_labels)")
+        columns = {row[1] for row in await cursor.fetchall()}
+        for name, sql_type in _LATE_COLUMNS:
+            if name not in columns:
+                await conn.execute(
+                    f"ALTER TABLE escalation_labels ADD COLUMN {name} {sql_type}"
+                )
         await conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_escalation_labels_target "
             "ON escalation_labels (project, thread_id, target_msg_id, id)"
@@ -122,6 +150,12 @@ class EscalationLabelStore:
         values["tags_mismatch"] = int(bool(values.get("tags_mismatch")))
         values["target_moved"] = int(bool(values.get("target_moved")))
         values["labeled_at"] = _now_iso()
+        detail = values.get("route_detail")
+        values["route_detail"] = (
+            json.dumps(detail, ensure_ascii=False, sort_keys=True)
+            if isinstance(detail, dict)
+            else detail
+        )
         params = tuple(values.get(name) for name in _INSERT_COLUMNS)
         placeholders = ", ".join("?" for _ in _INSERT_COLUMNS)
         async with aiosqlite.connect(self.db_path) as conn:
@@ -148,32 +182,45 @@ class EscalationLabelStore:
         return _row_to_dict(stored)
 
     async def history(
-        self, *, project: str, thread_id: str, target_msg_id: str
+        self,
+        *,
+        project: str,
+        thread_id: str,
+        target_msg_id: str,
+        anchor_msg_id: str | None = None,
     ) -> list[dict[str, Any]]:
-        """その target の全行を ``id`` 昇順で返す。最後の要素が current。"""
+        """そのイベント ``(target, anchor)`` の全行を ``id`` 昇順。最後が current。
+
+        ``anchor_msg_id`` を省くと anchor = target (明示的な ``NEXT: human``
+        のイベント。この列より前の行もここに入る)。同じ target でも anchor が
+        違えば別のイベント (設計 v2 Obj-1-1)。
+        """
+        anchor = anchor_msg_id or target_msg_id
         async with aiosqlite.connect(self.db_path) as conn:
             conn.row_factory = aiosqlite.Row
             await self._create_tables(conn)
             cursor = await conn.execute(
                 f"SELECT {_SELECT} FROM escalation_labels "
                 "WHERE project = ? AND thread_id = ? AND target_msg_id = ? "
-                "ORDER BY id ASC",
-                (project, thread_id, target_msg_id),
+                f"AND {_EVENT_ANCHOR_SQL} = ? ORDER BY id ASC",
+                (project, thread_id, target_msg_id, anchor),
             )
             rows = await cursor.fetchall()
         return [_row_to_dict(r) for r in rows]
 
-    async def latest_target(self, *, project: str, thread_id: str) -> str | None:
-        """そのスレッドで最後にラベル行が書かれた target。無ければ ``None``。"""
+    async def latest_target(
+        self, *, project: str, thread_id: str
+    ) -> tuple[str, str] | None:
+        """そのスレッドで最後にラベル行が書かれた ``(target, anchor)``。無ければ ``None``。"""
         async with aiosqlite.connect(self.db_path) as conn:
             await self._create_tables(conn)
             cursor = await conn.execute(
-                "SELECT target_msg_id FROM escalation_labels "
+                f"SELECT target_msg_id, {_EVENT_ANCHOR_SQL} FROM escalation_labels "
                 "WHERE project = ? AND thread_id = ? ORDER BY id DESC LIMIT 1",
                 (project, thread_id),
             )
             row = await cursor.fetchone()
-        return row[0] if row else None
+        return (row[0], row[1]) if row else None
 
     async def list_labels(
         self,
@@ -182,7 +229,7 @@ class EscalationLabelStore:
         since: str | None = None,
         history: bool = False,
     ) -> list[dict[str, Any]]:
-        """export 用。``history=False`` は target ごとの current 行だけ。
+        """export 用。``history=False`` はイベント ``(target, anchor)`` ごとの current 行だけ。
 
         ``since`` は ``labeled_at >= since`` の文字列比較 (ISO8601 UTC 同士
         なので辞書順 = 時刻順)。current モードでは current 行の時刻で絞る
@@ -202,7 +249,10 @@ class EscalationLabelStore:
             if project:
                 inner += " WHERE project = ?"
                 params.append(project)
-            where.append(f"id IN ({inner} GROUP BY project, thread_id, target_msg_id)")
+            where.append(
+                f"id IN ({inner} GROUP BY project, thread_id, target_msg_id, "
+                f"{_EVENT_ANCHOR_SQL})"
+            )
         if since:
             where.append("labeled_at >= ?")
             params.append(since)

@@ -60,6 +60,38 @@ SOT は :mod:`magickit.core.escalation_labels` の追記専用テーブル。Con
 - 回答はラベルに左右されない: 判断ページからの POST は、ラベル側が何で
   失敗しても回答の成否を変えない。
 
+Jev 判定の無いカード (fallback) — T-fallback-cards-get-label-form-and-route
+--------------------------------------------------------------------------
+
+設計 v3 (Bohr msg-2248、v1 msg-2236 / v2 msg-2246 を引き継ぐ。Einstein の go
+msg-2249)。3 役が ``NEXT: human`` と書かずに人へ落ちたカード (relay の
+stand-down、NEXT 行が無い、guard (i) …) にもラベル欄を出す。
+
+- **イベント = (target, anchor)**。anchor は人に落ちた停止の msg (材料の
+  head)、target はそこから遡って最初の 3 役の msg (:func:`_target_for_anchor`)。
+  明示的な ``NEXT: human`` の msg は、それ自身が anchor かつ target。同じ
+  target でも anchor が違えば別のイベント (Obj-1-1)。
+- **境界**: anchor から target までの間に :data:`SYSTEM_AUTHORS` に無い
+  author の投稿が 1 件でもあれば target は無い (Obj-1-2、fail-closed)。
+- **anchor の候補**: heads 表 (``decision_material_heads``) の行、今の材料の
+  head、明示的な ``NEXT: human`` の msg そのもの (Obj-2-1)。表示した
+  カード以外の組にも、有効な組なら保存できる (ラベル画面からの付け直し)。
+- **経路 (route)** は :func:`_route_for_event` の規則 1〜7 で決める閉じた値。
+  ラベルには保存時の観測 (``route_at_save`` / ``heads_revision``) を残し、
+  集計の ``route`` は読み出すときに anchor の heads 行の今の値から求め直す
+  (Obj-2-2: 同じ head への後の PUT で停止情報が埋まれば集計に届く)。
+- **測定の限界 (Obj-1-5 / Obj-2-4)**: ``stop_reason=human`` で届く経路
+  (guard (i) の差し戻し、R6、relay の bad wake など) は、mindwire が別の
+  token を送らない限りすべて ``human_gate`` にまとまる。2026-12-08 の手順 0
+  では、production の材料 API を読めず、実例の ``stop_reason`` を実測できて
+  いない (thread msg-2250)。区別の手掛かりは ``route_detail`` の生の
+  ``stop_reason`` と anchor の author (``by_route_anchor_author``) だけで、
+  ``pr-gate-relay`` は複数の種類の停止を書くので author でも区別しきれない。
+- **Jev の精度評価**には ``jev_comparable`` (``jev_p`` が非 NULL) の行だけを
+  使う。fallback のラベルは経路ごとの人の仕事量を測るデータ。
+- fallback の ``escalated_by`` は「人に落ちた原因の msg の author」で、その
+  人が自分で上げたという意味ではない。
+
 chatroom_writes との境界
 ------------------------
 
@@ -170,6 +202,12 @@ ORPHAN_TAG_SUFFIX = {
 #: catalog の欄で見せる条文の先頭の長さ (全文は ``title`` 属性)。
 RULE_SUMMARY_MAX = 40
 
+#: fallback のイベントの欄に添える 1 行 (誰が上げたかの誤読を防ぐ、設計 v1 §4)。
+FALLBACK_NOTICE = (
+    "この件は 3 役が human 宛てにしたのではなく、停止の結果人に届いたものです。"
+    "対象は停止の原因になった 3 役の msg です"
+)
+
 #: 1 行メモの上限 (msg-1407 §1 ``note(≤200)``)。
 NOTE_MAX = 200
 
@@ -178,8 +216,12 @@ SNAPSHOT_FRESH = "material_fresh"
 SNAPSHOT_MISMATCH = "material_mismatch"
 SNAPSHOT_ABSENT = "material_absent"
 
-#: ``_verify_label_target`` の 3 値 (msg-1407 §3.5 / msg-1448)。
+#: heads 表の行から取ったスナップショット (fallback の過去の anchor、設計 v2 Obj-1-4)。
+SNAPSHOT_HEAD = "material_head"
+
+#: ``_verify_label_event`` の 4 値 (msg-1407 §3.5 / msg-1448 / 設計 v3 §2)。
 VERIFY_FOUND = "found"
+VERIFY_FOUND_FALLBACK = "found_fallback"
 VERIFY_REJECTED = "rejected"
 VERIFY_UNVERIFIABLE = "unverifiable"
 
@@ -193,9 +235,51 @@ ERR_NOTE_TOO_LONG = "note_too_long"
 #: ``?error=`` に知らないコードが来たときの固定文言。
 ERROR_UNKNOWN_MESSAGE = "不明な理由で保存できませんでした。"
 
+#: anchor と target の間に挟まっても境界にならない author (設計 v2 §2)。
+#: 閉じた集合: ここに無い author が間にあれば target は無い (fail-closed)。
+#: 2026-12-08 時点でリポジトリと実例で確かめた relay / bot の名前だけを
+#: 並べる。sweep の wake の author 名は確認できていないので入れていない。
+SYSTEM_AUTHORS: frozenset[str] = frozenset(
+    {"pr-gate-relay", "conductor-relay", "ci-window-state"}
+)
+
+#: 経路の閉じた値 (設計 v1 §3 の規則 1〜7)。
+ROUTE_NEXT_HUMAN = "next_human"
+ROUTE_PROTOCOL_VIOLATION = "protocol_violation"
+ROUTE_HUMAN_GATE = "human_gate"
+ROUTE_OTHER = "other"
+ROUTE_UNRECORDED = "unrecorded"
+#: 規則 3: ``parked_lane`` の値をそのまま route にするもの。
+ROUTE_PARKED_LANES: frozenset[str] = frozenset({"merge_wait", "operator_work", "misroute"})
+#: 規則 5: ``stop_reason`` の既知の token → route。
+ROUTE_STOP_REASONS: dict[str, str] = {
+    "no_handoff_to_human": "absent_next",
+    "no_progress_to_human": "no_progress",
+    "self_handoff_to_human": "self_handoff",
+    "round_cap": "round_cap",
+    "empty_thread": "empty_thread",
+}
+ROUTE_VALUES: frozenset[str] = frozenset(
+    {
+        ROUTE_NEXT_HUMAN,
+        ROUTE_PROTOCOL_VIOLATION,
+        *ROUTE_PARKED_LANES,
+        ROUTE_HUMAN_GATE,
+        *ROUTE_STOP_REASONS.values(),
+        ROUTE_OTHER,
+        ROUTE_UNRECORDED,
+    }
+)
+
+#: export / summary のスナップショットの 3 区分 (設計 v2 §4)。
+SNAPSHOT_STATUS_JEV = "jev_comparable"
+SNAPSHOT_STATUS_NO_JEV = "jev_absent"
+SNAPSHOT_STATUS_UNAVAILABLE = "snapshot_unavailable"
+
 ERROR_MESSAGES: dict[str, str] = {
     ERR_REJECTED: (
-        "この msg はラベルの対象 (3 役が human に上げた msg) ではありません。"
+        "この msg はラベルの対象 (3 役が human に上げた msg、または人に落ちた"
+        "停止の原因になった 3 役の msg) ではありません。"
         "保存していません。"
     ),
     ERR_UNVERIFIABLE: (
@@ -287,13 +371,22 @@ def _resolve_escalation_target(
     2. 起点から古い方へ、author が許可リストに無い msg を飛ばす。
     3. 最初に見つかった許可リスト内の msg に :func:`_is_escalation_msg` を
        当て、真ならそれ、偽なら ``None``。それより先は見ない。
+
+    fresh な材料の head が起点のときは 2 の飛ばし方を :func:`_target_for_anchor`
+    の境界付きにする (:data:`SYSTEM_AUTHORS` 以外は飛ばさない)。返すのは明示的な
+    ``NEXT: human`` だけ: fallback も含めたイベントは :func:`_resolve_label_event`。
     """
     if not messages:
         return None
     if start_msg_id is None:
         head = decisions_module._head_msg_id_from_thread(thread_meta)
         if decisions_module._classify_judgement_state(material, head) == "fresh":
-            start_msg_id = str((material or {}).get("head_msg_id") or "")
+            # fresh な材料の head からは境界付きの walk で決める (設計 v2
+            # Obj-1-2: 人の返信をまたいで過去の NEXT: human を拾わない)。
+            target = _target_for_anchor(
+                messages, str((material or {}).get("head_msg_id") or ""), authors
+            )
+            return target if target is not None and _is_escalation_msg(target, authors) else None
     if start_msg_id is None:
         start = len(messages) - 1
     else:
@@ -314,6 +407,149 @@ def _resolve_escalation_target(
     return None
 
 
+def _index_of(messages: list[dict[str, Any]], msg_id: str) -> int | None:
+    if not msg_id:
+        return None
+    return next(
+        (i for i, m in enumerate(messages) if str(m.get("msg_id") or "") == msg_id),
+        None,
+    )
+
+
+#: :func:`_walk_to_target` の結果。
+_WALK_FOUND = "found"
+_WALK_BOUNDARY = "boundary"
+_WALK_EXHAUSTED = "exhausted"
+
+
+def _walk_to_target(
+    messages: list[dict[str, Any]], anchor_idx: int, authors: frozenset[str]
+) -> tuple[str, dict[str, Any] | None]:
+    """anchor (自身を含む) から古い方へ遡る (設計 v2 §2)。
+
+    - ``found``: 最初の 3 役の msg。そこまでの間は :data:`SYSTEM_AUTHORS` だけ。
+    - ``boundary``: 3 役より先に、SYSTEM_AUTHORS に無い author の投稿があった。
+    - ``exhausted``: 窓の先頭まで 3 役も境界も無かった。
+    """
+    for msg in reversed(messages[: anchor_idx + 1]):
+        if _is_label_author(msg, authors):
+            return _WALK_FOUND, msg
+        if _msg_author(msg).casefold() in SYSTEM_AUTHORS:
+            continue
+        return _WALK_BOUNDARY, None
+    return _WALK_EXHAUSTED, None
+
+
+def _target_for_anchor(
+    messages: list[dict[str, Any]], anchor_msg_id: str, authors: frozenset[str]
+) -> dict[str, Any] | None:
+    """anchor から決まる target (無ければ ``None``)。対象を決める唯一の walk。
+
+    Pinned by ``tests/unit/test_escalation_fallback_labels.py::
+    test_human_reply_between_is_a_boundary`` and ``::
+    test_unknown_author_between_is_a_boundary``.
+    """
+    idx = _index_of(messages, anchor_msg_id)
+    if idx is None:
+        return None
+    status, msg = _walk_to_target(messages, idx, authors)
+    return msg if status == _WALK_FOUND else None
+
+
+@dataclass
+class LabelEvent:
+    """ラベルを付けるイベント。``fallback`` は target が ``NEXT: human`` でないとき。"""
+
+    target: dict[str, Any]
+    anchor_msg_id: str
+    fallback: bool
+
+    @property
+    def target_msg_id(self) -> str:
+        return str(self.target.get("msg_id") or "")
+
+
+def _resolve_label_event(
+    messages: list[dict[str, Any]],
+    thread_meta: dict[str, Any],
+    material: dict[str, Any] | None,
+    authors: frozenset[str],
+) -> LabelEvent | None:
+    """判断ページのメインフォームが今ラベルを付けるイベント (設計 v3 §2)。
+
+    - 材料が fresh: anchor は材料の head。target は :func:`_target_for_anchor`。
+      target が明示的な ``NEXT: human`` なら anchor = target のイベント、
+      そうでなければ fallback のイベント (anchor = head)。
+    - それ以外: 今の挙動のまま (:func:`_resolve_escalation_target` の末尾起点、
+      ``NEXT: human`` のときだけ)。
+    """
+    if not messages:
+        return None
+    head = decisions_module._head_msg_id_from_thread(thread_meta)
+    if decisions_module._classify_judgement_state(material, head) == "fresh":
+        anchor = str((material or {}).get("head_msg_id") or "")
+        target = _target_for_anchor(messages, anchor, authors)
+        if target is None:
+            return None
+        if _is_escalation_msg(target, authors):
+            return LabelEvent(target, str(target.get("msg_id") or ""), False)
+        return LabelEvent(target, anchor, True)
+    target = _resolve_escalation_target(messages, thread_meta, material, authors)
+    if target is None:
+        return None
+    return LabelEvent(target, str(target.get("msg_id") or ""), False)
+
+
+def _verify_label_event(
+    messages: list[dict[str, Any]] | None,
+    thread_meta: dict[str, Any] | None,
+    target_msg_id: str,
+    anchor_msg_id: str | None,
+    authors: frozenset[str],
+    anchor_candidates: frozenset[str] | set[str] = frozenset(),
+) -> tuple[str, dict[str, Any] | None, str | None]:
+    """``(target, anchor)`` の組がラベルの対象かを 4 値で返す (設計 v3 §2)。
+
+    戻り値は ``(verdict, target msg, 正規化した anchor)``。
+
+    - ``found``: target が明示的な ``NEXT: human`` の msg (:func:`_is_escalation_msg`)。
+      anchor は target 自身に正規化する (送られた anchor は見ない、Obj-2-1)。
+    - ``found_fallback``: target は 3 役の msg で、anchor が候補にあり、
+      ``_target_for_anchor(anchor) == target``。
+    - ``rejected``: それ以外 (候補に無い anchor、境界がある、別の 3 役に着く …)。
+    - ``unverifiable``: スレッドが取れない、または target / anchor が窓の外
+      かもしれない (``msg_count`` より少ない messages)。
+    """
+    if messages is None:
+        return VERIFY_UNVERIFIABLE, None, None
+    msg_count = (thread_meta or {}).get("msg_count")
+    truncated = (
+        isinstance(msg_count, int)
+        and not isinstance(msg_count, bool)
+        and msg_count > len(messages)
+    )
+    missing = VERIFY_UNVERIFIABLE if truncated else VERIFY_REJECTED
+    x_idx = _index_of(messages, target_msg_id)
+    if x_idx is None:
+        return missing, None, None
+    target = messages[x_idx]
+    if _is_escalation_msg(target, authors):
+        return VERIFY_FOUND, target, target_msg_id
+    if not _is_label_author(target, authors):
+        return VERIFY_REJECTED, None, None
+    if not anchor_msg_id or anchor_msg_id not in anchor_candidates:
+        return VERIFY_REJECTED, None, None
+    h_idx = _index_of(messages, anchor_msg_id)
+    if h_idx is None:
+        return missing, None, None
+    if h_idx < x_idx:
+        return VERIFY_REJECTED, None, None
+    status, got = _walk_to_target(messages, h_idx, authors)
+    if status == _WALK_FOUND and got is target:
+        return VERIFY_FOUND_FALLBACK, target, anchor_msg_id
+    return VERIFY_REJECTED, None, None
+
+
 def _verify_label_target(
     messages: list[dict[str, Any]] | None,
     thread_meta: dict[str, Any] | None,
@@ -328,20 +564,13 @@ def _verify_label_target(
       ``msg_count`` より少ない (窓で切られていて「無い」と断定できない)。
 
     先端からの距離は見ない: 回答してスレッドが進んだ後でも、過去の
-    エスカレーションには付けられる。
+    エスカレーションには付けられる。anchor を渡さない :func:`_verify_label_event`
+    (fallback は ``rejected`` になる)。
     """
-    if messages is None:
-        return VERIFY_UNVERIFIABLE, None
-    for msg in messages:
-        if str(msg.get("msg_id") or "") == target_msg_id and target_msg_id:
-            if _is_escalation_msg(msg, authors):
-                return VERIFY_FOUND, msg
-            return VERIFY_REJECTED, None
-    msg_count = (thread_meta or {}).get("msg_count")
-    if isinstance(msg_count, int) and not isinstance(msg_count, bool):
-        if msg_count > len(messages):
-            return VERIFY_UNVERIFIABLE, None
-    return VERIFY_REJECTED, None
+    verdict, found, _anchor = _verify_label_event(
+        messages, thread_meta, target_msg_id, None, authors
+    )
+    return verdict, found
 
 
 # ---------------------------------------------------------------------------
@@ -357,6 +586,9 @@ class LabelInput:
     tags: list[str] = field(default_factory=list)
     note: str = ""
     target: str = ""
+    #: フォームの hidden ``_esc_anchor`` (設計 v2 §2)。明示的な ``NEXT: human``
+    #: では使わない (anchor = target に正規化する)。
+    anchor: str = ""
 
 
 def label_input_from_form(
@@ -364,6 +596,7 @@ def label_input_from_form(
     tags: list[str] | None,
     note: str | None,
     target: str | None,
+    anchor: str | None = None,
 ) -> LabelInput | None:
     """フォームの生値から :class:`LabelInput` を作る。ラベル欄が無ければ ``None``。"""
     if label is None:
@@ -373,6 +606,7 @@ def label_input_from_form(
         tags=[t for t in (tags or []) if t],
         note=note or "",
         target=target or "",
+        anchor=anchor or "",
     )
 
 
@@ -539,19 +773,122 @@ def _snapshot_from_material(material: dict[str, Any] | None, target: str) -> dic
     return snap
 
 
+def _route_from_head(head_row: dict[str, Any] | None) -> str:
+    """規則 2〜7 (設計 v1 §3)。``head_row`` は heads 行 (または今の材料から作った同じ形)。
+
+    2. ``protocol_violation`` が真 → ``protocol_violation``
+    3. ``parked_lane`` が :data:`ROUTE_PARKED_LANES` → その値
+    4. ``stop_reason == "human"`` → ``human_gate``
+    5. ``stop_reason`` が :data:`ROUTE_STOP_REASONS` → 対応する値
+    6. それ以外の空でない ``stop_reason`` → ``other``
+    7. 記録が無い → ``unrecorded``
+
+    Pinned by ``tests/unit/test_escalation_fallback_labels.py::test_route_rules_table``.
+    """
+    if not isinstance(head_row, dict):
+        return ROUTE_UNRECORDED
+    if head_row.get("protocol_violation") is True:
+        return ROUTE_PROTOCOL_VIOLATION
+    lane = head_row.get("parked_lane")
+    if isinstance(lane, str) and lane in ROUTE_PARKED_LANES:
+        return lane
+    reason = head_row.get("stop_reason")
+    if reason == "human":
+        return ROUTE_HUMAN_GATE
+    if isinstance(reason, str) and reason in ROUTE_STOP_REASONS:
+        return ROUTE_STOP_REASONS[reason]
+    if isinstance(reason, str) and reason.strip():
+        return ROUTE_OTHER
+    return ROUTE_UNRECORDED
+
+
+def _route_for_event(
+    target: dict[str, Any], authors: frozenset[str], head_row: dict[str, Any] | None
+) -> str:
+    """規則 1 (target の最終行が ``NEXT: human`` → ``next_human``)、それ以外は 2〜7。"""
+    if _is_escalation_msg(target, authors):
+        return ROUTE_NEXT_HUMAN
+    return _route_from_head(head_row)
+
+
+def _head_row_from_material(material: dict[str, Any] | None) -> dict[str, Any] | None:
+    """今の材料を heads 行と同じ形にする (heads 表より前に PUT された材料の救済)。
+
+    ``revision`` は ``None`` (heads 表の行ではない)。
+    """
+    if not isinstance(material, dict):
+        return None
+    head = material.get("head_msg_id")
+    if not isinstance(head, str) or not head:
+        return None
+    snap = _snapshot_from_material(material, head)
+    return {
+        "head_msg_id": head,
+        "stop_reason": material.get("stop_reason"),
+        "parked_lane": material.get("parked_lane"),
+        "protocol_violation": material.get("protocol_violation"),
+        "jev_p": snap["jev_p"],
+        "jev_rule": snap["jev_rule"],
+        "jev_model_version": snap["jev_model_version"],
+        "rules_hash": snap["rules_hash"],
+        "revision": None,
+    }
+
+
+async def _anchor_candidates(
+    project: str, thread_id: str, material: dict[str, Any] | None
+) -> dict[str, dict[str, Any]]:
+    """anchor の候補 ``{head_msg_id: heads 行}`` (設計 v3 §2)。
+
+    heads 表の行と今の材料の head。heads 表が読めなければ今の材料だけ。
+    今の材料の head に heads 行があればそちらを使う (``revision`` を持つ)。
+    明示的な ``NEXT: human`` の msg はここに入れない: それは検証で投稿だけを
+    根拠に ``found`` になる (Obj-2-1)。
+    """
+    out: dict[str, dict[str, Any]] = {}
+    current = _head_row_from_material(material)
+    if current is not None:
+        out[current["head_msg_id"]] = current
+    try:
+        rows = await decisions_module._get_material_store().list_heads(
+            project=project, thread_id=thread_id
+        )
+    except Exception as e:  # noqa: BLE001 - 読めなければ今の材料だけ
+        logger.warning(
+            "escalation label: heads read raised",
+            project=project, thread_id=thread_id, error=str(e),
+        )
+        rows = []
+    for row in rows:
+        out[str(row["head_msg_id"])] = row
+    return out
+
+
+def _snapshot_from_head_row(head_row: dict[str, Any]) -> dict[str, Any]:
+    """heads 行のスナップショット (``material_head``)。過去の anchor 用 (Obj-1-4)。"""
+    snap = _empty_snapshot(SNAPSHOT_HEAD)
+    for key in ("rules_hash", "jev_p", "jev_rule", "jev_model_version"):
+        snap[key] = head_row.get(key)
+    return snap
+
+
 def _resolve_snapshot(
     history_rows: list[dict[str, Any]], material: dict[str, Any] | None, target: str
 ) -> dict[str, Any]:
     """§3.7: 新しい行のスナップショット (S-1: 劣化しない)。
 
-    1. 履歴に ``material_fresh`` 行があれば、最も古いその行から引き継ぐ。
+    1. 履歴に ``material_fresh`` / ``material_head`` 行があれば、最も古い
+       その行から引き継ぐ。
     2. 無ければ今の material を :func:`_snapshot_from_material` で評価する
        (fresh ならそれ、そうでなければ mismatch / absent で値は NULL)。
+
+    ``target`` は fresh の比較相手。fallback のイベントでは anchor を渡す
+    (設計 v1 §2)。
     """
     for row in history_rows:  # id 昇順
-        if row.get("snapshot_source") == SNAPSHOT_FRESH:
+        if row.get("snapshot_source") in (SNAPSHOT_FRESH, SNAPSHOT_HEAD):
             return {
-                "snapshot_source": SNAPSHOT_FRESH,
+                "snapshot_source": row.get("snapshot_source"),
                 "rules_hash": row.get("rules_hash"),
                 "jev_p": row.get("jev_p"),
                 "jev_rule": row.get("jev_rule"),
@@ -608,7 +945,11 @@ async def _write_label(
     material: dict[str, Any] | None,
     target_moved: bool,
 ) -> LabelOutcome:
-    """入力を検査し、計画し、検証し、1 行書く。例外を投げない。"""
+    """入力を検査し、計画し、検証し、1 行書く。例外を投げない。
+
+    イベントは ``(target, anchor)``。明示的な ``NEXT: human`` は anchor =
+    target (送られた anchor は見ない)、fallback は送られた anchor で検証する。
+    """
     if submitted.label not in WIRE_VALUES:
         return LabelOutcome(ok=False, error=ERR_INVALID_LABEL)
     if len(submitted.note) > NOTE_MAX:
@@ -616,12 +957,42 @@ async def _write_label(
     if submitted.label == LABEL_NONE:
         return LabelOutcome(ok=True)
     target = submitted.target
+    authors = _label_authors()
+    candidates = await _anchor_candidates(project, thread_id, material)
+    verdict, found, anchor = _verify_label_event(
+        messages, thread_meta, target, submitted.anchor or None, authors, set(candidates)
+    )
+    # どのイベントの履歴かは検証で正規化した anchor で決まる ∴ 検証が先。
+    # 検証に落ちても、送られたままの key の履歴で no-op (§3.6) なら成功扱い
+    # にする (これまでと同じ: 書かない入力は対象を問わない)。
+    if verdict not in (VERIFY_FOUND, VERIFY_FOUND_FALLBACK) or found is None or not anchor:
+        try:
+            naive = (
+                await _get_label_store().history(
+                    project=project, thread_id=thread_id, target_msg_id=target,
+                    anchor_msg_id=submitted.anchor or None,
+                )
+                if target
+                else []
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning(
+                "escalation label: history read raised",
+                project=project, thread_id=thread_id, target=target, error=str(e),
+            )
+            return LabelOutcome(ok=False, error=ERR_STORE)
+        if not _label_write_plan(_current(naive), submitted):
+            return LabelOutcome(ok=True)
+        logger.warning(
+            "escalation label: target not writable",
+            project=project, thread_id=thread_id, target=target,
+            anchor=submitted.anchor, verdict=verdict,
+        )
+        return LabelOutcome(ok=False, error=verdict)
     try:
         store = _get_label_store()
-        history = (
-            await store.history(project=project, thread_id=thread_id, target_msg_id=target)
-            if target
-            else []
+        history = await store.history(
+            project=project, thread_id=thread_id, target_msg_id=target, anchor_msg_id=anchor
         )
     except Exception as e:  # noqa: BLE001
         logger.warning(
@@ -631,13 +1002,22 @@ async def _write_label(
         return LabelOutcome(ok=False, error=ERR_STORE)
     if not _label_write_plan(_current(history), submitted):
         return LabelOutcome(ok=True)
-    verdict, found = _verify_label_target(messages, thread_meta, target, _label_authors())
-    if verdict != VERIFY_FOUND or found is None:
-        logger.warning(
-            "escalation label: target not writable",
-            project=project, thread_id=thread_id, target=target, verdict=verdict,
-        )
-        return LabelOutcome(ok=False, error=verdict)
+    head_row = candidates.get(anchor)
+    fallback = verdict == VERIFY_FOUND_FALLBACK
+    if fallback:
+        # S-1 の引き継ぎ → 今の材料の head が anchor なら fresh → それ以外は
+        # heads 表の行 (過去の anchor、Obj-1-4)。
+        snapshot = _resolve_snapshot(history, material, anchor)
+        if (
+            snapshot["snapshot_source"] not in (SNAPSHOT_FRESH, SNAPSHOT_HEAD)
+            and head_row is not None
+            and head_row.get("revision") is not None
+        ):
+            snapshot = _snapshot_from_head_row(head_row)
+    else:
+        snapshot = _resolve_snapshot(history, material, target)
+    anchor_idx = _index_of(messages or [], anchor)
+    anchor_author = _msg_author((messages or [])[anchor_idx]) if anchor_idx is not None else ""
     cleared = submitted.label == LABEL_CLEARED
     tags = [] if cleared else list(submitted.tags)
     kind, rules = (RULES_LEGACY, None) if cleared else await _rule_catalog_for(material)
@@ -657,7 +1037,14 @@ async def _write_label(
             )
         ),
         "target_moved": target_moved,
-        **_resolve_snapshot(history, material, target),
+        **snapshot,
+        "anchor_msg_id": anchor,
+        "route_at_save": _route_for_event(found, authors, head_row),
+        "route_detail": {
+            "stop_reason": (head_row or {}).get("stop_reason"),
+            "anchor_author": anchor_author or None,
+        },
+        "heads_revision": (head_row or {}).get("revision"),
     }
     try:
         stored = await store.append(row)
@@ -707,10 +1094,10 @@ async def prepare_decision_label(
         messages, thread_meta = await _fetch_thread(project, thread_id)
         material, _ok = await decisions_module._load_material(project, thread_id)
         if messages is not None:
-            server = _resolve_escalation_target(
+            server = _resolve_label_event(
                 messages, thread_meta, material, _label_authors()
             )
-            server_id = str(server.get("msg_id") or "") if server else ""
+            server_id = server.target_msg_id if server else ""
             target_moved = server_id != submitted.target
     except Exception as e:  # noqa: BLE001 - 回答を止めない。書き込み時に unverifiable
         logger.warning(
@@ -759,6 +1146,7 @@ def label_page_url(
     error: str | None = None,
     submitted: LabelInput | None = None,
     hint: str | None = None,
+    anchor: str | None = None,
 ) -> str:
     """ラベル画面の URL。書けなかったときは ``error`` と入力を query で戻す。
 
@@ -772,9 +1160,13 @@ def label_page_url(
     params: list[tuple[str, str]] = []
     if target:
         params.append(("msg", target))
+    if anchor and anchor != target:
+        params.append(("anchor", anchor))
     if error:
         params.append(("error", error))
     if submitted is not None:
+        if submitted.anchor and not anchor and submitted.anchor != target:
+            params.append(("anchor", submitted.anchor))
         params.append(("label", submitted.label))
         params.extend(("tags", t) for t in submitted.tags)
         if submitted.note:
@@ -797,8 +1189,13 @@ def _field_context(
     submitted: LabelInput | None,
     rule_kind: str = RULES_LEGACY,
     rules: list[dict[str, str]] | None = None,
+    anchor_msg_id: str | None = None,
+    fallback: bool = False,
 ) -> dict[str, Any]:
     """``partials/escalation_label_fields.html`` に渡す dict。
+
+    ``anchor_msg_id`` は hidden ``_esc_anchor`` で送る (設計 v2 §2)。
+    ``fallback`` のときは「NEXT: human で上げた msg ではない」注記を出す。
 
     初期選択: 送り直し (``submitted``) があればそれ。無ければ current の値
     (無ければ ``none``)。``cleared`` は current があるときだけ描画する。
@@ -830,6 +1227,8 @@ def _field_context(
             shown.add(tag)
     return {
         "target_msg_id": target_msg_id,
+        "anchor_msg_id": anchor_msg_id or target_msg_id,
+        "fallback_notice": FALLBACK_NOTICE if fallback else None,
         "escalated_by": escalated_by,
         "none_value": LABEL_NONE,
         "none_text": LABEL_NONE_KEEP_DISPLAY if show_cleared else LABEL_DISPLAY[LABEL_NONE],
@@ -857,15 +1256,20 @@ async def build_judgement_label_fields(
     material: dict[str, Any] | None,
     submitted: LabelInput | None,
 ) -> dict[str, Any] | None:
-    """判断ページ (judgement) のラベル欄。対象が ``None`` なら欄を出さない。"""
-    target = _resolve_escalation_target(messages, thread_meta, material, _label_authors())
-    if target is None:
+    """判断ページ (judgement) のラベル欄。イベントが ``None`` なら欄を出さない。
+
+    fallback のイベント (設計 v3 §2) にも欄を出す。
+    """
+    event = _resolve_label_event(messages, thread_meta, material, _label_authors())
+    if event is None:
         return None
-    target_id = str(target.get("msg_id") or "")
+    target = event.target
+    target_id = event.target_msg_id
     current = None
     try:
         history = await _get_label_store().history(
-            project=project, thread_id=thread_id, target_msg_id=target_id
+            project=project, thread_id=thread_id, target_msg_id=target_id,
+            anchor_msg_id=event.anchor_msg_id,
         )
         current = _current(history)
     except Exception as e:  # noqa: BLE001 - 読めなくても回答フォームは出す
@@ -886,6 +1290,8 @@ async def build_judgement_label_fields(
         submitted=submitted,
         rule_kind=rule_kind,
         rules=rules,
+        anchor_msg_id=event.anchor_msg_id,
+        fallback=event.fallback,
     )
 
 
@@ -904,6 +1310,7 @@ async def _render_label_page(
     submitted: LabelInput | None,
     status_code: int,
     saved: bool = False,
+    anchor: str | None = None,
 ) -> Response:
     thread_ui_url = decisions_module._thread_page_url(project, thread_id)
     decision_url = (
@@ -930,6 +1337,9 @@ async def _render_label_page(
         "display": LABEL_DISPLAY,
         "post_url": label_page_url(project, thread_id),
         "fetch_failed": False,
+        # fallback の target に対応する anchor が複数あるとき、選ぶリンク
+        # (設計 v2 §2: anchor ごとに 1 行)。
+        "anchor_choices": [],
     }
     messages, thread_meta = await _fetch_thread(project, thread_id)
     if messages is None:
@@ -943,19 +1353,45 @@ async def _render_label_page(
     authors = _label_authors()
     store = _get_label_store()
     target = msg or ""
+    anchor = anchor or ""
     material, _ok = await decisions_module._load_material(project, thread_id)
+    candidates = await _anchor_candidates(project, thread_id, material)
     try:
         if not target:
-            # msg を省略したとき: 最新のラベル済み target、無ければ今の対象
+            # msg を省略したとき: 最新のラベル済みイベント、無ければ今のイベント
             # (resolver)。msg-1393 §3.4 は「material の head」だったが、
             # head は大半が relay の停止 msg (msg-1444 P-L2) ∴ 対象の決め方を
             # 1 つにまとめた resolver を使う (msg-1445 §3.2''' 4)。
-            target = await store.latest_target(project=project, thread_id=thread_id) or ""
+            latest = await store.latest_target(project=project, thread_id=thread_id)
+            if latest is not None:
+                target, anchor = latest
         if not target:
-            resolved = _resolve_escalation_target(messages, thread_meta, material, authors)
-            target = str(resolved.get("msg_id") or "") if resolved else ""
+            event = _resolve_label_event(messages, thread_meta, material, authors)
+            if event is not None:
+                target, anchor = event.target_msg_id, event.anchor_msg_id
+        if target and not anchor:
+            # fallback の target に anchor が付いていない: 対応する候補が 1 つ
+            # ならそれ、複数なら選ばせる。
+            x = next(
+                (mm for mm in messages if str(mm.get("msg_id") or "") == target), None
+            )
+            if x is not None and not _is_escalation_msg(x, authors):
+                matches = [
+                    h for h in candidates
+                    if _target_for_anchor(messages, h, authors) is x
+                ]
+                if len(matches) == 1:
+                    anchor = matches[0]
+                elif len(matches) > 1:
+                    ctx["anchor_choices"] = [
+                        (h, label_page_url(project, thread_id, target, anchor=h))
+                        for h in matches
+                    ]
         history = (
-            await store.history(project=project, thread_id=thread_id, target_msg_id=target)
+            await store.history(
+                project=project, thread_id=thread_id, target_msg_id=target,
+                anchor_msg_id=anchor or None,
+            )
             if target
             else []
         )
@@ -972,13 +1408,17 @@ async def _render_label_page(
         )
     ctx["target_msg_id"] = target or None
     ctx["history"] = list(reversed(history))
-    verdict, found = (
-        _verify_label_target(messages, thread_meta, target, authors)
+    verdict, found, norm_anchor = (
+        _verify_label_event(
+            messages, thread_meta, target, anchor or None, authors, set(candidates)
+        )
         if target
-        else (VERIFY_REJECTED, None)
+        else (VERIFY_REJECTED, None, None)
     )
     ctx["verdict"] = verdict
-    if verdict == VERIFY_FOUND and found is not None:
+    if ctx["anchor_choices"]:
+        ctx["verdict"] = VERIFY_REJECTED
+    elif verdict in (VERIFY_FOUND, VERIFY_FOUND_FALLBACK) and found is not None:
         rule_kind, rules = await _rule_catalog_for(material)
         ctx["fields"] = _field_context(
             target_msg_id=target,
@@ -987,6 +1427,8 @@ async def _render_label_page(
             submitted=submitted,
             rule_kind=rule_kind,
             rules=rules,
+            anchor_msg_id=norm_anchor,
+            fallback=verdict == VERIFY_FOUND_FALLBACK,
         )
     return templates.TemplateResponse(
         request, "escalation_label.html", ctx,
@@ -1008,10 +1450,14 @@ async def label_page(
     tags: Annotated[list[str] | None, Query()] = None,
     note: str | None = None,
     saved: str | None = None,
+    anchor: str | None = None,
 ) -> Response:
     """ラベル画面 (GET)。判断ページから書けずに来たときは ``error`` と入力を戻す。"""
     submitted = (
-        LabelInput(label=label, tags=list(tags or []), note=note or "", target=msg or "")
+        LabelInput(
+            label=label, tags=list(tags or []), note=note or "", target=msg or "",
+            anchor=anchor or "",
+        )
         if label is not None
         else None
     )
@@ -1024,6 +1470,7 @@ async def label_page(
         submitted=submitted,
         status_code=200,
         saved=saved == "1",
+        anchor=anchor,
     )
 
 
@@ -1038,6 +1485,7 @@ async def label_page_post(
     esc_tags: Annotated[list[str] | None, Form(alias="_esc_tags")] = None,
     esc_note: Annotated[str | None, Form(alias="_esc_note")] = None,
     esc_target: Annotated[str | None, Form(alias="_esc_target")] = None,
+    esc_anchor: Annotated[str | None, Form(alias="_esc_anchor")] = None,
 ) -> Response:
     """ラベル画面 (POST)。書けた / no-op なら自画面へ 303、書けなければ 400 で再描画。"""
     submitted = LabelInput(
@@ -1045,6 +1493,7 @@ async def label_page_post(
         tags=[t for t in (esc_tags or []) if t],
         note=esc_note or "",
         target=esc_target or "",
+        anchor=esc_anchor or "",
     )
     messages, thread_meta = await _fetch_thread(project, thread_id)
     material, _ok = await decisions_module._load_material(project, thread_id)
@@ -1058,7 +1507,9 @@ async def label_page_post(
         target_moved=False,
     )
     if outcome.ok:
-        location = label_page_url(project, thread_id, submitted.target)
+        location = label_page_url(
+            project, thread_id, submitted.target, anchor=submitted.anchor or None
+        )
         location += ("&" if "?" in location else "?") + "saved=1"
         return Response(
             status_code=303,
@@ -1072,6 +1523,7 @@ async def label_page_post(
         error=outcome.error,
         submitted=submitted,
         status_code=400,
+        anchor=submitted.anchor or None,
     )
 
 
@@ -1080,8 +1532,68 @@ async def label_page_post(
 # ---------------------------------------------------------------------------
 
 
+def _snapshot_status(row: dict[str, Any]) -> str:
+    """3 区分 (設計 v2 §4): Jev 判定あり / スナップショットはあるが Jev 無し / 取れない。"""
+    if row.get("jev_p") is not None:
+        return SNAPSHOT_STATUS_JEV
+    if row.get("snapshot_source") in (SNAPSHOT_FRESH, SNAPSHOT_HEAD):
+        return SNAPSHOT_STATUS_NO_JEV
+    return SNAPSHOT_STATUS_UNAVAILABLE
+
+
+def _with_current_route(
+    rows: list[dict[str, Any]], heads: dict[tuple[str, str, str], dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """各行に読み出し時の ``route`` を付ける (設計 v3 Obj-2-2)。
+
+    - ``route_at_save`` が NULL (この列より前の行) → ``next_human``
+      (それまでの述語では ``NEXT: human`` の msg にしか書けなかった)。
+    - ``route_at_save == next_human`` → 規則 1 は target の本文だけで決まる
+      ので変わらない。
+    - それ以外 → anchor の heads 行の今の値から規則 2〜7。heads 行が無ければ
+      保存時の値のまま。
+    - ``route_revised``: 今の ``route`` と ``route_at_save`` が違う。
+
+    Pinned by ``tests/unit/test_escalation_fallback_labels.py::
+    test_route_follows_later_put_of_same_head``.
+    """
+    out = []
+    for row in rows:
+        r = dict(row)
+        anchor = r.get("anchor_msg_id") or r.get("target_msg_id")
+        saved = r.get("route_at_save") or ROUTE_NEXT_HUMAN
+        head_row = heads.get(
+            (str(r.get("project")), str(r.get("thread_id")), str(anchor))
+        )
+        if saved == ROUTE_NEXT_HUMAN or head_row is None:
+            route = saved
+        else:
+            route = _route_from_head(head_row)
+        r["anchor_msg_id"] = anchor
+        r["route_at_save"] = saved
+        r["route"] = route
+        r["route_revised"] = route != saved
+        r["heads_row_revision"] = head_row.get("revision") if head_row else None
+        r["snapshot_status"] = _snapshot_status(r)
+        r["jev_comparable"] = r["snapshot_status"] == SNAPSHOT_STATUS_JEV
+        out.append(r)
+    return out
+
+
+async def _heads_index(project: str | None) -> dict[tuple[str, str, str], dict[str, Any]]:
+    """集計用の heads 行の索引。読めなければ空 (保存時の route で数える)。"""
+    try:
+        rows = await decisions_module._get_material_store().list_all_heads(
+            project=project or None
+        )
+    except Exception as e:  # noqa: BLE001
+        logger.warning("escalation label: heads read raised on export", error=str(e))
+        return {}
+    return {(r["project"], r["thread_id"], r["head_msg_id"]): r for r in rows}
+
+
 def _summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    """current 行の集計。
+    """current 行の集計。``rows`` は :func:`_with_current_route` を通したもの。
 
     - ``by_label``: ``cleared`` を含む current のラベル別件数。
     - ``by_tag`` / ``by_escalated_by`` / ``by_rules_hash``: ``cleared`` を除く
@@ -1089,6 +1601,14 @@ def _summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
       ``"null"`` に数える (当時のルール版が不明)。
     - ``tags_mismatch`` / ``target_moved``: 別枠の件数 (主軸からは除かない —
       除外するかは読む側が選ぶ)。
+    - 経路 (T-fallback-cards-get-label-form-and-route、``cleared`` を除く):
+      ``by_route`` / ``by_route_label`` (route → label) /
+      ``by_route_anchor_author`` (route → anchor の author) / ``route_revised``。
+      ``human_gate`` は guard (i)・R6・relay の bad wake など ``stop_reason=human``
+      で届く経路をまとめた値で、ここでは分けられない (module docstring)。
+    - Jev (``cleared`` を除く): ``jev_comparable`` / ``jev_absent`` /
+      ``snapshot_unavailable``。**Jev の精度評価には ``jev_comparable`` の
+      行だけを使う。**
     """
     def bump(d: dict[str, int], key: str) -> None:
         d[key] = d.get(key, 0) + 1
@@ -1097,8 +1617,17 @@ def _summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
     by_tag: dict[str, int] = {}
     by_escalated_by: dict[str, int] = {}
     by_rules_hash: dict[str, int] = {}
+    by_route: dict[str, int] = {}
+    by_route_label: dict[str, dict[str, int]] = {}
+    by_route_anchor_author: dict[str, dict[str, int]] = {}
+    snapshot_counts = {
+        SNAPSHOT_STATUS_JEV: 0,
+        SNAPSHOT_STATUS_NO_JEV: 0,
+        SNAPSHOT_STATUS_UNAVAILABLE: 0,
+    }
     tags_mismatch = 0
     target_moved = 0
+    route_revised = 0
     for row in rows:
         label = str(row.get("label"))
         bump(by_label, label)
@@ -1110,6 +1639,15 @@ def _summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
         bump(by_rules_hash, str(row.get("rules_hash") or "null"))
         tags_mismatch += int(bool(row.get("tags_mismatch")))
         target_moved += int(bool(row.get("target_moved")))
+        route = str(row.get("route") or ROUTE_NEXT_HUMAN)
+        bump(by_route, route)
+        bump(by_route_label.setdefault(route, {}), label)
+        detail = row.get("route_detail") or {}
+        author = detail.get("anchor_author") if isinstance(detail, dict) else None
+        bump(by_route_anchor_author.setdefault(route, {}), str(author or "null"))
+        route_revised += int(bool(row.get("route_revised")))
+        status = row.get("snapshot_status") or _snapshot_status(row)
+        snapshot_counts[status] = snapshot_counts.get(status, 0) + 1
     return {
         "total": len(rows),
         "by_label": by_label,
@@ -1118,6 +1656,11 @@ def _summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "by_rules_hash": by_rules_hash,
         "tags_mismatch": tags_mismatch,
         "target_moved": target_moved,
+        "by_route": by_route,
+        "by_route_label": by_route_label,
+        "by_route_anchor_author": by_route_anchor_author,
+        "route_revised": route_revised,
+        **snapshot_counts,
     }
 
 
@@ -1136,9 +1679,19 @@ async def export_escalation_labels(
 ) -> JSONResponse:
     """ラベルの export (R5、replay 評価の正解データ)。
 
-    ``history=0`` (既定) は ``(project, thread_id, target_msg_id)`` ごとの
-    current 行、``history=1`` は全行。本文は含めない: 読む側が
-    ``target_msg_id`` で Conclair を引く。
+    ``history=0`` (既定) はイベント ``(project, thread_id, target_msg_id,
+    anchor_msg_id)`` ごとの current 行、``history=1`` は全行。本文は含めない:
+    読む側が ``target_msg_id`` で Conclair を引く。
+
+    各行に付けるもの (T-fallback-cards-get-label-form-and-route):
+    ``route`` (今の値、anchor の heads 行から読み出し時に求める) /
+    ``route_at_save`` / ``heads_revision`` (保存時に見た heads 行の revision) /
+    ``heads_row_revision`` (今の revision) / ``route_revised`` /
+    ``route_detail`` (``stop_reason`` の生の token と anchor の author) /
+    ``snapshot_status`` / ``jev_comparable``。**Jev の精度評価には
+    ``jev_comparable`` の行だけを使う。** ``human_gate`` は ``stop_reason=human``
+    で届く複数の経路をまとめた値 (module docstring の「測定の限界」)。
+    fallback の ``escalated_by`` は人に落ちた原因の msg の author。
 
     **No auth here** (material API と同じ規約、tailnet 限定)。返すのは
     identity 名・ラベル・200 字以内の note で、material API より機微な
@@ -1159,6 +1712,7 @@ async def export_escalation_labels(
     except Exception as e:  # noqa: BLE001
         logger.error("escalation label export: store raised", error=str(e))
         return _store_unavailable(e)
+    rows = _with_current_route(rows, await _heads_index(project))
     return JSONResponse(
         status_code=200,
         content={"history": history == "1", "count": len(rows), "rows": rows},
@@ -1184,6 +1738,7 @@ async def summarize_escalation_labels(
     except Exception as e:  # noqa: BLE001
         logger.error("escalation label summary: store raised", error=str(e))
         return _store_unavailable(e)
+    rows = _with_current_route(rows, await _heads_index(project))
     return JSONResponse(
         status_code=200,
         content=_summarize(rows),
@@ -1208,4 +1763,6 @@ __all__ = [
     "commit_decision_label",
     "label_page_url",
     "build_judgement_label_fields",
+    "ROUTE_VALUES",
+    "SYSTEM_AUTHORS",
 ]
