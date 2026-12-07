@@ -137,7 +137,7 @@ from magickit.mcp.pr_gate_ledger import (
 )
 from magickit.mcp.tools import chatroom as chatroom_tools
 from magickit.utils.logging import get_logger
-from magickit.web import decisions, identity, ops
+from magickit.web import board_verimend, decisions, identity, ops
 from magickit.web.deps import JST, parse_ts, templates
 
 logger = get_logger(__name__)
@@ -157,6 +157,7 @@ KIND_LABELS = {
     "loop": "ループ",
     "merge": "マージ",
     "summon": "Summon",
+    "verimend": "verimend",
 }
 
 #: 列の中の並び。deploy を先頭に固定するのは、承認待ちだけが「本番が
@@ -165,7 +166,11 @@ KIND_LABELS = {
 #: 終わる状態が溜まっているかどうか」という別の質量。
 #: Summon はさらに上 (-1): 立っている間、プロジェクトのループが丸ごと
 #: 止まっていて、解除できるのは人だけ。
-_KIND_ORDER = {"summon": -1, "deploy": 0, "decision": 1, "merge": 2, "loop": 3}
+#: verimend (夜間 run の escalation) は人手タスクで、operator 作業 (2.5) の下・
+#: ループの上。
+_KIND_ORDER = {
+    "summon": -1, "deploy": 0, "decision": 1, "merge": 2, "verimend": 2.7, "loop": 3,
+}
 
 #: 判断カードが「何を頼んでいるか」。``kind`` は ``"decision"`` のまま
 #: (key / lane 行 / 完了列の理由づけを共有する) で、変わるのはバッジと
@@ -222,8 +227,8 @@ def inbox_type_of(kind: str, ask: str | None) -> str | None:
 
     - 判断 (Tier-C / ASK) と deploy 承認 → 判断。承認も人の判断で、
       押せるのは人だけ。
-    - operator 作業・宛先誤り・Summon → 人手タスク。どれも「人が手を
-      動かすまで進まない」もので、選択肢を選ぶ判断ではない。
+    - operator 作業・宛先誤り・Summon・verimend → 人手タスク。どれも「人が
+      手を動かすまで進まない」もので、選択肢を選ぶ判断ではない。
     - merge 待ち (lane ``merge_wait`` / 旧マージ lane) → merge 待ち。
     - ループ → ``None`` (停止ページの担当)。
     """
@@ -231,7 +236,7 @@ def inbox_type_of(kind: str, ask: str | None) -> str | None:
         return None
     if kind == "merge":
         return INBOX_MERGE_WAIT
-    if kind == "summon":
+    if kind in ("summon", board_verimend.KIND):
         return INBOX_HUMAN_TASK
     if kind == "deploy":
         return INBOX_DECISION
@@ -467,6 +472,10 @@ class _Live:
     #: ループの行 (``ops.classify`` 済み)。受信箱には載せず、停止ページと
     #: サイドバーの件数が読む。``None`` は Conclair が読めなかった。
     loop_rows: list[ops.ProjectOps] | None = None
+    #: verimend ``/attention`` を読んだ結果。``None`` は読まない設定
+    #: (``board_verimend_url`` が空)。完了列の verimend 行の許可リストは
+    #: ここの ``closed`` だけ (:func:`_verimend_done`)。
+    verimend: board_verimend.Attention | None = None
 
 
 def _pr_link(*texts: str) -> CardLink | None:
@@ -1599,6 +1608,95 @@ def _gone_reason(row: dict[str, Any], live: _Live) -> str:
     return "板から外れました（理由は確認できていません）"
 
 
+# --- verimend (/attention) -------------------------------------------------
+#
+# 判定は verimend 側 (:mod:`magickit.web.board_verimend` の docstring)。ここは
+# 読んだ結果をカードにすることと、完了列の verimend 行を許可リストで決める
+# ことだけ。
+
+#: verimend のカードの「操作する場所」。verimend に人向けの画面は無いので、
+#: verimend の chatroom (escalation を受けて話す場所) を指す。
+VERIMEND_PROJECT = "spirrow-verimend"
+
+
+def _verimend_title(reason: str) -> str:
+    return f"verimend: {board_verimend.reason_label(reason)}"
+
+
+async def _collect_verimend(settings: Settings, live: _Live, *, now: datetime) -> None:
+    """開いている区間をカードに、stuck / stale / 読めないことを notice に。"""
+    if not settings.board_verimend_url:
+        return
+    attention = await board_verimend.read(
+        settings.board_verimend_url,
+        now=now,
+        done_days=settings.board_done_days,
+        timeout=settings.board_verimend_timeout,
+    )
+    live.verimend = attention
+    live.notices.extend(attention.notices)
+    href = chatroom_project_url(VERIMEND_PROJECT)
+    for episode in attention.cards:
+        detail = board_verimend.card_detail(episode)
+        live.cards.append(
+            Card(
+                key=episode["key"],
+                kind=board_verimend.KIND,
+                title=_verimend_title(str(episode["reason"])),
+                href=href,
+                note=detail,
+                note_full=detail,
+                detail=f"区間 {episode['key'].removeprefix('verimend:')}",
+                # key と同じ。区間の中では変わらない ∴ lane はリセットされない
+                # (msg-548)。
+                fingerprint=episode["key"],
+            )
+        )
+
+
+async def _verimend_done(
+    lane_store: BoardLaneStore, live: _Live, live_keys: set[str]
+) -> list[DoneCard]:
+    """完了列の verimend 行。**今回の応答が閉じたと返した区間だけ** (例外なし)。
+
+    まだ描いていない閉じた区間は seen 行を書いて取り込む。出すかどうかは
+    ``last_seen_at`` ではなく応答に入っているかで決める ∴ 保持期間は
+    ``closed_at`` から ``board_done_days`` (verimend の ``closed_since`` 絞り込み)。
+    読めなかった・読まない設定のときは 1 行も出さない
+    (tests/unit/test_board_verimend.py::test_gone_rows_outside_the_allowlist_never_reach_done,
+    ::test_unreadable_status_keeps_verimend_out_of_done_and_keeps_the_lane)。
+    """
+    attention = live.verimend
+    if attention is None or not attention.readable:
+        return []
+    closed = {k: e for k, e in attention.closed.items() if k not in live_keys}
+    if not closed:
+        return []
+    href = chatroom_project_url(VERIMEND_PROJECT)
+    await lane_store.touch_seen_if_absent(
+        SeenItem(
+            item_key=key,
+            kind=board_verimend.KIND,
+            title=_verimend_title(str(episode["reason"])),
+            href=href,
+        )
+        for key, episode in closed.items()
+    )
+    rows = await lane_store.read_seen(closed)
+    return [
+        DoneCard(
+            key=str(row["item_key"]),
+            kind=board_verimend.KIND,
+            title=str(row.get("title") or row["item_key"]),
+            href=str(row.get("href") or href),
+            last_seen_at=parse_ts(row.get("last_seen_at")),
+            reason=board_verimend.closed_reason(closed[str(row["item_key"])]),
+        )
+        for row in rows
+        if str(row["item_key"]) in closed
+    ]
+
+
 # --- 人待ち (parked index) → 受信箱 -----------------------------------------
 #
 # 中身は mindwire が ``PUT /v1/decisions/{project}/parked`` で置いた集合
@@ -2026,6 +2124,9 @@ async def collect(
     finally:
         await adapter.close()
 
+    # Conclair に依存しない。verimend が読めなくても板の残りは出す。
+    await _collect_verimend(settings, live, now=now)
+
     live.cards.sort(key=_sort_key)
 
     # lane を貼る。行が無いカードは new のまま (既定は行の不在で表す)。
@@ -2067,10 +2168,11 @@ async def collect(
             live_keys=live_keys,
             since=now - timedelta(days=settings.board_done_days),
         )
+        verimend_done = await _verimend_done(lane_store, live, live_keys)
         done_error: str | None = None
     except Exception as e:  # noqa: BLE001 - 完了だけ諦める
         logger.warning("board: seen store unusable", error=str(e))
-        gone, done_error = [], str(e)
+        gone, verimend_done, done_error = [], [], str(e)
 
     done = [
         DoneCard(
@@ -2085,9 +2187,16 @@ async def collect(
         )
         for row in gone
         # ループは受信箱の項目ではない (停止ページの担当)。以前の板が
-        # 控えた loop: 行が完了に混ざらないように。
-        if str(row.get("kind") or "") != "loop"
+        # 控えた loop: 行が完了に混ざらないように。verimend の行は
+        # last_seen_at では決めない (許可リスト: :func:`_verimend_done`)。
+        if str(row.get("kind") or "") not in ("loop", board_verimend.KIND)
     ]
+    if verimend_done:
+        done = sorted(
+            done + verimend_done,
+            key=lambda c: c.last_seen_at.timestamp() if c.last_seen_at else float("-inf"),
+            reverse=True,
+        )
 
     return {
         "items": live.cards,

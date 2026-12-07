@@ -326,6 +326,14 @@ class Settings(BaseSettings):
     # so it is not a to-do item. Same rule as mindwire msg-4361 ("main へのマージは判断点から
     # 外す"). The lane code stays; ``board.merge_lane: true`` turns it back on.
     board_merge_lane_enabled: bool = Field(default=False)
+    # verimend の status API (``GET /attention``) の base URL。board は描くたびに
+    # 1 回読み、開いている区間をカードに、閉じた区間を完了列に写す
+    # (``magickit.web.board_verimend``)。空文字なら読まない (verimend のカードも
+    # notice も出ない)。既定を空にしているのは、``Settings()`` を直に作る
+    # テストや開発機が、無いサービスを毎回叩いて「読めない」notice を出さない
+    # ため。本番は ``config/magickit_config.yaml`` の ``board.verimend_url`` で入れる。
+    board_verimend_url: str = Field(default="")
+    board_verimend_timeout: float = Field(default=5.0, gt=0)
 
     # Chatroom ページ (`/dashboard/chatroom`) の一覧の NEXT。Conclair のスレッド
     # 一覧は次の担当を持たない ∴ open のスレッドの最後の発言を読むしかない
@@ -772,6 +780,10 @@ class Settings(BaseSettings):
                 )
             if "merge_lane" in board:
                 flat_config["board_merge_lane_enabled"] = board.get("merge_lane")
+            if "verimend_url" in board:
+                flat_config["board_verimend_url"] = board.get("verimend_url") or ""
+            if "verimend_timeout" in board:
+                flat_config["board_verimend_timeout"] = board.get("verimend_timeout")
 
         # Chatroom ページ。キーがあるときだけ写す (無ければ上の既定値)。
         if (chat_view := yaml_config.get("chatroom_view")) is not None:

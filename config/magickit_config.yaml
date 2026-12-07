@@ -63,6 +63,14 @@ stops:
   # 「停止監視の報告元」と出る。
   source_roles: {}
 
+# やること board (/dashboard/decisions)
+board:
+  # verimend の status API。board は描くたびに GET /attention を 1 回読み、
+  # 開いている区間をカード、閉じた区間を完了列、stuck / stale を notice にする
+  # (src/magickit/web/board_verimend.py)。読めなければ「判定不能」の notice が出る。
+  # 空文字にすると読まない。
+  verimend_url: "http://localhost:8118"
+
 # Chatroom (/dashboard/chatroom) の一覧に出す NEXT。Conclair の一覧には次の担当が
 # 無いので、open のスレッドの最後の発言を読む (last_msg_id が変わるまでキャッシュ)。
 # キャッシュが空のとき (再起動の直後) に Conclair へ一度に押し寄せないための上限。

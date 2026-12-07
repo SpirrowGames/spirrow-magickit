@@ -200,6 +200,61 @@ class BoardLaneStore:
             await self._prune(conn)
             await conn.commit()
 
+    async def touch_seen_if_absent(self, items: Iterable[SeenItem]) -> None:
+        """まだ行の無い項目だけ「見た」と記録する。既にある行には触らない。
+
+        live にならないまま閉じた項目 (verimend の閉じた区間で、描画と描画の
+        あいだに開いて閉じたもの) を完了列に取り込むための口
+        (spirrow-verimend msg-502 Obj-17-3)。既にある行の ``last_seen_at`` /
+        ``title`` は「最後に生きていたときの姿」なので上書きしない
+        (tests/unit/test_board_verimend.py::test_touch_seen_if_absent_leaves_an_existing_row_alone)。
+        """
+        items = list(items)
+        if not items:
+            return
+        now = _utcnow()
+        async with aiosqlite.connect(self.db_path) as conn:
+            await self._create_tables(conn)
+            await conn.executemany(
+                """
+                INSERT INTO board_seen
+                    (item_key, kind, project, thread_id, title, href,
+                     first_seen_at, last_seen_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(item_key) DO NOTHING
+                """,
+                [
+                    (
+                        it.item_key, it.kind, it.project, it.thread_id,
+                        it.title, it.href, now, now,
+                    )
+                    for it in items
+                ],
+            )
+            await conn.commit()
+
+    async def read_seen(self, keys: Iterable[str]) -> list[dict[str, Any]]:
+        """``keys`` の既見行を ``last_seen_at`` に関係なく返す (無い key は返らない)。
+
+        完了列のうち、出すかどうかを ``last_seen_at`` ではなく別の根拠
+        (verimend の閉じた区間の ``closed_at``) で決める種別が使う。
+        """
+        keys = list(dict.fromkeys(keys))
+        if not keys:
+            return []
+        async with aiosqlite.connect(self.db_path) as conn:
+            await self._create_tables(conn)
+            conn.row_factory = aiosqlite.Row
+            marks = ",".join("?" for _ in keys)
+            cursor = await conn.execute(
+                "SELECT item_key, kind, project, thread_id, title, href, "
+                "first_seen_at, last_seen_at FROM board_seen "
+                f"WHERE item_key IN ({marks}) ORDER BY last_seen_at DESC",
+                keys,
+            )
+            rows = await cursor.fetchall()
+        return [dict(r) for r in rows]
+
     async def list_gone(
         self, *, live_keys: set[str], since: datetime
     ) -> list[dict[str, Any]]:
