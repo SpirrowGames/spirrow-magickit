@@ -42,12 +42,15 @@ from magickit.utils.logging import get_logger
 # 書かない)。judgement page は決定 UI 特化の別ファイル ∴ そこに集約するのが妥当。
 from magickit.web.decisions import (
     _FREEFORM_ONLY_VALUE,
+    POSTED_HINT_PARAM,
+    STOP_DONE_OPEN_HINT_VALUE,
     _compose_decision_body,
     _load_material,
     _maybe_append_next,
     no_target_refusal,
     spawn_blocked_of,
     unspawnable_ack_refusal,
+    wants_stop_done_hint,
 )
 
 # 「聞くべきだったか」ラベル (T-decision-page-escalation-feedback-label)。
@@ -334,17 +337,26 @@ def _safe_return_to(value: str | None) -> str | None:
     return value
 
 
-def _with_posted(location: str, *, project: str, thread_id: str, msg_id: str) -> str:
+def _with_posted(
+    location: str,
+    *,
+    project: str,
+    thread_id: str,
+    msg_id: str,
+    hint: str | None = None,
+) -> str:
     """受信箱へ戻る URL に「何を送ったか」を付ける (受信箱が 1 行で知らせる)。
 
     値は ``urlencode`` で encode する ∴ 改行等でヘッダを割れない。受信箱は
     これを表示に使うだけで、リンクは自分で組み直す (``board._posted_notice``)。
+    ``hint`` は固定の識別値 (``decisions.STOP_DONE_OPEN_HINT_VALUE``) だけを渡す。
+    文面は運ばない。
     """
     sep = "&" if "?" in location else "?"
-    query = urlencode(
-        {"posted_project": project, "posted_thread": thread_id, "posted_msg": msg_id}
-    )
-    return f"{location}{sep}{query}"
+    params = {"posted_project": project, "posted_thread": thread_id, "posted_msg": msg_id}
+    if hint:
+        params[POSTED_HINT_PARAM] = hint
+    return f"{location}{sep}{urlencode(params)}"
 
 
 @router.post("/ui/projects/{project}/threads/{thread_id}/messages")
@@ -697,6 +709,16 @@ async def post_message(
         # 回答は成立済み。ラベルはその後に書き、何が起きても回答の成否を
         # 変えない。L-1: 書くと判定したのに書けなかったときは成功の 303 を
         # 返さず、ラベル画面へ理由と入力を持って 303 する。
+        #
+        # T-decision-page-stop-done-close-hint (msg-2156 1–3 / msg-2158 4'):
+        # 実際に送った本文が決着の終端形で終わり close を伴わないなら、
+        # 成功後の 3 つの行き先すべてに固定の識別値を付ける (文面は運ばない)。
+        # 本文・ワイヤに送るものは変えず、owner も権限も見ない。
+        hint = (
+            STOP_DONE_OPEN_HINT_VALUE
+            if wants_stop_done_hint(body_content, closes.closes_thread_norm)
+            else None
+        )
         label_outcome = await commit_decision_label(prepared_label)
         if not label_outcome.ok and label_input is not None:
             location = label_page_url(
@@ -705,19 +727,23 @@ async def post_message(
                 label_input.target or None,
                 error=label_outcome.error,
                 submitted=label_input,
+                hint=hint,
             )
         else:
             back = _safe_return_to(return_to)
-            location = (
-                _with_posted(
+            if back:
+                location = _with_posted(
                     back,
                     project=project,
                     thread_id=thread_id,
                     msg_id=str((result.get("msg") or {}).get("msg_id") or ""),
+                    hint=hint,
                 )
-                if back
-                else _thread_page_url(project, thread_id)
-            )
+            else:
+                location = _thread_page_url(project, thread_id)
+                if hint:
+                    # 固定のリテラル ∴ encode 不要。
+                    location += f"&{POSTED_HINT_PARAM}={hint}"
         return Response(
             status_code=303,
             headers={

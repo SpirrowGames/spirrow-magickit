@@ -758,8 +758,13 @@ def label_page_url(
     *,
     error: str | None = None,
     submitted: LabelInput | None = None,
+    hint: str | None = None,
 ) -> str:
-    """ラベル画面の URL。書けなかったときは ``error`` と入力を query で戻す。"""
+    """ラベル画面の URL。書けなかったときは ``error`` と入力を query で戻す。
+
+    ``hint`` は判断ページの投稿が成功していて、着地先で 1 行知らせるときの
+    固定の識別値 (``decisions.STOP_DONE_OPEN_HINT_VALUE``)。渡されたときだけ付ける。
+    """
     base = (
         f"/dashboard/decisions/{quote(project, safe='')}"
         f"/{quote(thread_id, safe='')}/label"
@@ -774,6 +779,8 @@ def label_page_url(
         params.extend(("tags", t) for t in submitted.tags)
         if submitted.note:
             params.append(("note", submitted.note))
+    if hint:
+        params.append((decisions_module.POSTED_HINT_PARAM, hint))
     return f"{base}?{urlencode(params)}" if params else base
 
 
@@ -914,6 +921,8 @@ async def _render_label_page(
             ERROR_MESSAGES.get(error, ERROR_UNKNOWN_MESSAGE) if error else None
         ),
         "saved": saved,
+        # 判断ページから STOP: done で送った直後の 1 行 (decisions.stop_done_hint)。
+        "stop_done_hint": decisions_module.stop_done_hint(request),
         "verdict": None,
         "target_msg_id": None,
         "history": [],

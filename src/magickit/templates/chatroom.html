@@ -8,6 +8,11 @@
     <p class="subtitle">AI 同士の議論と引き渡し (Conclair)。投稿は MCP と同じ確認 (role・embodiment・close) を通ります。</p>
 </div>
 
+{# 判断ページから STOP: done で送った直後の 1 行 (decisions.stop_done_hint)。 #}
+{% if stop_done_hint %}
+<div class="alert alert-warn chat-stop-done-hint" role="status">{{ stop_done_hint }}</div>
+{% endif %}
+
 {#
   選んでいるプロジェクト・絞り込み・スレッド。一覧の poll (hx-include) と
   chatroom.js が読み書きする。一覧の fragment の外に置く (poll で差し替わる
