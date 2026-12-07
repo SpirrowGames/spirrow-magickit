@@ -301,6 +301,39 @@ async def test_unreadable_status_keeps_verimend_out_of_done_and_keeps_the_lane(
     assert board_verimend.UNREADABLE_NOTICE not in ctx["notices"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("supplied", [None, "verimend:run_status:99", 11])
+@pytest.mark.parametrize("side", ["open", "closed"])
+async def test_a_supplied_key_that_disagrees_is_unreadable(
+    temp_db_path, fake, side, supplied
+):
+    # PR #157 gate round 1: {"key": x, **episode} let the response overwrite the
+    # computed key; key:null then crashed collect() outside read()'s handler.
+    episode = (
+        ep("run_status", 11)
+        if side == "open"
+        else ep("abandoned", 9, closed_by=10, closed_at=_iso(NOW - timedelta(days=1)))
+    )
+    episode["key"] = supplied
+    fake.open = [episode] if side == "open" else [ep("run_status", 12)]
+    fake.closed = [episode] if side == "closed" else []
+    ctx = await _collect(temp_db_path)
+    assert board_verimend.UNREADABLE_NOTICE in ctx["notices"]
+    assert _verimend_cards(ctx) == []
+    assert _verimend_done(ctx) == {}
+
+
+@pytest.mark.asyncio
+async def test_a_supplied_key_that_agrees_is_accepted(temp_db_path, fake):
+    episode = ep("run_status", 11)
+    episode["key"] = "verimend:run_status:11"
+    fake.open = [episode]
+    ctx = await _collect(temp_db_path)
+    (card,) = _verimend_cards(ctx)
+    assert card.key == card.fingerprint == "verimend:run_status:11"
+    assert board_verimend.UNREADABLE_NOTICE not in ctx["notices"]
+
+
 # --- 完了: retention counts from closed_at -----------------------------------
 
 

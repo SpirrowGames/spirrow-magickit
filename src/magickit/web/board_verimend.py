@@ -181,16 +181,33 @@ def interpret(body: Any) -> Attention:
 
     out = Attention(readable=True, notices=notices)
     for episode in open_:
-        key = episode_key(episode) if isinstance(episode, dict) else None
+        key = _checked_key(episode)
         if key is None:
             return Attention(readable=False)
-        out.cards.append({"key": key, **episode})
+        # 計算した key を最後に置く: 応答側の値が key と fingerprint を上書きしない。
+        out.cards.append({**episode, "key": key})
     for episode in closed:
-        key = episode_key(episode) if isinstance(episode, dict) else None
+        key = _checked_key(episode)
         if key is None or episode.get("closed_by_run_id") is None:
             return Attention(readable=False)
-        out.closed[key] = episode
+        out.closed[key] = {**episode, "key": key}
     return out
+
+
+def _checked_key(episode: Any) -> str | None:
+    """区間の key を計算する。応答が計算と食い違う ``key`` を持っていれば ``None``。
+
+    応答の ``key`` (``null`` を含む) は形の違う応答として読めない扱いにする
+    (tests/unit/test_board_verimend.py::test_a_supplied_key_that_disagrees_is_unreadable)。
+    """
+    if not isinstance(episode, dict):
+        return None
+    key = episode_key(episode)
+    if key is None:
+        return None
+    if "key" in episode and episode["key"] != key:
+        return None
+    return key
 
 
 def closed_since(now: datetime, done_days: int) -> str:
