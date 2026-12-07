@@ -12,6 +12,7 @@ next-participant, Bohr msg-2072 / msg-2074 / msg-2076 v0.3).
 from __future__ import annotations
 
 import json
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -304,6 +305,40 @@ async def test_not_waiting_form_marks_unspawnable_option_too():
 # --- 本文の途中の NEXT: 行の警告は初回描画で出る (PR #154 gate round 1 obj 1) ---
 
 
+class _MentionParser(HTMLParser):
+    """class に decision-spawn-mention を持つ要素の (hidden か, 本文) を集める。
+
+    整形 (改行・字下げ・属性順) に依存せずに表示状態を読む (PR #154 gate round 2)。
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.found: list[tuple[bool, str]] = []
+        self._buf: list[str] | None = None
+        self._hidden = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        a = dict(attrs)
+        if "decision-spawn-mention" in (a.get("class") or "").split():
+            self._buf = []
+            self._hidden = "hidden" in a
+
+    def handle_data(self, data: str) -> None:
+        if self._buf is not None:
+            self._buf.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if self._buf is not None:
+            self.found.append((self._hidden, "".join(self._buf).strip()))
+            self._buf = None
+
+
+def _mention_elements(page: str) -> list[tuple[bool, str]]:
+    parser = _MentionParser()
+    parser.feed(page)
+    return parser.found
+
+
 @pytest.mark.asyncio
 async def test_mid_body_line_warning_is_rendered_by_the_server():
     """入力を触らずに読む・送る人にも、本文の途中の行への警告が見える。
@@ -320,7 +355,9 @@ async def test_mid_body_line_warning_is_rendered_by_the_server():
     adapter.post_message.assert_not_called()
     text = decisions.unspawnable_mention_text(["fermi"])
     assert text in r.text
-    assert f'role="status"\n     >{text}</p>' in r.text  # hidden が付いていない
+    mentions = _mention_elements(r.text)
+    assert mentions, "warning element missing"
+    assert any(not hidden and body == text for hidden, body in mentions)
 
 
 @pytest.mark.asyncio
@@ -328,7 +365,9 @@ async def test_mid_body_line_warning_is_hidden_when_nothing_to_warn():
     await _put_material(spawn_blocked=BLOCKED)
     r = await _page(_adapter())
     assert r.status_code == 200
-    assert 'class="decision-verify-warning decision-spawn-mention" role="status"\n     hidden></p>' in r.text
+    mentions = _mention_elements(r.text)
+    assert mentions, "warning element missing"
+    assert all(hidden and body == "" for hidden, body in mentions)
 
 
 def test_unspawnable_mentions_skip_effective_human_and_duplicates():
