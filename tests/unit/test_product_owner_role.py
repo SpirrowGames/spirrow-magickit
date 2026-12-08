@@ -105,9 +105,17 @@ def _conclair() -> MagicMock:
 
 @pytest.fixture
 def settings() -> Settings:
+    # The role/embodiment declaration list is emptied here on purpose. These
+    # tests pin the ADR-12 embodiment rule and the role-``human`` reservation
+    # for author Fermi; with the default list (["Fermi"]) the declaration
+    # check (T-reject-fermi-posts-without-role-embodiment) answers a missing
+    # embodiment first, with ``RoleEmbodimentRequired``, and the rule under
+    # test here would never be reached. That check is pinned in
+    # tests/unit/test_fermi_role_embodiment.py.
     return Settings(
         conclair_url="http://localhost:8115",
         prismind_url="http://localhost:8002",
+        role_embodiment_required_authors=[],
     )
 
 
