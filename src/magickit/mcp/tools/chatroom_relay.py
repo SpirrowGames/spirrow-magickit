@@ -74,6 +74,11 @@ class RelayCredentialScopeMiddleware(Middleware):
 
     Resource reads and prompt fetches are refused to the relay principal too:
     its credential is for one tool, not for the rest of the server.
+
+    Pinned through the production auth provider and a real HTTP request by
+    tests/unit/test_chatroom_relay_auth_integration.py::test_relay_credential_reaches_relay_tool_only
+    and ::test_ordinary_credential_keeps_everything_but_relay, and in isolation
+    by tests/unit/test_chatroom_relay.py::test_middleware_enforces_scope.
     """
 
     def __init__(self, settings: Settings) -> None:

@@ -11,6 +11,7 @@ import httpx
 import pytest
 from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
+from mcp.shared.exceptions import McpError
 
 from magickit.adapters.chatroom import ChatroomAdapter, PrincipalSurfaceUnavailable
 from magickit.config import Settings
@@ -171,17 +172,34 @@ async def test_middleware_enforces_scope(monkeypatch: pytest.MonkeyPatch) -> Non
     def other() -> str:
         return "ok"
 
+    @mcp.resource("test://r")
+    def res() -> str:
+        return "resource-ok"
+
+    @mcp.prompt()
+    def pr() -> str:
+        return "prompt-ok"
+
     tool.register_tools(mcp, _settings())
-    state = {"p": RELAY}
+    state: dict[str, str | None] = {"p": RELAY}
     monkeypatch.setattr(tool, "current_principal", lambda: state["p"])
 
     async with Client(mcp) as c:
+        # relay principal: tools other than the relay, resources and prompts
         with pytest.raises(ToolError):
             await c.call_tool("other", {})
-        state["p"] = None
-        assert (await c.call_tool("other", {})).data == "ok"
-        with pytest.raises(ToolError):
-            await c.call_tool(core.RELAY_TOOL_NAME, _req())
+        with pytest.raises(McpError, match="may not read resources"):
+            await c.read_resource("test://r")
+        with pytest.raises(McpError, match="may not fetch prompts"):
+            await c.get_prompt("pr")
+        # ordinary principal and no principal keep all three, lose the relay
+        for p in ("google:human@example.com", None):
+            state["p"] = p
+            assert (await c.call_tool("other", {})).data == "ok"
+            assert (await c.read_resource("test://r"))[0].text == "resource-ok"
+            assert (await c.get_prompt("pr")).messages[0].content.text == "prompt-ok"
+            with pytest.raises(ToolError):
+                await c.call_tool(core.RELAY_TOOL_NAME, _req())
 
 
 # --- adapter routing -----------------------------------------------------------
@@ -315,8 +333,8 @@ def test_tool_has_no_principal_argument() -> None:
     """The principal is never taken from an argument (v3 Obj-1-8 invariant)."""
     mcp = FastMCP("t")
     tool.register_tools(mcp, _settings())
-    src = inspect.getsource(tool.register_tools)
-    assert "principal=current_principal()" in src
+    # That the tool reads the principal from the request's token is checked
+    # at runtime in test_chatroom_relay_auth_integration.py.
     params = inspect.signature(tool.relay_post).parameters
     assert "principal" in params  # internal seam only; the MCP tool below has none
     import asyncio
@@ -326,15 +344,10 @@ def test_tool_has_no_principal_argument() -> None:
     assert "authenticated_principal" not in t.parameters["properties"]
 
 
-def test_registered_only_on_authenticated_instance() -> None:
-    # Read, not imported: importing mcp_server builds the whole server and
-    # demands OAuth credentials (same reason as test_mcp_deploy_tools).
-    from pathlib import Path
-
-    source = (
-        Path(__file__).resolve().parents[2] / "src" / "magickit" / "mcp_server.py"
-    ).read_text(encoding="utf-8")
-    assert "if not auth_disabled():\n        chatroom_relay.register_tools(mcp, settings)" in source
+# M-1 registration is checked at runtime against the production server in
+# tests/unit/test_chatroom_relay_auth_integration.py
+# (::test_relay_credential_reaches_relay_tool_only and
+# ::test_tailnet_instance_has_no_relay_tool).
 
 
 # --- principal on the existing write paths (M-2) -------------------------------
@@ -347,18 +360,18 @@ def test_current_principal_none_without_token(monkeypatch: pytest.MonkeyPatch) -
     assert tool.current_principal() == "google:a@b.c"
 
 
-def test_mcp_writes_pass_verified_principal() -> None:
-    """Every MCP chatroom write forwards the token-derived principal, and the
-    shared adapter factory carries the configured socket."""
-    from pathlib import Path
+def test_mcp_adapter_factory_carries_socket(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The adapter every MCP chatroom write uses is built with the configured
+    principal socket, and with none when it is unset. That each write hands it
+    the token-derived principal is checked at runtime in
+    tests/unit/test_chatroom_relay_auth_integration.py::test_mcp_writes_forward_token_principal.
+    """
+    from magickit.mcp.tools import chatroom as ch
 
-    src = (
-        Path(__file__).resolve().parents[2] / "src" / "magickit" / "mcp" / "tools" / "chatroom.py"
-    ).read_text(encoding="utf-8")
-    writes = [src.count(f"await adapter.{m}(") for m in ("open_thread", "post_message", "close_thread")]
-    assert writes == [1, 1, 1]
-    assert src.count("authenticated_principal=current_principal()") == 3
-    assert "principal_socket=_settings.conclair_principal_socket or None" in src
+    monkeypatch.setattr(ch, "_settings", _settings(conclair_principal_socket="/run/c.sock"))
+    assert ch._adapter().principal_socket == "/run/c.sock"
+    monkeypatch.setattr(ch, "_settings", _settings())
+    assert ch._adapter().principal_socket is None
 
 
 def test_dashboard_principal() -> None:
