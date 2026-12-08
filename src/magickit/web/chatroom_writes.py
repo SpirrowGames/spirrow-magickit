@@ -34,6 +34,7 @@ from fastapi.responses import HTMLResponse
 from magickit.adapters.chatroom import ChatroomAdapter
 from magickit.mcp.tools import chatroom as chatroom_tools
 from magickit.utils.logging import get_logger
+from magickit.web.identity import dashboard_principal
 
 # 判断ページ (S5 増分 2) 由来の POST は decision-page 特化の helper に委譲する。
 # 判定 literal (`NEXT:` 相当のキーワード) はそちらの module に集約しており、この
@@ -311,6 +312,7 @@ async def open_thread(
             embodiment=embodiment or None,
             role=gate.role,
             next_participant=next_participant or None,
+            authenticated_principal=dashboard_principal(request),
         )
     finally:
         await adapter.close()
@@ -705,6 +707,7 @@ async def post_message(
             owner_override_reason=resolved_override_reason,
             close_sanction=resolved_close_sanction,
             next_participant=next_participant or None,
+            authenticated_principal=dashboard_principal(request),
         )
     finally:
         await adapter.close()
@@ -851,6 +854,7 @@ async def close_thread(
             owner_override=decision.get("owner_override", False),
             owner_override_reason=decision.get("owner_override_reason"),
             close_sanction=decision.get("close_sanction"),
+            authenticated_principal=dashboard_principal(request),
         )
     finally:
         await adapter.close()

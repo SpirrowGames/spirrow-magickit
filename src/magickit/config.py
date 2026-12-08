@@ -70,6 +70,15 @@ class Settings(BaseSettings):
 
     conclair_url: str = Field(default="http://localhost:8115")
     conclair_timeout: float = Field(default=30.0)
+    # T-chatroom-relay-authenticated-post v3 §1: Conclair's Unix-socket app,
+    # the only surface that accepts ``authenticated_principal`` and the relay
+    # route. Empty: this instance writes no principal, and a write that
+    # would carry one fails instead of dropping it.
+    conclair_principal_socket: str = Field(default="")
+    # The one principal (``google:<verified email>``) allowed to call
+    # ``chatroom_relay_post``, and confined to it (M-4). Empty: every relay
+    # is refused (fail-closed).
+    chatroom_relay_principal: str = Field(default="")
 
     # Database
     db_path: str = Field(default="data/magickit.db")

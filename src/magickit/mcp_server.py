@@ -16,6 +16,7 @@ from magickit.config import get_settings
 from magickit.mcp.tools import (
     agent_session,
     chatroom,
+    chatroom_relay,
     deploy,
     document,
     document_maintenance,
@@ -172,6 +173,12 @@ rather than calling individual services separately.""",
     # registered only where the caller authenticated (same split as
     # deploy_approve). The loop instance has no such tool.
     escalation_label.register_tools(mcp, settings, allow_write=not auth_disabled())
+
+    # T-chatroom-relay-authenticated-post M-1 / M-4: the relay tool and the
+    # middleware confining the relay credential exist only where the caller
+    # had to authenticate, like deploy_approve above.
+    if not auth_disabled():
+        chatroom_relay.register_tools(mcp, settings)
 
     # Host tasks, step 1 (T-host-task-request-with-human-approval): typed,
     # read-only probes. Registered on both instances: nothing here changes
