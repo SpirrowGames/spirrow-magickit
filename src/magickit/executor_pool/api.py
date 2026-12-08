@@ -23,6 +23,15 @@ Every state transition answers 200 ``{"transitioned": true,
 "turn_request": ...}`` or 409 ``{"transitioned": false}`` -- the same
 shape for every transition, and nothing about the row is disclosed on
 409 (the id may belong to another executor).
+
+The idempotent calls the Conductor retries (unit 4 dependency) answer
+differently, because a retry must be able to learn what its first attempt
+did: create with an ``id`` answers 201 when it wrote the row and 200 with
+the existing row otherwise; ``PUT .../withdrawal`` answers 200 ``{"outcome",
+"turn_request"}`` on every call; ``GET .../{id}`` and ``POST .../ack`` read
+or settle one row. Create and withdrawal refuse an id whose stored target
+differs with 409 ``{"error": "request_id_mismatch"}`` and disclose nothing
+more.
 """
 
 from __future__ import annotations
@@ -39,6 +48,7 @@ from magickit.executor_pool.store import (
     DEFAULT_LIST_LIMIT,
     MAX_LIST_LIMIT,
     MAX_TTL_MINUTES,
+    REQUEST_ID_PATTERN,
     ExecutorPoolStore,
     PoolConflictError,
 )
@@ -49,6 +59,7 @@ _NAME_PATTERN = r"^[A-Za-z0-9_-]+$"
 ExecutorName = Annotated[str, Field(pattern=_NAME_PATTERN)]
 ExecutorPath = Annotated[str, Path(pattern=_NAME_PATTERN)]
 NonEmpty = Annotated[str, Field(min_length=1)]
+RequestIdPath = Annotated[str, Path(pattern=REQUEST_ID_PATTERN)]
 Ttl = Annotated[int, Field(ge=1, le=MAX_TTL_MINUTES, strict=True)]
 State = Literal["queued", "claimed", "done", "rejected", "withdrawn", "lost"]
 
@@ -78,11 +89,18 @@ class ExecutorReport(_Strict):
 
 
 class TurnRequestCreate(_Strict):
+    id: Annotated[str, Field(pattern=REQUEST_ID_PATTERN)] | None = None
     project: NonEmpty
     thread_id: NonEmpty
     executor: ExecutorName
     tag: NonEmpty
     payload: dict[str, Any] = Field(default_factory=dict)
+
+
+class WithdrawalBody(_Strict):
+    project: NonEmpty
+    thread_id: NonEmpty
+    executor: ExecutorName
 
 
 class ClaimBody(_Strict):
@@ -156,10 +174,23 @@ async def list_reports(
 
 @router.post("/turn-requests", status_code=201)
 async def create_turn_request(body: TurnRequestCreate) -> Any:
+    fields = body.model_dump()
+    request_id = fields.pop("id")
     try:
-        return await _get_store().create_turn_request(**body.model_dump())
+        row = await _get_store().create_turn_request(**fields, request_id=request_id)
     except PoolConflictError as exc:
         return _conflict(exc)
+    if not row["created"]:
+        return JSONResponse(status_code=200, content=row)
+    return row
+
+
+@router.get("/turn-requests/{request_id}")
+async def get_turn_request(request_id: str) -> Any:
+    row = await _get_store().get_turn_request(request_id)
+    if row is None:
+        return JSONResponse(status_code=404, content={"error": "not_found"})
+    return row
 
 
 @router.get("/turn-requests")
@@ -224,6 +255,25 @@ async def complete(request_id: str, body: CompleteBody) -> Any:
 @router.post("/turn-requests/{request_id}/withdraw")
 async def withdraw(request_id: str) -> Any:
     return _transitioned(await _get_store().withdraw(request_id))
+
+
+@router.put("/turn-requests/{request_id}/withdrawal")
+async def withdrawal(request_id: RequestIdPath, body: WithdrawalBody) -> Any:
+    try:
+        return await _get_store().withdraw_idempotent(request_id, **body.model_dump())
+    except PoolConflictError as exc:
+        return _conflict(exc)
+
+
+@router.post("/turn-requests/{request_id}/ack")
+async def ack(request_id: str) -> Any:
+    try:
+        row = await _get_store().ack(request_id)
+    except PoolConflictError as exc:
+        return _conflict(exc)
+    if row is None:
+        return JSONResponse(status_code=404, content={"error": "not_found"})
+    return row
 
 
 @router.post("/turn-requests/{request_id}/lost")
