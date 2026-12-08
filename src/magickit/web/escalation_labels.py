@@ -106,6 +106,7 @@ from __future__ import annotations
 
 import functools
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Annotated, Any
 from urllib.parse import quote, urlencode
@@ -118,6 +119,7 @@ from magickit.core.escalation_labels import EscalationLabelStore
 from magickit.mcp.tools import chatroom as chatroom_tools
 from magickit.utils.logging import get_logger
 from magickit.web import decisions as decisions_module
+from magickit.web import identity
 from magickit.web.deps import templates
 
 logger = get_logger(__name__)
@@ -149,6 +151,16 @@ LABEL_DISPLAY: dict[str, str] = {
     LABEL_SHOULD_NOT_ASK: "聞かなくてよかった",
     LABEL_BORDERLINE: "微妙",
     LABEL_CLEARED: "ラベルを取り消す",
+}
+
+#: 人手タスク (``route = operator_work``) のカードの表示 (T-human-work-labels-
+#: and-discretion-precedents 設計 v1 A-1、msg-2312)。ワイヤ値は変えない:
+#: 同じ 3 値を、人手タスクでは「人が要ったか」と読ませるだけ。
+LABEL_DISPLAY_OPERATOR_WORK: dict[str, str] = {
+    **LABEL_DISPLAY,
+    LABEL_SHOULD_ASK: "人が必要だった",
+    LABEL_SHOULD_NOT_ASK: "不要だった",
+    LABEL_BORDERLINE: "微妙",
 }
 
 #: current があるときの ``none`` の表示名。ワイヤ値の意味は §3.6 のとおり
@@ -184,6 +196,29 @@ LEGACY_RULE_TAGS: tuple[tuple[str, str], ...] = (
     ("rule_5", "第 5 条"),
 )
 _TAGS_SHOULD_NOT_ASK_SET: frozenset[str] = frozenset(v for v, _ in TAGS_SHOULD_NOT_ASK)
+
+#: A-2: 「何があれば人が要らなかったか」の閉じた値 (設計 v1 A-2/A-3、msg-2312)。
+#: route とは別の軸。理由タグ (``reason_tags``、Jev と比べる軸) とも別の列
+#: (``cause``) に入れる。表示順。
+CAUSE_CROSS_THREAD_POST = "cross_thread_post"
+CAUSE_THREAD_OPEN = "thread_open"
+CAUSE_READONLY_CHECK = "readonly_check"
+CAUSE_REDECIDED = "redecided"
+CAUSE_MECHANISM_FALSE_POSITIVE = "mechanism_false_positive"
+CAUSE_DISCRETION = "discretion"
+CAUSE_HUMAN_ONLY = "human_only"
+CAUSE_OTHER = "other"
+CAUSES: tuple[tuple[str, str], ...] = (
+    (CAUSE_CROSS_THREAD_POST, "他スレッドへの転送・ID の返信の代行"),
+    (CAUSE_THREAD_OPEN, "起票の代行"),
+    (CAUSE_READONLY_CHECK, "読み取りの確認"),
+    (CAUSE_REDECIDED, "既決の再提示"),
+    (CAUSE_MECHANISM_FALSE_POSITIVE, "仕組みの誤検知"),
+    (CAUSE_DISCRETION, "方針上は裁量でよい"),
+    (CAUSE_HUMAN_ONLY, "本当に人が必要"),
+    (CAUSE_OTHER, "その他（メモ必須）"),
+)
+CAUSE_VALUES: frozenset[str] = frozenset(v for v, _ in CAUSES)
 
 #: 欄の種類 (:func:`_rule_catalog_for` の 1 つ目の値)。
 RULES_CATALOG = "catalog"
@@ -231,6 +266,10 @@ ERR_UNVERIFIABLE = VERIFY_UNVERIFIABLE
 ERR_STORE = "store"
 ERR_INVALID_LABEL = "invalid_label"
 ERR_NOTE_TOO_LONG = "note_too_long"
+#: cause の入力規則 (設計 v1 A-2 の表) に反する。
+ERR_CAUSE_REQUIRED = "cause_required"
+ERR_CAUSE_INVALID = "cause_invalid"
+ERR_CAUSE_NOTE_REQUIRED = "cause_note_required"
 
 #: ``?error=`` に知らないコードが来たときの固定文言。
 ERROR_UNKNOWN_MESSAGE = "不明な理由で保存できませんでした。"
@@ -250,7 +289,10 @@ ROUTE_HUMAN_GATE = "human_gate"
 ROUTE_OTHER = "other"
 ROUTE_UNRECORDED = "unrecorded"
 #: 規則 3: ``parked_lane`` の値をそのまま route にするもの。
-ROUTE_PARKED_LANES: frozenset[str] = frozenset({"merge_wait", "operator_work", "misroute"})
+ROUTE_PARKED_OPERATOR_WORK = "operator_work"
+ROUTE_PARKED_LANES: frozenset[str] = frozenset(
+    {"merge_wait", ROUTE_PARKED_OPERATOR_WORK, "misroute"}
+)
 #: 規則 5: ``stop_reason`` の既知の token → route。
 ROUTE_STOP_REASONS: dict[str, str] = {
     "no_handoff_to_human": "absent_next",
@@ -288,6 +330,16 @@ ERROR_MESSAGES: dict[str, str] = {
     ERR_STORE: "ラベルを保存できませんでした (store の例外)。回答は送信済みです。",
     ERR_INVALID_LABEL: "ラベルの値が不正です。保存していません。",
     ERR_NOTE_TOO_LONG: f"メモは {NOTE_MAX} 文字以内にしてください。保存していません。",
+    ERR_CAUSE_REQUIRED: (
+        "この件は「不要だった理由」が必須です（「不要だった」「微妙」のとき）。"
+        "保存していません。"
+    ),
+    ERR_CAUSE_INVALID: (
+        "ラベルと「不要だった理由」が合っていません（「人が必要だった」は"
+        "「本当に人が必要」だけ、「不要だった」は「本当に人が必要」以外）。"
+        "保存していません。"
+    ),
+    ERR_CAUSE_NOTE_REQUIRED: "理由が「その他」のときはメモが必須です。保存していません。",
 }
 
 
@@ -589,6 +641,8 @@ class LabelInput:
     #: フォームの hidden ``_esc_anchor`` (設計 v2 §2)。明示的な ``NEXT: human``
     #: では使わない (anchor = target に正規化する)。
     anchor: str = ""
+    #: ``_esc_cause`` (設計 v1 A-2)。空 = 未選択。
+    cause: str = ""
 
 
 def label_input_from_form(
@@ -597,6 +651,7 @@ def label_input_from_form(
     note: str | None,
     target: str | None,
     anchor: str | None = None,
+    cause: str | None = None,
 ) -> LabelInput | None:
     """フォームの生値から :class:`LabelInput` を作る。ラベル欄が無ければ ``None``。"""
     if label is None:
@@ -607,7 +662,100 @@ def label_input_from_form(
         note=note or "",
         target=target or "",
         anchor=anchor or "",
+        cause=cause or "",
     )
+
+
+def _cause_required(route: str, operator_work: bool = False) -> bool:
+    """cause を必須にするカード (設計 v1 A-2「必須にする範囲」)。
+
+    人手タスクのカードと fallback 系 = ``next_human`` 以外の経路。
+    ``next_human`` (Jev が判定したカード) では欄は出すが任意。
+
+    人手タスクかどうかは ``operator_work`` (カードの lane、
+    :func:`_is_operator_work_card`) で見る。``HUMAN-TASK:`` の 3 行は
+    ``NEXT: human`` で終わるので、#159 の規則 1 では route が
+    ``next_human`` になる: route だけで見ると、本物の人手タスクのカードが
+    任意の側に落ちる。
+    """
+    return operator_work or route != ROUTE_NEXT_HUMAN
+
+
+def _is_operator_work_card(head_row: dict[str, Any] | None) -> bool:
+    """カードが人手タスク (``ask=operator_work``) か。
+
+    heads 行 (または今の材料) の lane で決める: 規則 1 を飛ばした
+    :func:`_route_from_head` が ``operator_work`` (``protocol_violation`` は
+    lane より強い、板と同じ)。
+    Pinned by ``tests/unit/test_human_work_labels.py::test_human_task_card_with_next_human_is_operator_work``.
+    """
+    return _route_from_head(head_row) == ROUTE_PARKED_OPERATOR_WORK
+
+
+def _lane_row(
+    candidates: dict[str, dict[str, Any]],
+    anchor: str | None,
+    target: str,
+    messages: list[dict[str, Any]] | None,
+    authors: frozenset[str],
+    material: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """カードの lane を読む heads 行。
+
+    anchor の行。無ければ (明示的な ``NEXT: human`` の後に relay が停止を
+    書いて、材料の head が relay の msg のとき) 今の材料の head から遡って
+    同じ target に着く場合だけ、その行を使う。
+    """
+    if anchor and anchor in candidates:
+        return candidates[anchor]
+    head_row = _head_row_from_material(material)
+    if head_row is None or not messages:
+        return None
+    head = str(head_row["head_msg_id"])
+    row = candidates.get(head, head_row)
+    found = _target_for_anchor(messages, head, authors)
+    if found is not None and str(found.get("msg_id") or "") == target:
+        return row
+    return None
+
+
+def _resolve_cause(
+    label: str, cause: str, note: str, route: str, operator_work: bool = False
+) -> tuple[str | None, str | None]:
+    """保存する cause と、規則違反のエラーコード (設計 v1 A-2 の表)。
+
+    戻り値は ``(cause, error)``。``error`` が ``None`` でなければ保存しない。
+
+    - ``cleared``: cause は持たない (``None``)。
+    - 知らない値 → ``cause_invalid``。
+    - ``should_ask``: 未入力なら ``human_only``。``human_only`` 以外は ``cause_invalid``。
+    - ``should_not_ask``: ``human_only`` は ``cause_invalid`` (矛盾)。
+    - ``should_not_ask`` / ``borderline``: :func:`_cause_required` の経路で
+      未入力なら ``cause_required``。任意の経路では未入力 = ``None``。
+    - ``other`` はメモが空なら ``cause_note_required``。
+
+    Pinned by ``tests/unit/test_human_work_labels.py::test_cause_rules_table``.
+    """
+    if label == LABEL_CLEARED:
+        return None, None
+    value = cause.strip()
+    if value and value not in CAUSE_VALUES:
+        return None, ERR_CAUSE_INVALID
+    if label == LABEL_SHOULD_ASK:
+        if not value:
+            return CAUSE_HUMAN_ONLY, None
+        if value != CAUSE_HUMAN_ONLY:
+            return None, ERR_CAUSE_INVALID
+        return value, None
+    if label == LABEL_SHOULD_NOT_ASK and value == CAUSE_HUMAN_ONLY:
+        return None, ERR_CAUSE_INVALID
+    if not value:
+        if _cause_required(route, operator_work):
+            return None, ERR_CAUSE_REQUIRED
+        return None, None
+    if value == CAUSE_OTHER and not note.strip():
+        return None, ERR_CAUSE_NOTE_REQUIRED
+    return value, None
 
 
 def _tags_mismatch(label: str, tags: list[str], allowed_rule_ids: frozenset[str]) -> bool:
@@ -713,13 +861,20 @@ def _current(history_rows: list[dict[str, Any]]) -> dict[str, Any] | None:
     return None if last.get("label") == LABEL_CLEARED else last
 
 
-def _label_write_plan(current: dict[str, Any] | None, submitted: LabelInput) -> bool:
+def _label_write_plan(
+    current: dict[str, Any] | None,
+    submitted: LabelInput,
+    cause: str | None = None,
+) -> bool:
     """書くなら ``True``、no-op なら ``False`` (msg-1401 §3.6)。
 
     1. ``none`` → 書かない
     2. ``cleared`` だが current が無い → 書かない
-    3. current と label・tags・note がすべて同じ → 書かない
+    3. current と label・tags・note・cause がすべて同じ → 書かない
     4. それ以外 → 書く
+
+    ``cause`` は :func:`_resolve_cause` で決めた保存する値 (未入力の
+    ``should_ask`` は ``human_only``)。省けば送られた値で比べる。
     """
     if submitted.label == LABEL_NONE:
         return False
@@ -729,6 +884,8 @@ def _label_write_plan(current: dict[str, Any] | None, submitted: LabelInput) -> 
         current.get("label") == submitted.label
         and list(current.get("reason_tags") or []) == list(submitted.tags)
         and (current.get("note") or "") == submitted.note
+        and (current.get("cause") or None)
+        == (cause if cause is not None else (submitted.cause or None))
     ):
         return False
     return True
@@ -864,6 +1021,24 @@ async def _anchor_candidates(
     return out
 
 
+def _operator_task_for(
+    material: dict[str, Any] | None, lane_row: dict[str, Any] | None
+) -> str | None:
+    """人手タスクのカードの HUMAN-TASK の文面 (A-6)。
+
+    mindwire が送った ``operator_task`` をそのまま返す (magickit は解釈しない)。
+    カードの lane を読んだ行 (:func:`_lane_row`) が今の材料の head のときだけ:
+    別の head の材料の文面を、このカードのものとして見せない。
+    """
+    if not _is_operator_work_card(lane_row) or not isinstance(material, dict):
+        return None
+    head = material.get("head_msg_id")
+    if not head or (lane_row or {}).get("head_msg_id") != head:
+        return None
+    task = material.get("operator_task")
+    return task if isinstance(task, str) and task.strip() else None
+
+
 def _snapshot_from_head_row(head_row: dict[str, Any]) -> dict[str, Any]:
     """heads 行のスナップショット (``material_head``)。過去の anchor 用 (Obj-1-4)。"""
     snap = _empty_snapshot(SNAPSHOT_HEAD)
@@ -944,11 +1119,17 @@ async def _write_label(
     thread_meta: dict[str, Any],
     material: dict[str, Any] | None,
     target_moved: bool,
+    provenance: dict[str, Any] | None = None,
 ) -> LabelOutcome:
     """入力を検査し、計画し、検証し、1 行書く。例外を投げない。
 
     イベントは ``(target, anchor)``。明示的な ``NEXT: human`` は anchor =
     target (送られた anchor は見ない)、fallback は送られた anchor で検証する。
+
+    ``provenance`` は書いた主体と根拠の列 (``actor_*`` / ``basis_*``、設計 v2
+    A-7 改)。呼び出し側 (ダッシュボード / OAuth 版の MCP) が決めて渡す。
+    cause の規則 (:func:`_resolve_cause`) は route が決まってから当てる ∴
+    検証の後。
     """
     if submitted.label not in WIRE_VALUES:
         return LabelOutcome(ok=False, error=ERR_INVALID_LABEL)
@@ -1000,9 +1181,18 @@ async def _write_label(
             project=project, thread_id=thread_id, target=target, error=str(e),
         )
         return LabelOutcome(ok=False, error=ERR_STORE)
-    if not _label_write_plan(_current(history), submitted):
-        return LabelOutcome(ok=True)
     head_row = candidates.get(anchor)
+    route = _route_for_event(found, authors, head_row)
+    operator_work = _is_operator_work_card(
+        _lane_row(candidates, anchor, target, messages, authors, material)
+    )
+    cause, cause_error = _resolve_cause(
+        submitted.label, submitted.cause, submitted.note, route, operator_work
+    )
+    if cause_error is not None:
+        return LabelOutcome(ok=False, error=cause_error)
+    if not _label_write_plan(_current(history), submitted, cause):
+        return LabelOutcome(ok=True)
     fallback = verdict == VERIFY_FOUND_FALLBACK
     if fallback:
         # S-1 の引き継ぎ → 今の材料の head が anchor なら fresh → それ以外は
@@ -1039,12 +1229,14 @@ async def _write_label(
         "target_moved": target_moved,
         **snapshot,
         "anchor_msg_id": anchor,
-        "route_at_save": _route_for_event(found, authors, head_row),
+        "route_at_save": route,
         "route_detail": {
             "stop_reason": (head_row or {}).get("stop_reason"),
             "anchor_author": anchor_author or None,
         },
         "heads_revision": (head_row or {}).get("revision"),
+        "cause": cause,
+        **(provenance or {}),
     }
     try:
         stored = await store.append(row)
@@ -1055,6 +1247,183 @@ async def _write_label(
         )
         return LabelOutcome(ok=False, error=ERR_STORE)
     return LabelOutcome(ok=True, wrote=True, row=stored)
+
+
+# ---------------------------------------------------------------------------
+# 書いた主体 (設計 v2 A-7 改、msg-2314)
+# ---------------------------------------------------------------------------
+
+#: ``actor_via`` の値。
+ACTOR_VIA_DASHBOARD = "dashboard_tailnet"
+ACTOR_VIA_MCP_OAUTH = "mcp_oauth"
+
+
+def dashboard_provenance(request: Request) -> dict[str, Any]:
+    """ダッシュボードから書いた行の主体列。
+
+    ``actor_email`` は tailscale のログイン名 (proxy が付けたヘッダ)。無ければ
+    NULL のまま保存する: ダッシュボードの書き込みはこれまでどおり受ける
+    (この欄は記録で、扉ではない)。
+    """
+    return {
+        "actor_via": ACTOR_VIA_DASHBOARD,
+        "actor_email": identity.tailnet_login(request),
+    }
+
+
+# ---------------------------------------------------------------------------
+# OAuth 版の MCP から書く入口 (設計 v1 A-7 + v2 A-7 改 / B-3 改、msg-2314)
+# ---------------------------------------------------------------------------
+
+#: 根拠の引用の長さ (字数、NFC と空白の正規化の後)。
+BASIS_QUOTE_MAX = 200
+
+#: OAuth 書き込みが拒否されたときの ``error_type``。
+ERR_ACTOR_UNVERIFIED = "actor_unverified"
+ERR_BASIS_MISSING = "basis_missing"
+ERR_BASIS_REJECTED = "basis_rejected"
+ERR_BASIS_UNVERIFIABLE = "basis_unverifiable"
+ERR_BASIS_QUOTE_MISMATCH = "basis_quote_mismatch"
+
+_WS_RE = re.compile(r"\s+")
+
+
+def _normalize_quote(text: str) -> str:
+    """引用の照合用の正規化: NFC、空白の連なりを 1 つに、前後を除く。"""
+    return _WS_RE.sub(" ", unicodedata.normalize("NFC", text)).strip()
+
+
+def oauth_actor(claims: dict[str, Any] | None, client_id: str | None) -> dict[str, Any] | None:
+    """検証済みの OAuth token から主体列を作る。``sub`` が無ければ ``None``。
+
+    ``None`` は書き込みの拒否 (``actor_unverified``) に使う。固定の名前
+    (``oauth-connector`` など) で埋めない: 複数の主体を区別できなくなる
+    (Obj-1-4)。
+    Pinned by ``tests/unit/test_human_work_labels.py::test_oauth_write_refused_without_sub``.
+    """
+    claims = claims or {}
+    sub = claims.get("sub")
+    if not isinstance(sub, str) or not sub.strip():
+        return None
+    email = claims.get("email")
+    return {
+        "actor_via": ACTOR_VIA_MCP_OAUTH,
+        "actor_sub": sub.strip(),
+        "actor_email": email if isinstance(email, str) and email else None,
+        "actor_client_id": client_id or None,
+    }
+
+
+async def verify_basis(
+    basis_project: str, basis_thread_id: str, basis_msg_id: str, basis_quote: str
+) -> str | None:
+    """裁定 5 の根拠を機械で確かめる範囲 (設計 v2 B-3 改)。``None`` = 通った。
+
+    - 4 つとも必須、引用は正規化後に 1〜:data:`BASIS_QUOTE_MAX` 字 → ``basis_missing``
+    - そのスレッドを読めない、または msg が取得範囲の外かもしれない →
+      ``basis_unverifiable`` (確かめられないので拒否、fail-closed)
+    - そのスレッドに msg が無い → ``basis_rejected``
+    - 引用が msg の本文に部分文字列として無い → ``basis_quote_mismatch``
+
+    本文は引用の照合にだけ使う。中身を解釈しない。引用が Takahito の言葉
+    かどうかは機械では確かめず、書いた主体の申告として ``basis_declared``
+    と一緒に残す。
+    Pinned by ``tests/unit/test_human_work_labels.py::test_oauth_basis_refusals``.
+    """
+    quote_n = _normalize_quote(basis_quote or "")
+    if (
+        not basis_project.strip()
+        or not basis_thread_id.strip()
+        or not basis_msg_id.strip()
+        or not quote_n
+        or len(quote_n) > BASIS_QUOTE_MAX
+    ):
+        return ERR_BASIS_MISSING
+    messages, meta = await _fetch_thread(basis_project, basis_thread_id)
+    if messages is None:
+        return ERR_BASIS_UNVERIFIABLE
+    idx = _index_of(messages, basis_msg_id)
+    if idx is None:
+        msg_count = meta.get("msg_count")
+        truncated = (
+            isinstance(msg_count, int)
+            and not isinstance(msg_count, bool)
+            and msg_count > len(messages)
+        )
+        return ERR_BASIS_UNVERIFIABLE if truncated else ERR_BASIS_REJECTED
+    content = str(messages[idx].get("content") or "")
+    if quote_n not in _normalize_quote(content):
+        return ERR_BASIS_QUOTE_MISMATCH
+    return None
+
+
+async def oauth_label_write(
+    *,
+    actor: dict[str, Any] | None,
+    project: str,
+    thread_id: str,
+    target_msg_id: str,
+    label: str,
+    anchor_msg_id: str = "",
+    cause: str = "",
+    note: str = "",
+    tags: list[str] | None = None,
+    basis_project: str = "",
+    basis_thread_id: str = "",
+    basis_msg_id: str = "",
+    basis_quote: str = "",
+) -> dict[str, Any]:
+    """``escalation_label_write`` の本体。検査は web と同じ :func:`_write_label`。
+
+    順序: 主体 → 根拠 → ラベル。どこで落ちても何も書かない。
+    """
+    if actor is None:
+        return {
+            "ok": False,
+            "error_type": ERR_ACTOR_UNVERIFIED,
+            "message": "OAuth の主体 (sub) を確認できないため、書き込みを拒否しました。",
+        }
+    basis_error = await verify_basis(basis_project, basis_thread_id, basis_msg_id, basis_quote)
+    if basis_error is not None:
+        return {
+            "ok": False,
+            "error_type": basis_error,
+            "message": "根拠の msg と引用を確認できないため、書き込みを拒否しました。",
+        }
+    submitted = LabelInput(
+        label=label,
+        tags=[t for t in (tags or []) if t],
+        note=note or "",
+        target=target_msg_id,
+        anchor=anchor_msg_id or "",
+        cause=cause or "",
+    )
+    messages, thread_meta = await _fetch_thread(project, thread_id)
+    material, _ok = await decisions_module._load_material(project, thread_id)
+    outcome = await _write_label(
+        project=project,
+        thread_id=thread_id,
+        submitted=submitted,
+        messages=messages,
+        thread_meta=thread_meta,
+        material=material,
+        target_moved=False,
+        provenance={
+            **actor,
+            "basis_project": basis_project,
+            "basis_thread_id": basis_thread_id,
+            "basis_msg_id": basis_msg_id,
+            "basis_quote": _normalize_quote(basis_quote),
+            "basis_declared": True,
+        },
+    )
+    if not outcome.ok:
+        return {
+            "ok": False,
+            "error_type": outcome.error,
+            "message": ERROR_MESSAGES.get(outcome.error or "", ERROR_UNKNOWN_MESSAGE),
+        }
+    return {"ok": True, "wrote": outcome.wrote, "row": outcome.row}
 
 
 # ---------------------------------------------------------------------------
@@ -1073,6 +1442,7 @@ class PreparedLabel:
     thread_meta: dict[str, Any]
     material: dict[str, Any] | None
     target_moved: bool
+    provenance: dict[str, Any] | None = None
 
 
 def _submitted_event_key(
@@ -1111,7 +1481,10 @@ def _event_moved(
 
 
 async def prepare_decision_label(
-    project: str, thread_id: str, submitted: LabelInput | None
+    project: str,
+    thread_id: str,
+    submitted: LabelInput | None,
+    provenance: dict[str, Any] | None = None,
 ) -> PreparedLabel | None:
     """回答 POST の**前**に thread と material を取り直す (msg-1407 §3.2'')。
 
@@ -1147,6 +1520,7 @@ async def prepare_decision_label(
         thread_meta=thread_meta,
         material=material,
         target_moved=target_moved,
+        provenance=provenance,
     )
 
 
@@ -1163,6 +1537,7 @@ async def commit_decision_label(prepared: PreparedLabel | None) -> LabelOutcome:
             thread_meta=prepared.thread_meta,
             material=prepared.material,
             target_moved=prepared.target_moved,
+            provenance=prepared.provenance,
         )
     except Exception as e:  # noqa: BLE001 - 回答は成立済み。ラベルだけ失敗扱い
         logger.warning(
@@ -1205,6 +1580,8 @@ def label_page_url(
         params.extend(("tags", t) for t in submitted.tags)
         if submitted.note:
             params.append(("note", submitted.note))
+        if submitted.cause:
+            params.append(("cause", submitted.cause))
     if hint:
         params.append((decisions_module.POSTED_HINT_PARAM, hint))
     return f"{base}?{urlencode(params)}" if params else base
@@ -1225,8 +1602,17 @@ def _field_context(
     rules: list[dict[str, str]] | None = None,
     anchor_msg_id: str | None = None,
     fallback: bool = False,
+    route: str = ROUTE_NEXT_HUMAN,
+    operator_work: bool = False,
+    operator_task: str | None = None,
 ) -> dict[str, Any]:
     """``partials/escalation_label_fields.html`` に渡す dict。
+
+    ``operator_work`` (人手タスクのカード、:func:`_is_operator_work_card`)
+    のときはラベルの表示を :data:`LABEL_DISPLAY_OPERATOR_WORK` にし、
+    ``operator_task`` (HUMAN-TASK の文面、A-6) を出す。cause の欄はどの
+    カードにも出し、:func:`_cause_required` のカードでは必須と書く
+    (設計 v1 A-2/A-3)。
 
     ``anchor_msg_id`` は hidden ``_esc_anchor`` で送る (設計 v2 §2)。
     ``fallback`` のときは「NEXT: human で上げた msg ではない」注記を出す。
@@ -1242,12 +1628,16 @@ def _field_context(
         selected = submitted.label if submitted.label in WIRE_VALUES else LABEL_NONE
         tags = list(submitted.tags)
         note = submitted.note
+        cause = submitted.cause
     elif current is not None:
         selected = str(current.get("label") or LABEL_NONE)
         tags = list(current.get("reason_tags") or [])
         note = str(current.get("note") or "")
+        cause = str(current.get("cause") or "")
     else:
-        selected, tags, note = LABEL_NONE, [], ""
+        selected, tags, note, cause = LABEL_NONE, [], "", ""
+    display = LABEL_DISPLAY_OPERATOR_WORK if operator_work else LABEL_DISPLAY
+    required = _cause_required(route, operator_work)
     show_cleared = current is not None
     if selected == LABEL_CLEARED and not show_cleared:
         selected = LABEL_NONE
@@ -1267,8 +1657,19 @@ def _field_context(
         "none_value": LABEL_NONE,
         "none_text": LABEL_NONE_KEEP_DISPLAY if show_cleared else LABEL_DISPLAY[LABEL_NONE],
         "cleared_value": LABEL_CLEARED,
-        "labels": [(v, LABEL_DISPLAY[v]) for v in LABEL_VALUES],
-        "display": LABEL_DISPLAY,
+        "labels": [(v, display[v]) for v in LABEL_VALUES],
+        "display": display,
+        "operator_work": operator_work,
+        "operator_task": operator_task or None,
+        "causes": list(CAUSES),
+        "selected_cause": cause if cause in CAUSE_VALUES else "",
+        "cause_required": required,
+        "cause_heading": (
+            f"不要だった理由（「{display[LABEL_SHOULD_NOT_ASK]}」"
+            f"「{display[LABEL_BORDERLINE]}」のとき必須）"
+            if required
+            else "不要だった理由（任意）"
+        ),
         "show_cleared": show_cleared,
         "selected_label": selected,
         "tags_should_not_ask": list(TAGS_SHOULD_NOT_ASK),
@@ -1317,6 +1718,12 @@ async def build_judgement_label_fields(
     if submitted is not None and submitted.target != target_id:
         submitted = None
     rule_kind, rules = await _rule_catalog_for(material)
+    authors = _label_authors()
+    head_row = _head_row_from_material(material) if event.fallback else None
+    route = _route_for_event(target, authors, head_row)
+    lane_row = _lane_row(
+        {}, None, target_id, messages, authors, material
+    )
     return _field_context(
         target_msg_id=target_id,
         escalated_by=_msg_author(target),
@@ -1326,6 +1733,9 @@ async def build_judgement_label_fields(
         rules=rules,
         anchor_msg_id=event.anchor_msg_id,
         fallback=event.fallback,
+        route=route,
+        operator_work=_is_operator_work_card(lane_row),
+        operator_task=_operator_task_for(material, lane_row),
     )
 
 
@@ -1460,6 +1870,8 @@ async def _render_label_page(
         ctx["verdict"] = VERIFY_REJECTED
     elif verdict in (VERIFY_FOUND, VERIFY_FOUND_FALLBACK) and found is not None:
         rule_kind, rules = await _rule_catalog_for(material)
+        route = _route_for_event(found, authors, candidates.get(norm_anchor or ""))
+        lane_row = _lane_row(candidates, norm_anchor, target, messages, authors, material)
         ctx["fields"] = _field_context(
             target_msg_id=target,
             escalated_by=_msg_author(found),
@@ -1469,6 +1881,9 @@ async def _render_label_page(
             rules=rules,
             anchor_msg_id=norm_anchor,
             fallback=verdict == VERIFY_FOUND_FALLBACK,
+            route=route,
+            operator_work=_is_operator_work_card(lane_row),
+            operator_task=_operator_task_for(material, lane_row),
         )
     return templates.TemplateResponse(
         request, "escalation_label.html", ctx,
@@ -1491,12 +1906,13 @@ async def label_page(
     note: str | None = None,
     saved: str | None = None,
     anchor: str | None = None,
+    cause: str | None = None,
 ) -> Response:
     """ラベル画面 (GET)。判断ページから書けずに来たときは ``error`` と入力を戻す。"""
     submitted = (
         LabelInput(
             label=label, tags=list(tags or []), note=note or "", target=msg or "",
-            anchor=anchor or "",
+            anchor=anchor or "", cause=cause or "",
         )
         if label is not None
         else None
@@ -1526,6 +1942,7 @@ async def label_page_post(
     esc_note: Annotated[str | None, Form(alias="_esc_note")] = None,
     esc_target: Annotated[str | None, Form(alias="_esc_target")] = None,
     esc_anchor: Annotated[str | None, Form(alias="_esc_anchor")] = None,
+    esc_cause: Annotated[str | None, Form(alias="_esc_cause")] = None,
 ) -> Response:
     """ラベル画面 (POST)。書けた / no-op なら自画面へ 303、書けなければ 400 で再描画。"""
     submitted = LabelInput(
@@ -1534,6 +1951,7 @@ async def label_page_post(
         note=esc_note or "",
         target=esc_target or "",
         anchor=esc_anchor or "",
+        cause=esc_cause or "",
     )
     messages, thread_meta = await _fetch_thread(project, thread_id)
     material, _ok = await decisions_module._load_material(project, thread_id)
@@ -1545,6 +1963,7 @@ async def label_page_post(
         thread_meta=thread_meta,
         material=material,
         target_moved=False,
+        provenance=dashboard_provenance(request),
     )
     if outcome.ok:
         location = label_page_url(

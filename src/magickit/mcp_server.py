@@ -19,6 +19,7 @@ from magickit.mcp.tools import (
     deploy,
     document,
     document_maintenance,
+    escalation_label,
     execution,
     executor,
     generation,
@@ -166,6 +167,11 @@ rather than calling individual services separately.""",
     # -- is registered only where the caller had to authenticate. On the
     # tailnet instance the approval tool simply does not exist.
     deploy.register_tools(mcp, settings, allow_approval=not auth_disabled())
+
+    # T-human-work-labels-and-discretion-precedents A-7: writing a label is
+    # registered only where the caller authenticated (same split as
+    # deploy_approve). The loop instance has no such tool.
+    escalation_label.register_tools(mcp, settings, allow_write=not auth_disabled())
 
     # Host tasks, step 1 (T-host-task-request-with-human-approval): typed,
     # read-only probes. Registered on both instances: nothing here changes

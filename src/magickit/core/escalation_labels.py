@@ -59,6 +59,18 @@ _COLUMNS = (
     "route_at_save",
     "route_detail",
     "heads_revision",
+    # T-human-work-labels-and-discretion-precedents 設計 v1〜v3 (msg-2312 /
+    # msg-2314 / msg-2316、go msg-2317)。A-2/A-3 の cause と、A-7 の主体と根拠。
+    "cause",
+    "actor_via",
+    "actor_sub",
+    "actor_email",
+    "actor_client_id",
+    "basis_project",
+    "basis_thread_id",
+    "basis_msg_id",
+    "basis_quote",
+    "basis_declared",
 )
 #: 後から足した列 (guarded ADD COLUMN、``decision_materials`` と同じ作法)。
 #: 名前は literal なので f-string の ALTER は安全。既存の行は NULL で読まれる:
@@ -69,6 +81,20 @@ _LATE_COLUMNS = (
     ("route_at_save", "TEXT"),
     ("route_detail", "TEXT"),
     ("heads_revision", "INTEGER"),
+    # cause NULL = 記録なし (この列より前の行、任意だった ``next_human`` の行、
+    # ``cleared`` の行)。集計はこれを「原因不明」として読む (設計 v3)。
+    ("cause", "TEXT"),
+    # 書いた主体 (設計 v2 A-7 改)。NULL = この列より前の行 (遡って埋めない)。
+    ("actor_via", "TEXT"),
+    ("actor_sub", "TEXT"),
+    ("actor_email", "TEXT"),
+    ("actor_client_id", "TEXT"),
+    # 裁定 5 の根拠 (設計 v2 B-3 改)。OAuth 版の MCP から書いた行だけが持つ。
+    ("basis_project", "TEXT"),
+    ("basis_thread_id", "TEXT"),
+    ("basis_msg_id", "TEXT"),
+    ("basis_quote", "TEXT"),
+    ("basis_declared", "INTEGER"),
 )
 #: ラベルのイベントの key。``anchor_msg_id`` が NULL の行 (この列より前の行) は
 #: anchor = target として読む (設計 v3 Obj-2-1: 明示的な ``NEXT: human`` の
@@ -89,6 +115,8 @@ def _row_to_dict(row: aiosqlite.Row) -> dict[str, Any]:
     out["reason_tags"] = json.loads(raw) if raw else []
     out["tags_mismatch"] = bool(out["tags_mismatch"])
     out["target_moved"] = bool(out["target_moved"])
+    if out.get("basis_declared") is not None:
+        out["basis_declared"] = bool(out["basis_declared"])
     detail = out.get("route_detail")
     out["route_detail"] = json.loads(detail) if detail else None
     return out
@@ -149,6 +177,8 @@ class EscalationLabelStore:
         values["reason_tags_json"] = json.dumps(list(tags), ensure_ascii=False)
         values["tags_mismatch"] = int(bool(values.get("tags_mismatch")))
         values["target_moved"] = int(bool(values.get("target_moved")))
+        if values.get("basis_declared") is not None:
+            values["basis_declared"] = int(bool(values["basis_declared"]))
         values["labeled_at"] = _now_iso()
         detail = values.get("route_detail")
         values["route_detail"] = (
