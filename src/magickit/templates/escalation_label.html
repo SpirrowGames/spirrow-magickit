@@ -59,6 +59,15 @@
       {% endwith %}
       <button type="submit" class="label-submit">保存</button>
     </form>
+  {% elif anchor_choices %}
+    <div class="label-note" role="status">
+      <code>{{ target_msg_id }}</code> から人に落ちた停止が複数あります. どの停止に付けるか選んでください:
+      <ul>
+        {% for anchor_id, url in anchor_choices %}
+          <li><a href="{{ url }}">停止 <code>{{ anchor_id }}</code></a></li>
+        {% endfor %}
+      </ul>
+    </div>
   {% elif verdict == "unverifiable" %}
     <div class="label-note" role="status">
       対象 <code>{{ target_msg_id }}</code> をスレッドの取得範囲内で確認できませんでした.
@@ -66,7 +75,7 @@
     </div>
   {% elif target_msg_id %}
     <div class="label-note" role="status">
-      <code>{{ target_msg_id }}</code> はラベルの対象 (3 役が human に上げた msg) ではありません.
+      <code>{{ target_msg_id }}</code> はラベルの対象 (3 役が human に上げた msg、または人に落ちた停止の原因になった 3 役の msg) ではありません.
     </div>
   {% else %}
     <div class="label-note" role="status">

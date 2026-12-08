@@ -88,6 +88,49 @@ def _bool_or_none(value: Any) -> bool | None:
     return None if value is None else bool(value)
 
 
+#: ``decision_material_heads`` で head ごとに追う値。この並びで比較・書き込みする。
+HEAD_TRACKED_COLUMNS = (
+    "stop_reason",
+    "parked_lane",
+    "protocol_violation",
+    "jev_p",
+    "jev_rule",
+    "jev_model_version",
+    "rules_hash",
+)
+
+
+def _head_values(
+    *,
+    stop_reason: str | None,
+    parked_lane: str | None,
+    protocol_violation: bool | None,
+    jev: dict[str, Any] | None,
+    rules_hash: str | None,
+) -> dict[str, Any]:
+    """PUT の値 → heads 行の値。Jev は ``should_ask_human`` / ``rule`` /
+    ``model_version`` を型が合うときだけ取る (ラベルのスナップショットと同じ読み方)。
+    """
+    jev_p = jev_rule = jev_model_version = None
+    if isinstance(jev, dict):
+        p = jev.get("should_ask_human")
+        if isinstance(p, (int, float)) and not isinstance(p, bool):
+            jev_p = float(p)
+        if isinstance(jev.get("rule"), str):
+            jev_rule = jev["rule"]
+        if isinstance(jev.get("model_version"), str):
+            jev_model_version = jev["model_version"]
+    return {
+        "stop_reason": stop_reason,
+        "parked_lane": parked_lane,
+        "protocol_violation": None if protocol_violation is None else int(protocol_violation),
+        "jev_p": jev_p,
+        "jev_rule": jev_rule,
+        "jev_model_version": jev_model_version,
+        "rules_hash": rules_hash,
+    }
+
+
 class DecisionMaterialStore:
     """判断材料の SQLite storage (UPSERT).
 
@@ -174,6 +217,32 @@ class DecisionMaterialStore:
                 rules_hash    TEXT PRIMARY KEY,
                 rules_json    TEXT NOT NULL,
                 first_seen_at TEXT NOT NULL
+            )
+        """)
+        # 材料の head ごとの停止情報と Jev のスナップショット
+        # (T-fallback-cards-get-label-form-and-route 設計 v3 §1)。
+        # ``decision_materials`` は UPSERT で過去の head を失うので、過去の
+        # fallback カードに後からラベルを付けるときの根拠と、経路の集計の
+        # 根拠をここに残す。行は head ごとに 1 つ。同じ head への再 PUT は
+        # 値を最新で上書きし、値が変わったら ``revision`` を +1 して
+        # ``changed=1`` にする (Obj-1-3: 初回の欠けた値で確定させない)。
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS decision_material_heads (
+                project            TEXT NOT NULL,
+                thread_id          TEXT NOT NULL,
+                head_msg_id        TEXT NOT NULL,
+                stop_reason        TEXT,
+                parked_lane        TEXT,
+                protocol_violation INTEGER,
+                jev_p              REAL,
+                jev_rule           TEXT,
+                jev_model_version  TEXT,
+                rules_hash         TEXT,
+                first_seen_at      TEXT NOT NULL,
+                last_put_at        TEXT NOT NULL,
+                revision           INTEGER NOT NULL DEFAULT 1,
+                changed            INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (project, thread_id, head_msg_id)
             )
         """)
         # No index on (project, thread_id) beyond UNIQUE -- SQLite creates an
@@ -264,6 +333,21 @@ class DecisionMaterialStore:
                     await conn.rollback()
                     raise RuleCatalogConflict(str(rules_hash))
 
+            await self._record_head(
+                conn,
+                project=project,
+                thread_id=thread_id,
+                head_msg_id=head_msg_id,
+                values=_head_values(
+                    stop_reason=stop_reason,
+                    parked_lane=parked_lane,
+                    protocol_violation=protocol_violation,
+                    jev=jev,
+                    rules_hash=rules_hash,
+                ),
+                now=stored_at,
+            )
+
             await conn.execute(
                 """
                 INSERT OR REPLACE INTO decision_materials (
@@ -304,6 +388,102 @@ class DecisionMaterialStore:
             replaced=replaced,
         )
         return {"stored": True, "replaced": replaced}
+
+    async def _record_head(
+        self,
+        conn: aiosqlite.Connection,
+        *,
+        project: str,
+        thread_id: str,
+        head_msg_id: str,
+        values: dict[str, Any],
+        now: str,
+    ) -> None:
+        """``decision_material_heads`` の 1 行を書く (呼び出し側のトランザクション内)。
+
+        - 行が無い: ``revision=1`` / ``changed=0`` で入れる。
+        - 行がある: :data:`HEAD_TRACKED_COLUMNS` を最新の PUT の値で上書きし、
+          どれかが変わっていれば ``revision`` を +1、``changed=1``。変わって
+          いなければ ``last_put_at`` だけを進める。
+
+        commit しない: ``put_material`` の rollback (``RuleCatalogConflict``)
+        と運命を共にする。Pinned by ``tests/unit/test_decision_material_heads.py::
+        test_conflict_rollback_leaves_no_head_row`` and ``::
+        test_same_head_reput_fills_missing_stop_info``.
+        """
+        cols = ", ".join(HEAD_TRACKED_COLUMNS)
+        cursor = await conn.execute(
+            f"SELECT {cols}, revision FROM decision_material_heads "
+            "WHERE project = ? AND thread_id = ? AND head_msg_id = ?",
+            (project, thread_id, head_msg_id),
+        )
+        prior = await cursor.fetchone()
+        new = tuple(values[c] for c in HEAD_TRACKED_COLUMNS)
+        if prior is None:
+            await conn.execute(
+                f"INSERT INTO decision_material_heads "
+                f"(project, thread_id, head_msg_id, {cols}, first_seen_at, "
+                f"last_put_at, revision, changed) VALUES "
+                f"(?, ?, ?, {', '.join('?' for _ in HEAD_TRACKED_COLUMNS)}, ?, ?, 1, 0)",
+                (project, thread_id, head_msg_id, *new, now, now),
+            )
+            return
+        if tuple(prior[: len(HEAD_TRACKED_COLUMNS)]) == new:
+            await conn.execute(
+                "UPDATE decision_material_heads SET last_put_at = ? "
+                "WHERE project = ? AND thread_id = ? AND head_msg_id = ?",
+                (now, project, thread_id, head_msg_id),
+            )
+            return
+        sets = ", ".join(f"{c} = ?" for c in HEAD_TRACKED_COLUMNS)
+        await conn.execute(
+            f"UPDATE decision_material_heads SET {sets}, last_put_at = ?, "
+            "revision = revision + 1, changed = 1 "
+            "WHERE project = ? AND thread_id = ? AND head_msg_id = ?",
+            (*new, now, project, thread_id, head_msg_id),
+        )
+
+    async def get_head(
+        self, *, project: str, thread_id: str, head_msg_id: str
+    ) -> dict[str, Any] | None:
+        """``decision_material_heads`` の 1 行。無ければ ``None``。"""
+        rows = await self._select_heads(
+            "project = ? AND thread_id = ? AND head_msg_id = ?",
+            (project, thread_id, head_msg_id),
+        )
+        return rows[0] if rows else None
+
+    async def list_heads(self, *, project: str, thread_id: str) -> list[dict[str, Any]]:
+        """そのスレッドの heads 行すべて (``first_seen_at`` 昇順)。"""
+        return await self._select_heads(
+            "project = ? AND thread_id = ?", (project, thread_id)
+        )
+
+    async def list_all_heads(self, *, project: str | None = None) -> list[dict[str, Any]]:
+        """集計用: heads 行すべて (project で絞れる)。"""
+        if project:
+            return await self._select_heads("project = ?", (project,))
+        return await self._select_heads("1 = 1", ())
+
+    async def _select_heads(self, where: str, params: tuple[Any, ...]) -> list[dict[str, Any]]:
+        async with aiosqlite.connect(self.db_path) as conn:
+            conn.row_factory = aiosqlite.Row
+            await self._create_tables(conn)
+            cursor = await conn.execute(
+                "SELECT project, thread_id, head_msg_id, "
+                f"{', '.join(HEAD_TRACKED_COLUMNS)}, first_seen_at, last_put_at, "
+                f"revision, changed FROM decision_material_heads WHERE {where} "
+                "ORDER BY first_seen_at ASC, head_msg_id ASC",
+                params,
+            )
+            rows = await cursor.fetchall()
+        out = []
+        for row in rows:
+            d = dict(row)
+            d["protocol_violation"] = _bool_or_none(d["protocol_violation"])
+            d["changed"] = bool(d["changed"])
+            out.append(d)
+        return out
 
     async def get_material(
         self, *, project: str, thread_id: str
@@ -420,4 +600,9 @@ class DecisionMaterialStore:
         return materials
 
 
-__all__ = ["DecisionMaterialStore", "RuleCatalogConflict", "canonical_rules_json"]
+__all__ = [
+    "HEAD_TRACKED_COLUMNS",
+    "DecisionMaterialStore",
+    "RuleCatalogConflict",
+    "canonical_rules_json",
+]
