@@ -156,6 +156,29 @@ class Settings(BaseSettings):
                 )
         return value
 
+    # Authors whose chatroom writes must carry both ``role`` and
+    # ``embodiment`` (spirrow-magickit T-reject-fermi-posts-without-role-
+    # embodiment D1; design spirrow-mindwire T-fermi-declares-role).
+    # Matched against the caller's ``author`` after strip + casefold on both
+    # sides; no identity lookup is involved. YAML key:
+    # ``role_embodiment_required_authors``.
+    role_embodiment_required_authors: list[str] = Field(
+        default_factory=lambda: ["Fermi"]
+    )
+
+    @field_validator("role_embodiment_required_authors")
+    @classmethod
+    def _required_authors_not_blank(cls, value: list[str]) -> list[str]:
+        # A blank entry would match a blank author and nothing else, which is
+        # never what the operator meant: refuse it at load time.
+        for name in value:
+            if not name.strip():
+                raise ValueError(
+                    "role_embodiment_required_authors has a blank entry; "
+                    "it would never match a real author."
+                )
+        return value
+
     @field_validator("settled_close_grace_seconds", mode="before")
     @classmethod
     def _grace_is_not_a_bool(cls, value: Any) -> Any:
@@ -713,6 +736,14 @@ class Settings(BaseSettings):
                 flat_config["settled_close_closers"] = [] if raw is None else raw
             if "grace_seconds" in settled_close:
                 flat_config["settled_close_grace_seconds"] = settled_close.get("grace_seconds")
+
+        # role / embodiment required authors. Copied only when present, so an
+        # absent key keeps the ["Fermi"] default. Not wrapped in ``list(...)``:
+        # a scalar must reach Pydantic and be refused there rather than split
+        # into characters (same trap as settled_close.closers above).
+        if "role_embodiment_required_authors" in yaml_config:
+            raw = yaml_config.get("role_embodiment_required_authors")
+            flat_config["role_embodiment_required_authors"] = [] if raw is None else raw
 
         # 判断ページ。`is not None` で見るのは deploy.approver_logins と同じ理由
         # ——— 「書いていない」と「空リストを明示した」を区別する。空を明示したら
