@@ -279,6 +279,12 @@ async def open_thread(
     (``OwnerUnknownError`` / ``OwnerValidationUnavailableError``), so the
     browser is not a way around it.
     """
+    declared_error = chatroom_tools._check_role_embodiment_declared(
+        author=owner, role=role, embodiment=embodiment
+    )
+    if declared_error is not None:
+        return _error_flash(declared_error, status_code=400)
+
     owner_error = await chatroom_tools._check_owner_exists(owner)
     if owner_error is not None:
         return _error_flash(owner_error)
@@ -463,6 +469,18 @@ async def post_message(
     #   1. 合成 (spec §3.3)
     #   2. D-30 の NEXT: 追記 (spec §3.5)
     #   3. エラー時に再描画するための入力保存 (spec §3.6 D-31)
+    #
+    # T-reject-fermi-posts-without-role-embodiment D2: the declaration check
+    # is pure and touches only author / role / embodiment, which nothing in
+    # the opt-in branch rewrites, so it runs first -- before the branch's
+    # material read and every gate. The decision page always posts as
+    # ``human`` (hidden field), so it is never refused here.
+    declared_error = chatroom_tools._check_role_embodiment_declared(
+        author=author, role=role, embodiment=embodiment
+    )
+    if declared_error is not None:
+        return _error_flash(declared_error, status_code=400)
+
     is_decision_post = decision_form == "1"
     # D-31 の入力保持用 (選択肢の value を再描画に残す)。判断ページ由来のとき
     # だけ意味を持つ ∴ 変数の初期化も opt-in 分岐の内側に閉じる (msg-103 §3:
@@ -783,6 +801,12 @@ async def close_thread(
     which fails closed on an identity-lookup outage by design -- there is
     deliberately no escape hatch, so no fallback is attempted here.
     """
+    declared_error = chatroom_tools._check_role_embodiment_declared(
+        author=author, role=role, embodiment=embodiment
+    )
+    if declared_error is not None:
+        return _error_flash(declared_error, status_code=400)
+
     if _embodiment_missing(msg_type="decide", author=author, embodiment=embodiment):
         return _error_flash(
             chatroom_tools._embodiment_required_error(msg_kind="decide")

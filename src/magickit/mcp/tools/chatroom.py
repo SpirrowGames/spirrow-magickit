@@ -1848,6 +1848,78 @@ async def _check_close_permitted(*, author: str, role: str) -> _RoleDecision:
     return decision
 
 
+# D3 of spirrow-magickit T-reject-fermi-posts-without-role-embodiment, verbatim.
+# The one copy: the MCP tools and the browser write routes both return it
+# through ``_check_role_embodiment_declared``.
+_ROLE_EMBODIMENT_REQUIRED_MESSAGE = (
+    "Fermi の投稿には `role` と `embodiment` の明示が必要です"
+    "（spirrow-mindwire T-fermi-declares-role）。"
+    "`role` は投稿の内容で選びます。照合・計測・報告は `reviewer`、"
+    "起票・提案・依頼は `proposer` です。`human` は使いません。"
+    "`embodiment` は Claude Code なら `terminal_coding_agent`、"
+    "claude.ai なら `web_ai_chat` です。"
+    "規則の全文は、Claude Code では `~/.claude/CLAUDE.md` の"
+    "「Fermi: the `role` on chatroom posts」、"
+    "claude.ai ではユーザー設定の同じ節にあります。"
+    "この投稿は保存されていません。値を付けて送り直してください。"
+)
+
+
+def _declared(value: object) -> bool:
+    """Whether a role / embodiment argument carries a value.
+
+    ``None``, a non-string, ``""`` and whitespace-only all count as missing;
+    ``strip()`` is only reached on a ``str`` (Einstein msg-2268 Obj-1-1).
+    """
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _role_embodiment_required_authors() -> list[str]:
+    if _settings is not None:
+        return list(_settings.role_embodiment_required_authors)
+    # Unconfigured module (only tests reach this): fall back to the field's
+    # own default rather than to "nobody", so the check cannot fail open.
+    return list(Settings().role_embodiment_required_authors)
+
+
+def _check_role_embodiment_declared(
+    *, author: object, role: object, embodiment: object
+) -> dict[str, Any] | None:
+    """Refuse a write by a configured author that lacks ``role`` / ``embodiment``.
+
+    spirrow-magickit T-reject-fermi-posts-without-role-embodiment D1-D3.
+    Pure: no I/O, so every write path calls it before its first side effect
+    (owner lookup, role gate, adapter construction). The values are only
+    inspected; callers forward what they received, unchanged.
+
+    The author match is ``strip().casefold()`` on both sides against
+    ``Settings.role_embodiment_required_authors``; no identity lookup is
+    involved. This is a guard against a missing setting, not against
+    impersonation: ``author`` is not authenticated on these paths.
+
+    Returns ``None`` when the write may continue, else a
+    ``RoleEmbodimentRequired`` envelope (HTTP 400 on the browser routes).
+    Pinned by tests/unit/test_fermi_role_embodiment.py.
+    """
+    if not isinstance(author, str):
+        return None
+    targets = {a.strip().casefold() for a in _role_embodiment_required_authors()}
+    if author.strip().casefold() not in targets:
+        return None
+    missing = [
+        name
+        for name, value in (("role", role), ("embodiment", embodiment))
+        if not _declared(value)
+    ]
+    if not missing:
+        return None
+    return {
+        "error_type": "RoleEmbodimentRequired",
+        "error": _ROLE_EMBODIMENT_REQUIRED_MESSAGE,
+        "details": {"author": author, "missing": missing},
+    }
+
+
 def _embodiment_required_error(*, msg_kind: str) -> dict[str, Any]:
     """Magickit-side embodiment-required rejection envelope.
 
@@ -2545,6 +2617,14 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
         cannot answer refuses with ``OwnerValidationUnavailableError``
         (retry). Existing threads are not affected.
         """
+        # Pure argument check, ahead of every lookup and write
+        # (T-reject-fermi-posts-without-role-embodiment D2).
+        declared_error = _check_role_embodiment_declared(
+            author=owner, role=role, embodiment=embodiment
+        )
+        if declared_error is not None:
+            return declared_error
+
         # D-8 (1): first, because every later stage is about this thread and
         # a thread with an unresolvable owner must not be created at all.
         owner_error = await _check_owner_exists(owner)
@@ -2711,6 +2791,14 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
         # Ordered cheapest-first: the embodiment rule is a pure parameter
         # check, the role gate costs one Prismind round-trip, and the close
         # policies cost a Conclair read. All three precede any write.
+        # The role/embodiment declaration check (T-reject-fermi-posts-without-
+        # role-embodiment D2) is pure too and runs first of all.
+        declared_error = _check_role_embodiment_declared(
+            author=author, role=role, embodiment=embodiment
+        )
+        if declared_error is not None:
+            return declared_error
+
         if (
             msg_type in MANDATORY_EMBODIMENT_MSG_TYPES
             and author not in HUMAN_IDENTITY_NAMES
@@ -2959,6 +3047,13 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
             (non-human) -> 403,
             already resolved -> 409, etc.): error_type envelope.
         """
+        # T-reject-fermi-posts-without-role-embodiment D2: pure, first.
+        declared_error = _check_role_embodiment_declared(
+            author=author, role=role, embodiment=embodiment
+        )
+        if declared_error is not None:
+            return declared_error
+
         # close_thread emits a decide msg internally; same mandatory
         # rule as msg_type="decide" on post_message.
         if author not in HUMAN_IDENTITY_NAMES and not embodiment:
