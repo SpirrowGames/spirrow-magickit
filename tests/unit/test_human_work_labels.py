@@ -464,6 +464,83 @@ def test_label_write_tool_absent_without_auth():
     assert "escalation_label_write" in _tool_names(opened)
 
 
+# --- PR #163 gate round 1: the registered tool, through _token_actor() ---
+# The tests above hand oauth_label_write() a constructed actor. These call the
+# tool that register_tools() registers, through a real FastMCP client, so the
+# token -> actor step (_token_actor) is what supplies the identity. Only the
+# access-token dependency is controlled: get_access_token() is what FastMCP's
+# auth backend fills in on the OAuth instance (the end-to-end provider path is
+# pinned for the relay in test_chatroom_relay_auth_integration.py).
+
+
+def _access_token(claims: dict[str, Any], client_id: str = "client-x"):
+    from fastmcp.server.auth.auth import AccessToken
+
+    return AccessToken(token="t", client_id=client_id, scopes=[], claims=claims)
+
+
+def _raise_no_context():
+    raise RuntimeError("no active HTTP request")
+
+
+_TOOL_ARGS: dict[str, Any] = {
+    "project": PROJECT, "thread_id": THREAD, "target_msg_id": "msg-2",
+    "label": el.LABEL_SHOULD_NOT_ASK, "cause": el.CAUSE_THREAD_OPEN,
+    "basis_project": PROJECT, "basis_thread_id": BASIS_THREAD,
+    "basis_msg_id": "msg-b", "basis_quote": "聞かなくて よかった。",
+}
+
+
+async def _call_registered_tool(get_access_token) -> dict[str, Any]:
+    from fastmcp import Client, FastMCP
+
+    import fastmcp.server.dependencies as deps
+    from magickit.mcp.tools import escalation_label
+
+    mcp = FastMCP(name="oauth")
+    escalation_label.register_tools(mcp, SimpleNamespace(), allow_write=True)
+    adapter = _adapter_by_thread(_threads())
+    with patch.object(deps, "get_access_token", get_access_token), patch.object(
+        chatroom_tools, "_adapter", return_value=adapter
+    ):
+        async with Client(mcp) as c:
+            out = await c.call_tool("escalation_label_write", _TOOL_ARGS)
+    return out.data
+
+
+@pytest.mark.asyncio
+async def test_registered_tool_records_the_token_subject(isolated_material_store, isolated_label_store):
+    await put_material(isolated_material_store, "msg-2", parked_lane="operator_work")
+    token = _access_token({"sub": "sub-777", "email": "fermi@example.com"}, "client-f")
+    out = await _call_registered_tool(lambda: token)
+    assert out["ok"] is True, out
+    [row] = await events(isolated_label_store, "msg-2")
+    assert row["actor_via"] == el.ACTOR_VIA_MCP_OAUTH
+    assert (row["actor_sub"], row["actor_email"], row["actor_client_id"]) == (
+        "sub-777", "fermi@example.com", "client-f",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "get_access_token",
+    [
+        pytest.param(lambda: _access_token({"email": "fermi@example.com"}), id="token-without-sub"),
+        pytest.param(lambda: _access_token({"sub": "   "}), id="blank-sub"),
+        pytest.param(lambda: None, id="no-token"),
+        pytest.param(_raise_no_context, id="token-context-unavailable"),
+    ],
+)
+async def test_registered_tool_refuses_without_verified_subject(
+    isolated_material_store, isolated_label_store, get_access_token
+):
+    await put_material(isolated_material_store, "msg-2", parked_lane="operator_work")
+    out = await _call_registered_tool(get_access_token)
+    assert out["ok"] is False
+    assert out["error_type"] == el.ERR_ACTOR_UNVERIFIED
+    assert await events(isolated_label_store, "msg-2") == []
+
+
 def test_relay_stand_down_constant_is_shared():
     # relay_shape を共有している (形がずれたら両方のテストが同時に落ちる)
     assert relay_shape()[-1]["content"] == STAND_DOWN

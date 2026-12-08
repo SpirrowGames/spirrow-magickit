@@ -13,8 +13,11 @@ The checks are the dashboard's (``_write_label`` in
 :mod:`magickit.web.escalation_labels`), plus two that only this door has:
 
 - the writer is the verified OAuth subject (``sub``); without one the call is
-  refused and nothing is written
-  (``tests/unit/test_human_work_labels.py::test_oauth_write_refused_without_sub``);
+  refused and nothing is written -- including when the token context is
+  unavailable or carries no token
+  (``tests/unit/test_human_work_labels.py::test_registered_tool_refuses_without_verified_subject``;
+  the recorded identity is pinned by
+  ``tests/unit/test_human_work_labels.py::test_registered_tool_records_the_token_subject``);
 - the basis msg exists in that project/thread and the quote is a substring of
   its body; if Conclair cannot be read the call is refused
   (``tests/unit/test_human_work_labels.py::test_oauth_basis_refusals``).
