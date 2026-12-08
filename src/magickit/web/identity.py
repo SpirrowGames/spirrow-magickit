@@ -70,6 +70,28 @@ def tailnet_login(request: Request) -> str | None:
     return login.lower() or None
 
 
+#: Namespace of a dashboard principal (T-chatroom-relay-authenticated-post
+#: v3 §E), kept distinct from the MCP OAuth ``google:`` namespace.
+PRINCIPAL_PREFIX = "tailnet:"
+
+
+def dashboard_principal(request: Request) -> str | None:
+    """The ``authenticated_principal`` a dashboard chatroom write carries.
+
+    ``tailnet:<login>`` when ``tailscale serve`` vouched for a user, else
+    ``None`` (a tagged device -- the development loop -- has no user login,
+    so its writes carry no principal and cannot create a relay
+    authorization). Derived from the proxy header only, never from a form
+    field. The header is evidence for the same reason, and under the same
+    loopback-bind condition, as for deploy approval (module docstring);
+    ``/auth/login`` is deliberately not used (design v3 §E).
+
+    Pinned by tests/unit/test_chatroom_relay.py::test_dashboard_principal.
+    """
+    login = tailnet_login(request)
+    return PRINCIPAL_PREFIX + login if login is not None else None
+
+
 def tailnet_name(request: Request) -> str:
     """A display name for the audit line; falls back to the login."""
     name = (request.headers.get(NAME_HEADER) or "").strip()
@@ -130,7 +152,9 @@ def cross_site(request: Request) -> bool:
 __all__ = [
     "LOGIN_HEADER",
     "NAME_HEADER",
+    "PRINCIPAL_PREFIX",
     "cross_site",
+    "dashboard_principal",
     "is_approver",
     "tailnet_login",
     "tailnet_name",

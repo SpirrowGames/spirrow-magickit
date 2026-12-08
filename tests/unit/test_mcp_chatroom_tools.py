@@ -151,6 +151,9 @@ async def test_open_thread_delegates(registered, owner_check_passes) -> None:
         project="p", thread_id="T-1", title="t",
         owner="alice", propose_content="hi", tags=["x"], commit_ref="abc",
         embodiment=None, role=None, next_participant=None,
+        # T-chatroom-relay-authenticated-post: no access token in a unit
+        # test, so no principal (the tailnet instance's case).
+        authenticated_principal=None,
     )
     adapter.close.assert_awaited_once()
 
