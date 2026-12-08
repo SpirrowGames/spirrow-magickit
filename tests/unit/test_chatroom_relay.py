@@ -226,15 +226,25 @@ async def test_write_routing_by_principal() -> None:
     await a.close()
 
 
-async def test_principal_write_without_socket_raises() -> None:
+async def test_principal_write_without_socket_refused() -> None:
     tcp_seen, tcp = _recorder()
     a = ChatroomAdapter("http://tcp")
     a._client = httpx.AsyncClient(transport=tcp, base_url="http://tcp")
-    with pytest.raises(PrincipalSurfaceUnavailable):
-        await a.post_message(
-            project="p", thread_id="T-1", type="report", author="Bohr", content="c",
-            authenticated_principal="google:x@y.z",
-        )
+    out = await a.post_message(
+        project="p", thread_id="T-1", type="report", author="Bohr", content="c",
+        authenticated_principal="google:x@y.z",
+    )
+    assert out["error_type"] == "PrincipalSurfaceUnavailable"
+    out = await a.open_thread(
+        project="p", thread_id="T-2", title="t", owner="Bohr", propose_content="c",
+        authenticated_principal="tailnet:x@y.z",
+    )
+    assert out["error_type"] == "PrincipalSurfaceUnavailable"
+    out = await a.close_thread(
+        project="p", thread_id="T-2", summary_content="s", author="Bohr",
+        authenticated_principal="tailnet:x@y.z",
+    )
+    assert out["error_type"] == "PrincipalSurfaceUnavailable"
     with pytest.raises(PrincipalSurfaceUnavailable):
         await a.relay_post(**_relay_adapter_kw())
     assert not tcp_seen
@@ -325,3 +335,81 @@ def test_registered_only_on_authenticated_instance() -> None:
         Path(__file__).resolve().parents[2] / "src" / "magickit" / "mcp_server.py"
     ).read_text(encoding="utf-8")
     assert "if not auth_disabled():\n        chatroom_relay.register_tools(mcp, settings)" in source
+
+
+# --- principal on the existing write paths (M-2) -------------------------------
+
+def test_current_principal_none_without_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The tailnet instance has no access token, so its writes carry none."""
+    monkeypatch.setattr(tool, "get_access_token", lambda: None)
+    assert tool.current_principal() is None
+    monkeypatch.setattr(tool, "get_access_token", lambda: _token("a@b.c"))
+    assert tool.current_principal() == "google:a@b.c"
+
+
+def test_mcp_writes_pass_verified_principal() -> None:
+    """Every MCP chatroom write forwards the token-derived principal, and the
+    shared adapter factory carries the configured socket."""
+    from pathlib import Path
+
+    src = (
+        Path(__file__).resolve().parents[2] / "src" / "magickit" / "mcp" / "tools" / "chatroom.py"
+    ).read_text(encoding="utf-8")
+    writes = [src.count(f"await adapter.{m}(") for m in ("open_thread", "post_message", "close_thread")]
+    assert writes == [1, 1, 1]
+    assert src.count("authenticated_principal=current_principal()") == 3
+    assert "principal_socket=_settings.conclair_principal_socket or None" in src
+
+
+def test_dashboard_principal() -> None:
+    from starlette.requests import Request
+
+    from magickit.web.identity import dashboard_principal
+
+    def req(headers: dict[str, str]) -> Request:
+        raw = [(k.lower().encode(), v.encode()) for k, v in headers.items()]
+        return Request({"type": "http", "headers": raw})
+
+    assert dashboard_principal(req({"Tailscale-User-Login": "Someone@Example.com"})) == (
+        "tailnet:someone@example.com"
+    )
+    assert dashboard_principal(req({})) is None
+    assert dashboard_principal(req({"Tailscale-User-Login": "  "})) is None
+
+
+@pytest.mark.parametrize(
+    "headers,expected",
+    [({"Tailscale-User-Login": "someone@example.com"}, "tailnet:someone@example.com"), ({}, None)],
+)
+async def test_dashboard_close_forwards_principal(headers: dict[str, str], expected: Any) -> None:
+    from unittest.mock import AsyncMock, patch
+
+    from magickit.main import create_app
+    from magickit.mcp.tools import chatroom as chatroom_tools
+
+    chatroom_tools.configure(Settings())
+    adapter = AsyncMock()
+    adapter.close_thread.return_value = {"thread": {"status": "resolved"}}
+    gate = AsyncMock(return_value=chatroom_tools._RoleDecision(error=None, role=None))
+    policy = AsyncMock(return_value={"action": "proceed", "content": "done"})
+    try:
+        with (
+            patch.object(chatroom_tools, "_check_close_permitted", gate),
+            patch.object(chatroom_tools, "_enforce_close_policies", policy),
+            patch.object(chatroom_tools, "_adapter", return_value=adapter),
+        ):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=create_app()), base_url="http://testserver"
+            ) as client:
+                await client.post(
+                    "/ui/projects/p/threads/T-x/close",
+                    data={"author": "human", "summary_content": "done",
+                          "authenticated_principal": "tailnet:forged@evil.example"},
+                    headers=headers,
+                )
+    finally:
+        chatroom_tools._settings = None
+    kwargs = adapter.close_thread.call_args.kwargs
+    # The form field is ignored: the principal comes from the proxy header only.
+    assert kwargs["authenticated_principal"] == expected
+    assert kwargs["author"] == "human"

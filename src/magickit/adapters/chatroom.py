@@ -58,7 +58,7 @@ class ChatroomAdapter(BaseAdapter):
         Raises ``PrincipalSurfaceUnavailable`` when no socket is configured:
         a write that carries a principal must neither fall back to TCP nor be
         written with the principal dropped (design v1 §3).
-        Pinned by tests/unit/test_chatroom_relay.py::test_principal_write_without_socket_raises.
+        Pinned by tests/unit/test_chatroom_relay.py::test_principal_write_without_socket_refused.
         """
         if self._principal_transport is None and self.principal_socket is None:
             raise PrincipalSurfaceUnavailable(
@@ -111,12 +111,18 @@ class ChatroomAdapter(BaseAdapter):
 
         Without a principal the request is exactly what it was before the
         field existed (TCP, no ``authenticated_principal`` key). With one it
-        goes only to the principal surface.
-        Pinned by tests/unit/test_chatroom_relay.py::test_write_routing_by_principal.
+        goes only to the principal surface; with no socket configured the
+        write is refused with a ``PrincipalSurfaceUnavailable`` envelope and
+        nothing is sent anywhere.
+        Pinned by tests/unit/test_chatroom_relay.py::test_write_routing_by_principal
+        and ::test_principal_write_without_socket_refused.
         """
         if authenticated_principal is None:
             return await self._request_json("POST", path, json=body)
-        client = self._principal_http()
+        try:
+            client = self._principal_http()
+        except PrincipalSurfaceUnavailable as e:
+            return {"error_type": "PrincipalSurfaceUnavailable", "error": str(e)}
         return await self._request_json(
             "POST",
             path,

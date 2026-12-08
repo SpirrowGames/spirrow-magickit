@@ -28,6 +28,7 @@ from magickit.mcp.disposition import (
     owner_unresolved_fallback,
     parse_disposition,
 )
+from magickit.mcp.tools.chatroom_relay import current_principal
 from magickit.mcp.pr_gate_ledger import (
     LedgerVerdict,
     fetch_ledger_verdict,
@@ -1069,6 +1070,7 @@ def _adapter() -> ChatroomAdapter:
     return ChatroomAdapter(
         base_url=_settings.conclair_url,
         timeout=_settings.conclair_timeout,
+        principal_socket=_settings.conclair_principal_socket or None,
     )
 
 
@@ -2578,6 +2580,7 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
                 embodiment=embodiment or None,
                 role=gate.role,
                 next_participant=next_participant or None,
+                authenticated_principal=current_principal(),
             )
         finally:
             await adapter.close()
@@ -2808,6 +2811,7 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
                 close_sanction=close_sanction_out,
                 next_participant=next_participant or None,
                 disposition=fallback.wire,
+                authenticated_principal=current_principal(),
             )
             if "error_type" in result or fallback.wire is None:
                 return result
@@ -3002,6 +3006,7 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
                 owner_override=policy["owner_override"],
                 owner_override_reason=policy["owner_override_reason"],
                 close_sanction=policy["close_sanction"],
+                authenticated_principal=current_principal(),
             )
         finally:
             await adapter.close()
