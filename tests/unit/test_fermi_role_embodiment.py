@@ -30,21 +30,20 @@ import pytest
 from magickit.config import Settings
 from magickit.mcp.tools import chatroom as chatroom_tools
 
+# D3 (Fermi msg-2262), split only at points where the original has no space,
+# so the adjacent literals concatenate to the exact agreed text.
 D3_TEXT = (
-    "Fermi の投稿には `role` と `embodiment` の明示が必要です（spirrow-mindwire "
-    "T-fermi-declares-role）。`role` は投稿の内容で選びます。照合・計測・報告は "
-    "`reviewer`、起票・提案・依頼は `proposer` です。`human` は使いません。"
-    "`embodiment` は Claude Code なら `terminal_coding_agent`、claude.ai なら "
-    "`web_ai_chat` です。規則の全文は、Claude Code では `~/.claude/CLAUDE.md` の"
-    "「Fermi: the `role` on chatroom posts」、claude.ai ではユーザー設定の同じ節に"
-    "あります。この投稿は保存されていません。値を付けて送り直してください。"
+    "Fermi の投稿には `role` と `embodiment` の明示が必要です"
+    "（spirrow-mindwire T-fermi-declares-role）。"
+    "`role` は投稿の内容で選びます。照合・計測・報告は `reviewer`、"
+    "起票・提案・依頼は `proposer` です。`human` は使いません。"
+    "`embodiment` は Claude Code なら `terminal_coding_agent`、"
+    "claude.ai なら `web_ai_chat` です。"
+    "規則の全文は、Claude Code では `~/.claude/CLAUDE.md` の"
+    "「Fermi: the `role` on chatroom posts」、"
+    "claude.ai ではユーザー設定の同じ節にあります。"
+    "この投稿は保存されていません。値を付けて送り直してください。"
 )
-
-
-def _strip_spaces(text: str) -> str:
-    # D3_TEXT above is wrapped for line length; the wrap inserted spaces next
-    # to backtick spans that the Japanese original does not have.
-    return text.replace(" ", "")
 
 
 # --------------------------------------------------------------------------
@@ -280,14 +279,8 @@ def _assert_refused(result: dict[str, Any], *, missing: list[str]) -> None:
 
 
 def test_message_is_d3_verbatim() -> None:
-    assert _strip_spaces(chatroom_tools._ROLE_EMBODIMENT_REQUIRED_MESSAGE) == (
-        _strip_spaces(D3_TEXT)
-    )
-    # The stripped comparison must not hide a missing word: spot-check spans.
-    msg = chatroom_tools._ROLE_EMBODIMENT_REQUIRED_MESSAGE
-    assert msg.startswith("Fermi の投稿には `role` と `embodiment` の明示が必要です")
-    assert msg.endswith("この投稿は保存されていません。値を付けて送り直してください。")
-    assert "「Fermi: the `role` on chatroom posts」" in msg
+    # Exact comparison: no normalisation, so a dropped or added space fails.
+    assert chatroom_tools._ROLE_EMBODIMENT_REQUIRED_MESSAGE == D3_TEXT
 
 
 @pytest.mark.parametrize("bad", [None, "", "  \t", 1])
