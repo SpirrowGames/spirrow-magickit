@@ -1075,6 +1075,41 @@ class PreparedLabel:
     target_moved: bool
 
 
+def _submitted_event_key(
+    submitted: LabelInput, messages: list[dict[str, Any]], authors: frozenset[str]
+) -> tuple[str, str]:
+    """送られた ``(target, anchor)`` を検証と同じ規則で正規化した key。
+
+    明示的な ``NEXT: human`` の target では anchor = target (送られた anchor は
+    見ない、:func:`_verify_label_event` と同じ)。それ以外は送られた anchor。
+    """
+    target = submitted.target
+    idx = _index_of(messages, target)
+    if idx is not None and _is_escalation_msg(messages[idx], authors):
+        return target, target
+    return target, submitted.anchor
+
+
+def _event_moved(
+    server: LabelEvent | None,
+    submitted: LabelInput,
+    messages: list[dict[str, Any]],
+    authors: frozenset[str],
+) -> bool:
+    """今のイベントが送られたイベントと違うか (PR #159 gate round 1 Obj-1)。
+
+    イベントは ``(target, anchor)`` ∴ target だけでなく正規化した anchor も
+    比べる。同じ target で anchor だけ進んだときも ``True``
+    (tests/unit/test_escalation_fallback_labels.py::test_target_moved_when_only_the_anchor_advanced、
+    明示的な NEXT: human の正規化は ::test_explicit_event_anchor_is_normalized_before_movement_check)。
+    """
+    if server is None:
+        return True
+    return (server.target_msg_id, server.anchor_msg_id) != _submitted_event_key(
+        submitted, messages, authors
+    )
+
+
 async def prepare_decision_label(
     project: str, thread_id: str, submitted: LabelInput | None
 ) -> PreparedLabel | None:
@@ -1097,8 +1132,7 @@ async def prepare_decision_label(
             server = _resolve_label_event(
                 messages, thread_meta, material, _label_authors()
             )
-            server_id = server.target_msg_id if server else ""
-            target_moved = server_id != submitted.target
+            target_moved = _event_moved(server, submitted, messages, _label_authors())
     except Exception as e:  # noqa: BLE001 - 回答を止めない。書き込み時に unverifiable
         logger.warning(
             "escalation label: prepare raised",
@@ -1387,6 +1421,19 @@ async def _render_label_page(
                         (h, label_page_url(project, thread_id, target, anchor=h))
                         for h in matches
                     ]
+        # 検証で正規化してから履歴を引く (PR #159 gate round 1 Obj-2): 明示的な
+        # NEXT: human では送られた anchor ではなく target 自身のイベントを書くので、
+        # 履歴と欄も同じ正規化した anchor で引く (tests/unit/
+        # test_escalation_fallback_labels.py::test_label_page_normalizes_explicit_anchor_before_history)。
+        verdict, found, norm_anchor = (
+            _verify_label_event(
+                messages, thread_meta, target, anchor or None, authors, set(candidates)
+            )
+            if target
+            else (VERIFY_REJECTED, None, None)
+        )
+        if norm_anchor:
+            anchor = norm_anchor
         history = (
             await store.history(
                 project=project, thread_id=thread_id, target_msg_id=target,
@@ -1408,13 +1455,6 @@ async def _render_label_page(
         )
     ctx["target_msg_id"] = target or None
     ctx["history"] = list(reversed(history))
-    verdict, found, norm_anchor = (
-        _verify_label_event(
-            messages, thread_meta, target, anchor or None, authors, set(candidates)
-        )
-        if target
-        else (VERIFY_REJECTED, None, None)
-    )
     ctx["verdict"] = verdict
     if ctx["anchor_choices"]:
         ctx["verdict"] = VERIFY_REJECTED

@@ -23,6 +23,7 @@ from tests.unit.test_escalation_labels import (
     PROJECT,
     THREAD,
     _request,
+    decision_post,
     esc,
     fake_adapter,
     label_get,
@@ -355,3 +356,68 @@ async def test_label_page_offers_choice_when_several_anchors(isolated_material_s
     assert re.search(r"anchor=msg-3", r.text) and re.search(r"anchor=msg-4", r.text)
     r = await label_get(fake_adapter(msgs), "?msg=msg-2&anchor=msg-3")
     assert 'name="_esc_anchor" value="msg-3"' in r.text
+
+
+# ===========================================================================
+# PR #159 gate round 1: イベントの移動と、ラベル画面の正規化
+# ===========================================================================
+
+
+@pytest.mark.asyncio
+async def test_target_moved_when_only_the_anchor_advanced(isolated_material_store, isolated_label_store):
+    """Obj-1: 見ていた (msg-2, msg-3) の後に (msg-2, msg-4) の停止が来た。"""
+    msgs = relay_shape() + [m("msg-4", "conductor-relay", "again\n\nNEXT: human")]
+    await put_material(isolated_material_store, "msg-3", stop_reason="human")
+    await put_material(isolated_material_store, "msg-4", stop_reason="human")
+    r = await decision_post(fake_adapter(msgs), {
+        "_esc_label": el.LABEL_SHOULD_ASK, "_esc_target": "msg-2", "_esc_anchor": "msg-3",
+    })
+    assert r.status_code == 303, r.text
+    [row] = await events(isolated_label_store, "msg-2", "msg-3")
+    assert row["target_moved"] is True
+    assert await events(isolated_label_store, "msg-2", "msg-4") == []
+
+
+@pytest.mark.asyncio
+async def test_target_not_moved_when_event_is_the_current_one(isolated_material_store, isolated_label_store):
+    msgs = relay_shape() + [m("msg-4", "conductor-relay", "again\n\nNEXT: human")]
+    await put_material(isolated_material_store, "msg-4", stop_reason="human")
+    r = await decision_post(fake_adapter(msgs), {
+        "_esc_label": el.LABEL_SHOULD_ASK, "_esc_target": "msg-2", "_esc_anchor": "msg-4",
+    })
+    assert r.status_code == 303, r.text
+    [row] = await events(isolated_label_store, "msg-2", "msg-4")
+    assert row["target_moved"] is False
+
+
+@pytest.mark.asyncio
+async def test_explicit_event_anchor_is_normalized_before_movement_check(isolated_material_store, isolated_label_store):
+    """明示的な NEXT: human では送られた anchor を見ない (anchor = target) ∴ 移動ではない。"""
+    msgs = [esc("msg-10"), m("msg-11", "conductor-relay", "stop\n\nNEXT: human")]
+    await put_material(isolated_material_store, "msg-11")
+    r = await decision_post(fake_adapter(msgs), {
+        "_esc_label": el.LABEL_SHOULD_ASK, "_esc_target": "msg-10", "_esc_anchor": "msg-11",
+    })
+    assert r.status_code == 303, r.text
+    [row] = await events(isolated_label_store, "msg-10")
+    assert row["target_moved"] is False
+
+
+@pytest.mark.asyncio
+async def test_label_page_normalizes_explicit_anchor_before_history(isolated_material_store, isolated_label_store):
+    """Obj-2: ?msg=msg-10&anchor=msg-11 でも、書くイベント (msg-10, msg-10) の履歴と選択を出す。"""
+    msgs = [esc("msg-10"), m("msg-11", "conductor-relay", "stop\n\nNEXT: human")]
+    await put_material(isolated_material_store, "msg-11")
+    adapter = fake_adapter(msgs)
+    r = await label_post(adapter, {
+        "_esc_label": el.LABEL_BORDERLINE, "_esc_target": "msg-10", "_esc_anchor": "msg-10",
+    })
+    assert r.status_code == 303, r.text
+    r = await label_get(adapter, "?msg=msg-10&anchor=msg-11")
+    assert r.status_code == 200
+    html = r.text
+    assert 'name="_esc_anchor" value="msg-10"' in html
+    assert re.search(
+        rf'value="{el.LABEL_BORDERLINE}"\s*checked', html
+    ), "current selection must come from the normalized event"
+    assert "label-history" in html
