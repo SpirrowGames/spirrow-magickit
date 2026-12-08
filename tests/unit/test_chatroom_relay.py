@@ -1,0 +1,327 @@
+"""T-chatroom-relay-authenticated-post: Magickit side of the relay contract."""
+
+from __future__ import annotations
+
+import inspect
+import json
+from types import SimpleNamespace
+from typing import Any
+
+import httpx
+import pytest
+from fastmcp import Client, FastMCP
+from fastmcp.exceptions import ToolError
+
+from magickit.adapters.chatroom import ChatroomAdapter, PrincipalSurfaceUnavailable
+from magickit.config import Settings
+from magickit.core import chatroom_relay as core
+from magickit.mcp.tools import chatroom_relay as tool
+
+RELAY = "google:relay@example.com"
+
+
+def _settings(**kw: Any) -> Settings:
+    base = {"chatroom_relay_principal": RELAY, "conclair_principal_socket": ""}
+    base.update(kw)
+    return Settings(**base)
+
+
+def _token(email: str | None, verified: Any = True) -> SimpleNamespace:
+    return SimpleNamespace(
+        claims={"email": email, "google_user_data": {"verified_email": verified}}
+    )
+
+
+# --- identifiers (Obj-1-5 / Obj-2-1) ---------------------------------------
+
+BAD_SUFFIXES = ["\n", "\r\n", "\r"]
+
+
+@pytest.mark.parametrize("kind,good", [("name", "T-example"), ("head", "msg-12")])
+def test_identifier_accepts_plain(kind: str, good: str) -> None:
+    assert core.identifier_representable(good, kind=kind)
+
+
+@pytest.mark.parametrize("kind,base", [("name", "T-example"), ("head", "msg-12")])
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda b: b + "\n",
+        lambda b: b + "\r\n",
+        lambda b: b[:3] + "\n" + b[3:],
+        lambda b: b + "-->",
+        lambda b: b + " x",
+        lambda b: b + "١",  # Arabic-Indic digit one
+        lambda b: "",
+    ],
+)
+def test_identifier_rejects_line_breaks_and_lookalikes(kind: str, base: str, mutate: Any) -> None:
+    assert not core.identifier_representable(mutate(base), kind=kind)
+
+
+def test_identifier_rejects_non_str() -> None:
+    assert not core.identifier_representable(None, kind="name")
+    assert not core.identifier_representable(12, kind="head")
+
+
+def test_name_length_bound() -> None:
+    assert core.identifier_representable("a" * 200, kind="name")
+    assert not core.identifier_representable("a" * 201, kind="name")
+
+
+# --- request checks ----------------------------------------------------------
+
+def _req(**kw: Any) -> dict[str, Any]:
+    base = dict(
+        origin_project="spirrow-magickit",
+        origin_thread="T-origin",
+        head_msg_id="msg-7",
+        persona="Bohr",
+        target="T-target",
+        content="hello",
+    )
+    base.update(kw)
+    return base
+
+
+def test_request_check_passes_plain() -> None:
+    assert core.check_relay_request(**_req()) is None
+
+
+@pytest.mark.parametrize(
+    "field", ["origin_project", "origin_thread", "head_msg_id", "persona", "target"]
+)
+@pytest.mark.parametrize("suffix", ["\n", "\r\n", " -->"])
+def test_request_check_identifier_each_field(field: str, suffix: str) -> None:
+    req = _req()
+    req[field] = req[field] + suffix
+    err = core.check_relay_request(**req)
+    assert err is not None
+    assert err["error_type"] == "RelayIdentifierNotRepresentable"
+    assert err["details"]["field"] == field
+
+
+@pytest.mark.parametrize("persona", ["bohr", "BOHR", "Heisenberg", "Einstein", "Bohr_"])
+def test_request_check_persona_exact_bohr_only(persona: str) -> None:
+    err = core.check_relay_request(**_req(persona=persona))
+    assert err is not None and err["error_type"] == "RelayRoleNotAllowed"
+
+
+@pytest.mark.parametrize("content", ["x mindwire:relay y", "<!-- MindWire:Relay -->"])
+def test_request_check_marker_case_insensitive(content: str) -> None:
+    err = core.check_relay_request(**_req(content=content))
+    assert err is not None and err["error_type"] == "RelayMarkerInBody"
+
+
+# --- principal ---------------------------------------------------------------
+
+def test_principal_requires_verified_email() -> None:
+    assert core.principal_from_access_token(_token("a@b.c")) == "google:a@b.c"
+    assert core.principal_from_access_token(_token("a@b.c", verified=False)) is None
+    assert core.principal_from_access_token(_token("a@b.c", verified="true")) is None
+    assert core.principal_from_access_token(_token(None)) is None
+    assert core.principal_from_access_token(_token("  ")) is None
+    assert core.principal_from_access_token(None) is None
+    assert core.principal_from_access_token(SimpleNamespace(claims=None)) is None
+
+
+def test_principal_check_fail_closed() -> None:
+    assert core.check_relay_principal(RELAY, "")["error_type"] == "RelayPrincipalNotAllowed"
+    assert core.check_relay_principal(None, RELAY)["error_type"] == "RelayPrincipalNotAllowed"
+    assert (
+        core.check_relay_principal("google:Relay@example.com", RELAY)["error_type"]
+        == "RelayPrincipalNotAllowed"
+    )
+    assert core.check_relay_principal(RELAY, RELAY) is None
+
+
+# --- M-4 scope ---------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "name", ["chatroom_post_message", "chatroom_get_thread", "github", "deploy_approve"]
+)
+def test_scope_relay_principal_confined(name: str) -> None:
+    assert tool.relay_scope_refusal(tool_name=name, principal=RELAY, relay_principal=RELAY)
+    assert (
+        tool.relay_scope_refusal(
+            tool_name=core.RELAY_TOOL_NAME, principal=RELAY, relay_principal=RELAY
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize("principal", [None, "google:someone@example.com"])
+@pytest.mark.parametrize("configured", ["", RELAY])
+def test_scope_relay_tool_refused_to_others(principal: str | None, configured: str) -> None:
+    assert tool.relay_scope_refusal(
+        tool_name=core.RELAY_TOOL_NAME, principal=principal, relay_principal=configured
+    )
+    assert (
+        tool.relay_scope_refusal(
+            tool_name="chatroom_post_message", principal=principal, relay_principal=configured
+        )
+        is None
+    )
+
+
+async def test_middleware_enforces_scope(monkeypatch: pytest.MonkeyPatch) -> None:
+    mcp = FastMCP("t")
+
+    @mcp.tool()
+    def other() -> str:
+        return "ok"
+
+    tool.register_tools(mcp, _settings())
+    state = {"p": RELAY}
+    monkeypatch.setattr(tool, "current_principal", lambda: state["p"])
+
+    async with Client(mcp) as c:
+        with pytest.raises(ToolError):
+            await c.call_tool("other", {})
+        state["p"] = None
+        assert (await c.call_tool("other", {})).data == "ok"
+        with pytest.raises(ToolError):
+            await c.call_tool(core.RELAY_TOOL_NAME, _req())
+
+
+# --- adapter routing -----------------------------------------------------------
+
+def _recorder() -> tuple[list[httpx.Request], httpx.MockTransport]:
+    seen: list[httpx.Request] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(req)
+        return httpx.Response(200, json={"msg_id": "msg-9"})
+
+    return seen, httpx.MockTransport(handler)
+
+
+async def test_write_routing_by_principal() -> None:
+    tcp_seen, tcp = _recorder()
+    uds_seen, uds = _recorder()
+    a = ChatroomAdapter("http://tcp", principal_transport=uds)
+    a._client = httpx.AsyncClient(transport=tcp, base_url="http://tcp")
+    kw = dict(project="p", thread_id="T-1", type="report", author="Bohr", content="c")
+
+    await a.post_message(**kw)
+    assert len(tcp_seen) == 1 and not uds_seen
+    assert "authenticated_principal" not in json.loads(tcp_seen[0].content)
+
+    await a.post_message(**kw, authenticated_principal="google:x@y.z")
+    assert len(tcp_seen) == 1 and len(uds_seen) == 1
+    body = json.loads(uds_seen[0].content)
+    assert body["authenticated_principal"] == "google:x@y.z"
+    # ADR-09 D-4: the principal is never written into author.
+    assert body["author"] == "Bohr"
+
+    await a.open_thread(
+        project="p", thread_id="T-2", title="t", owner="Bohr", propose_content="c",
+        authenticated_principal="google:x@y.z",
+    )
+    await a.close_thread(
+        project="p", thread_id="T-2", summary_content="s", author="Bohr",
+        authenticated_principal="google:x@y.z",
+    )
+    assert len(uds_seen) == 3 and len(tcp_seen) == 1
+    await a.close()
+
+
+async def test_principal_write_without_socket_raises() -> None:
+    tcp_seen, tcp = _recorder()
+    a = ChatroomAdapter("http://tcp")
+    a._client = httpx.AsyncClient(transport=tcp, base_url="http://tcp")
+    with pytest.raises(PrincipalSurfaceUnavailable):
+        await a.post_message(
+            project="p", thread_id="T-1", type="report", author="Bohr", content="c",
+            authenticated_principal="google:x@y.z",
+        )
+    with pytest.raises(PrincipalSurfaceUnavailable):
+        await a.relay_post(**_relay_adapter_kw())
+    assert not tcp_seen
+    await a.close()
+
+
+def _relay_adapter_kw() -> dict[str, Any]:
+    r = _req()
+    return {**r, "authenticated_principal": RELAY}
+
+
+async def test_relay_post_wire_contract() -> None:
+    uds_seen, uds = _recorder()
+    a = ChatroomAdapter("http://tcp", principal_transport=uds)
+    await a.relay_post(**_relay_adapter_kw())
+    (req,) = uds_seen
+    assert req.method == "POST"
+    assert req.url.path == "/v1/projects/spirrow-magickit/threads/T-origin/relay"
+    assert json.loads(req.content) == {
+        "head_msg_id": "msg-7",
+        "persona": "Bohr",
+        "target": "T-target",
+        "content": "hello",
+        "authenticated_principal": RELAY,
+    }
+    await a.close()
+
+
+# --- tool body -------------------------------------------------------------------
+
+async def test_relay_tool_refuses_before_conclair() -> None:
+    uds_seen, uds = _recorder()
+    a = ChatroomAdapter("http://tcp", principal_transport=uds)
+    s = _settings()
+    for principal, req, expected in [
+        ("google:other@example.com", _req(), "RelayPrincipalNotAllowed"),
+        (RELAY, _req(persona="Heisenberg"), "RelayRoleNotAllowed"),
+        (RELAY, _req(target="T-x\n"), "RelayIdentifierNotRepresentable"),
+        (RELAY, _req(content="mindwire:relay"), "RelayMarkerInBody"),
+    ]:
+        out = await tool.relay_post(s, principal=principal, adapter=a, **req)
+        assert out["error_type"] == expected
+    out = await tool.relay_post(_settings(chatroom_relay_principal=""), principal=RELAY, adapter=a, **_req())
+    assert out["error_type"] == "RelayPrincipalNotAllowed"
+    assert not uds_seen
+    out = await tool.relay_post(s, principal=RELAY, adapter=a, **_req())
+    assert out == {"msg_id": "msg-9"}
+    assert len(uds_seen) == 1
+    await a.close()
+
+
+async def test_relay_tool_without_socket_reports() -> None:
+    out = await tool.relay_post(_settings(), principal=RELAY, **_req())
+    assert out["error_type"] == "RelayPrincipalSurfaceUnavailable"
+
+
+async def test_relay_conclair_refusal_passes_through() -> None:
+    def handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(409, json={"error_type": "RelayStaleHead", "error": "stale"})
+
+    a = ChatroomAdapter("http://tcp", principal_transport=httpx.MockTransport(handler))
+    out = await tool.relay_post(_settings(), principal=RELAY, adapter=a, **_req())
+    assert out["error_type"] == "RelayStaleHead"
+    await a.close()
+
+
+def test_tool_has_no_principal_argument() -> None:
+    """The principal is never taken from an argument (v3 Obj-1-8 invariant)."""
+    mcp = FastMCP("t")
+    tool.register_tools(mcp, _settings())
+    src = inspect.getsource(tool.register_tools)
+    assert "principal=current_principal()" in src
+    params = inspect.signature(tool.relay_post).parameters
+    assert "principal" in params  # internal seam only; the MCP tool below has none
+    import asyncio
+
+    t = asyncio.run(mcp.get_tool(core.RELAY_TOOL_NAME))
+    assert "principal" not in t.parameters["properties"]
+    assert "authenticated_principal" not in t.parameters["properties"]
+
+
+def test_registered_only_on_authenticated_instance() -> None:
+    # Read, not imported: importing mcp_server builds the whole server and
+    # demands OAuth credentials (same reason as test_mcp_deploy_tools).
+    from pathlib import Path
+
+    source = (
+        Path(__file__).resolve().parents[2] / "src" / "magickit" / "mcp_server.py"
+    ).read_text(encoding="utf-8")
+    assert "if not auth_disabled():\n        chatroom_relay.register_tools(mcp, settings)" in source

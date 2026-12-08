@@ -14,6 +14,10 @@ from magickit.utils.logging import get_logger
 logger = get_logger(__name__)
 
 
+class PrincipalSurfaceUnavailable(RuntimeError):
+    """A principal-bearing write was attempted with no principal socket."""
+
+
 class ChatroomAdapter(BaseAdapter):
     """HTTP adapter for spirrow-conclair (port 8115).
 
@@ -23,6 +27,59 @@ class ChatroomAdapter(BaseAdapter):
     forwarded unchanged when status >= 400; callers / MCP tools surface
     it to the user.
     """
+
+    def __init__(
+        self,
+        base_url: str,
+        timeout: float = 30.0,
+        *,
+        principal_socket: str | None = None,
+        principal_transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        """Build the adapter.
+
+        Args:
+            base_url: Conclair's TCP API. Never carries a principal.
+            timeout: Request timeout in seconds.
+            principal_socket: Path of Conclair's Unix-socket app, the only
+                surface that accepts ``authenticated_principal`` and the
+                relay route (T-chatroom-relay-authenticated-post v3 §1).
+                None means this adapter cannot write a principal at all.
+            principal_transport: Test seam replacing the UDS transport.
+        """
+        super().__init__(base_url, timeout)
+        self.principal_socket = principal_socket or None
+        self._principal_transport = principal_transport
+        self._principal_client: httpx.AsyncClient | None = None
+
+    def _principal_http(self) -> httpx.AsyncClient:
+        """The client for Conclair's principal surface (UDS).
+
+        Raises ``PrincipalSurfaceUnavailable`` when no socket is configured:
+        a write that carries a principal must neither fall back to TCP nor be
+        written with the principal dropped (design v1 §3).
+        Pinned by tests/unit/test_chatroom_relay.py::test_principal_write_without_socket_raises.
+        """
+        if self._principal_transport is None and self.principal_socket is None:
+            raise PrincipalSurfaceUnavailable(
+                "a principal-bearing write needs conclair_principal_socket"
+            )
+        if self._principal_client is None or self._principal_client.is_closed:
+            transport = self._principal_transport or httpx.AsyncHTTPTransport(
+                uds=self.principal_socket
+            )
+            self._principal_client = httpx.AsyncClient(
+                transport=transport,
+                base_url="http://conclair",
+                timeout=httpx.Timeout(self.timeout),
+            )
+        return self._principal_client
+
+    async def close(self) -> None:
+        await super().close()
+        if self._principal_client is not None and not self._principal_client.is_closed:
+            await self._principal_client.aclose()
+        self._principal_client = None
 
     async def health_check(self) -> bool:
         try:
@@ -44,11 +101,39 @@ class ChatroomAdapter(BaseAdapter):
             return value.isoformat() + "Z"
         return value.isoformat()
 
+    async def _write_json(
+        self,
+        path: str,
+        body: dict[str, Any],
+        authenticated_principal: str | None,
+    ) -> dict[str, Any]:
+        """POST a write, over UDS iff it carries a principal.
+
+        Without a principal the request is exactly what it was before the
+        field existed (TCP, no ``authenticated_principal`` key). With one it
+        goes only to the principal surface.
+        Pinned by tests/unit/test_chatroom_relay.py::test_write_routing_by_principal.
+        """
+        if authenticated_principal is None:
+            return await self._request_json("POST", path, json=body)
+        client = self._principal_http()
+        return await self._request_json(
+            "POST",
+            path,
+            json={**body, "authenticated_principal": authenticated_principal},
+            client=client,
+        )
+
     async def _request_json(
-        self, method: str, path: str, **kwargs: Any
+        self,
+        method: str,
+        path: str,
+        *,
+        client: httpx.AsyncClient | None = None,
+        **kwargs: Any,
     ) -> dict[str, Any]:
         try:
-            response = await self.client.request(method, path, **kwargs)
+            response = await (client or self.client).request(method, path, **kwargs)
         except httpx.HTTPError as e:
             logger.error("Conclair request failed", method=method, path=path, error=str(e))
             raise
@@ -82,6 +167,7 @@ class ChatroomAdapter(BaseAdapter):
         embodiment: str | None = None,
         role: str | None = None,
         next_participant: str | None = None,
+        authenticated_principal: str | None = None,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {
             "thread_id": thread_id,
@@ -108,8 +194,8 @@ class ChatroomAdapter(BaseAdapter):
         # accepted but never actually sent" (msg-068 §5 the role trap).
         if next_participant is not None:
             body["next_participant"] = next_participant
-        return await self._request_json(
-            "POST", f"/v1/projects/{project}/threads", json=body
+        return await self._write_json(
+            f"/v1/projects/{project}/threads", body, authenticated_principal
         )
 
     async def post_message(
@@ -134,6 +220,7 @@ class ChatroomAdapter(BaseAdapter):
         close_sanction: dict[str, str] | None = None,
         next_participant: str | None = None,
         disposition: dict[str, Any] | None = None,
+        authenticated_principal: str | None = None,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {
             "type": type,
@@ -177,10 +264,10 @@ class ChatroomAdapter(BaseAdapter):
         # predates the field ignores it).
         if disposition is not None:
             body["disposition"] = disposition
-        return await self._request_json(
-            "POST",
+        return await self._write_json(
             f"/v1/projects/{project}/threads/{thread_id}/messages",
-            json=body,
+            body,
+            authenticated_principal,
         )
 
     async def close_thread(
@@ -200,6 +287,7 @@ class ChatroomAdapter(BaseAdapter):
         owner_override: bool = False,
         owner_override_reason: str | None = None,
         close_sanction: dict[str, str] | None = None,
+        authenticated_principal: str | None = None,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {
             "summary_content": summary_content,
@@ -226,10 +314,47 @@ class ChatroomAdapter(BaseAdapter):
             body["embodiment"] = embodiment
         if role is not None:
             body["role"] = role
+        return await self._write_json(
+            f"/v1/projects/{project}/threads/{thread_id}/close",
+            body,
+            authenticated_principal,
+        )
+
+    async def relay_post(
+        self,
+        *,
+        origin_project: str,
+        origin_thread: str,
+        head_msg_id: str,
+        persona: str,
+        target: str,
+        content: str,
+        authenticated_principal: str,
+    ) -> dict[str, Any]:
+        """Relay a report from ``origin_thread`` into ``target`` (UDS only).
+
+        Wire contract with Conclair (T-chatroom-relay-authenticated-post v3):
+        ``POST /v1/projects/{origin_project}/threads/{origin_thread}/relay``
+        on the principal socket, body ``{head_msg_id, persona, target,
+        content, authenticated_principal}``. ``target`` is an unqualified
+        thread id in ``origin_project`` (Obj-1-6: same project only).
+        Conclair performs M-3 a-e under the origin thread lock, builds the
+        M-5 header, fixes the relay message's fields, and answers
+        ``{msg_id, target, relay_origin}`` or a ``Relay*`` error envelope.
+        """
+        client = self._principal_http()
         return await self._request_json(
             "POST",
-            f"/v1/projects/{project}/threads/{thread_id}/close",
-            json=body,
+            f"/v1/projects/{quote(origin_project, safe='')}/threads/"
+            f"{quote(origin_thread, safe='')}/relay",
+            json={
+                "head_msg_id": head_msg_id,
+                "persona": persona,
+                "target": target,
+                "content": content,
+                "authenticated_principal": authenticated_principal,
+            },
+            client=client,
         )
 
     # --- read endpoints -------------------------------------------------

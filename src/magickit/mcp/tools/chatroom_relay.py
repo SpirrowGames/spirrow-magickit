@@ -1,0 +1,192 @@
+"""``chatroom_relay_post`` and the M-4 credential-scope middleware.
+
+T-chatroom-relay-authenticated-post (design v3, msg-2276). Registered only on
+the authenticated instance (``not auth_disabled()``), the same shape as
+``deploy_approve`` (R-3): on the tailnet instance the tool does not exist.
+
+Reader and fallback surface (OBL-CHATROOM-PRODUCER-READER-SURFACE): the
+relayed report's reader is whoever acts next on the *target* thread. This
+tool posts only through Conclair's relay route, which refuses a terminal
+origin and answers every refusal (including a resolved target, should
+Conclair refuse it) as an error envelope returned to the caller -- the
+mindwire daemon -- which is the fallback surface (3): fail loudly to the
+caller. Nothing here retries into another thread.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from fastmcp import FastMCP
+from fastmcp.exceptions import ToolError
+from fastmcp.server.dependencies import get_access_token
+from fastmcp.server.middleware import Middleware, MiddlewareContext
+
+from magickit.adapters.chatroom import ChatroomAdapter, PrincipalSurfaceUnavailable
+from magickit.config import Settings
+from magickit.core.chatroom_relay import (
+    RELAY_TOOL_NAME,
+    check_relay_principal,
+    check_relay_request,
+    principal_from_access_token,
+    relay_error,
+)
+from magickit.utils.logging import get_logger
+
+logger = get_logger(__name__)
+
+
+def current_principal() -> str | None:
+    """The verified principal of the current MCP request, or None.
+
+    Read only from the verified access token; there is no argument path.
+    """
+    try:
+        token = get_access_token()
+    except Exception:  # no request context
+        return None
+    return principal_from_access_token(token)
+
+
+def relay_scope_refusal(
+    *, tool_name: str, principal: str | None, relay_principal: str
+) -> str | None:
+    """M-4: why this call is refused, or None to let it through.
+
+    - The relay principal may call ``chatroom_relay_post`` and nothing else
+      (github dispatch included: every tool goes through here).
+    - Any other caller (including no principal) may not call
+      ``chatroom_relay_post``.
+
+    Pinned by tests/unit/test_chatroom_relay.py::test_scope_relay_principal_confined
+    and ::test_scope_relay_tool_refused_to_others.
+    """
+    is_relay = bool(relay_principal) and principal == relay_principal
+    if is_relay and tool_name != RELAY_TOOL_NAME:
+        return f"the relay credential may only call {RELAY_TOOL_NAME}"
+    if not is_relay and tool_name == RELAY_TOOL_NAME:
+        return f"{RELAY_TOOL_NAME} requires the relay credential"
+    return None
+
+
+class RelayCredentialScopeMiddleware(Middleware):
+    """Enforces ``relay_scope_refusal`` on every tool call (M-4).
+
+    Resource reads and prompt fetches are refused to the relay principal too:
+    its credential is for one tool, not for the rest of the server.
+    """
+
+    def __init__(self, settings: Settings) -> None:
+        self._relay_principal = settings.chatroom_relay_principal
+
+    def _is_relay(self) -> bool:
+        return bool(self._relay_principal) and current_principal() == self._relay_principal
+
+    async def on_call_tool(self, context: MiddlewareContext, call_next):  # type: ignore[override]
+        reason = relay_scope_refusal(
+            tool_name=context.message.name,
+            principal=current_principal(),
+            relay_principal=self._relay_principal,
+        )
+        if reason is not None:
+            logger.warning("relay credential scope refused", tool=context.message.name)
+            raise ToolError(reason)
+        return await call_next(context)
+
+    async def on_read_resource(self, context: MiddlewareContext, call_next):  # type: ignore[override]
+        if self._is_relay():
+            raise ToolError("the relay credential may not read resources")
+        return await call_next(context)
+
+    async def on_get_prompt(self, context: MiddlewareContext, call_next):  # type: ignore[override]
+        if self._is_relay():
+            raise ToolError("the relay credential may not fetch prompts")
+        return await call_next(context)
+
+
+async def relay_post(
+    settings: Settings,
+    *,
+    principal: str | None,
+    origin_project: str,
+    origin_thread: str,
+    head_msg_id: str,
+    persona: str,
+    target: str,
+    content: str,
+    adapter: ChatroomAdapter | None = None,
+) -> dict[str, Any]:
+    """The tool body, separated from FastMCP for testing."""
+    refusal = check_relay_principal(principal, settings.chatroom_relay_principal)
+    if refusal is None:
+        refusal = check_relay_request(
+            origin_project=origin_project,
+            origin_thread=origin_thread,
+            head_msg_id=head_msg_id,
+            persona=persona,
+            target=target,
+            content=content,
+        )
+    if refusal is not None:
+        return refusal
+    assert principal is not None  # check_relay_principal refused None
+    own = adapter is None
+    if adapter is None:
+        adapter = ChatroomAdapter(
+            base_url=settings.conclair_url,
+            timeout=settings.conclair_timeout,
+            principal_socket=settings.conclair_principal_socket or None,
+        )
+    try:
+        return await adapter.relay_post(
+            origin_project=origin_project,
+            origin_thread=origin_thread,
+            head_msg_id=head_msg_id,
+            persona=persona,
+            target=target,
+            content=content,
+            authenticated_principal=principal,
+        )
+    except PrincipalSurfaceUnavailable as e:
+        return relay_error("RelayPrincipalSurfaceUnavailable", str(e))
+    finally:
+        if own:
+            await adapter.close()
+
+
+def register_tools(mcp: FastMCP, settings: Settings) -> None:
+    """Register the relay tool and the M-4 middleware.
+
+    Call only on the authenticated instance.
+    """
+    mcp.add_middleware(RelayCredentialScopeMiddleware(settings))
+
+    @mcp.tool(name=RELAY_TOOL_NAME)
+    async def chatroom_relay_post(
+        origin_project: str,
+        origin_thread: str,
+        head_msg_id: str,
+        persona: str,
+        target: str,
+        content: str,
+    ) -> dict[str, Any]:
+        """Relay a report from the origin thread into a thread it references.
+
+        Only for the mindwire daemon's relay credential. Conclair checks
+        that the origin is not terminal, that ``head_msg_id`` is the origin's
+        last non-relay message whose ``next_participant`` is ``persona``,
+        that ``target`` (a thread id in the same project) was referenced by
+        an authenticated non-relay message, and that this (origin, head,
+        target) was not relayed before. The message is posted as ``report``
+        authored by ``persona`` with a server-built header.
+        """
+        return await relay_post(
+            settings,
+            principal=current_principal(),
+            origin_project=origin_project,
+            origin_thread=origin_thread,
+            head_msg_id=head_msg_id,
+            persona=persona,
+            target=target,
+            content=content,
+        )
