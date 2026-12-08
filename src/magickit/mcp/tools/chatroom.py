@@ -607,6 +607,222 @@ def _settled_refusal(reason: str, detail: str, **details: Any) -> dict[str, Any]
     }
 
 
+# --- close authority: the permission half of the close policies ----------
+#
+# PR-C0 (T-unit4-turn-request-idempotency, Bohr msg-2290 §3 / msg-2292 §1,
+# human ruling msg-2224 A). Every "who may close this" check on the close path
+# lives in this section, and nowhere else in ``_enforce_close_policies``:
+#
+# - ``_author_is_human``                  -- the human may force-close (2)
+# - ``_settled_caller_refusal``           -- carve-out (4): not the human,
+#                                            settings loaded, configured closer
+# - ``_settled_owner_is_author_refusal``  -- carve-out (4): not the owner
+# - ``_settled_identity_refusal``         -- carve-out (4): registered closer,
+#                                            non-human owner (Prismind)
+# - ``_ledger_carve_out_applies``         -- carve-out (3): non-human non-owner
+#                                            on a driver-opened ledger thread
+#
+# ``_enforce_close_policies`` calls each of them at the point it always made
+# that check, because the order in which a refusal wins is part of its
+# contract (pinned by tests/unit/test_close_policy_golden.py::
+# test_close_policies_match_the_pre_refactor_golden). What it keeps
+# for itself is the state: the fresh APPROVE, whether a reason is required, the
+# ledger verdict, the settled head and the audit notes.
+#
+# ``_close_authority`` runs the same predicates for one stored close, with no
+# state proof at all. It is what an idempotent replay (PR-C) runs every time:
+# the ruling keeps the permission checks on a replay and skips only the state
+# checks.
+#
+# The author is self-declared today: Magickit has no authenticated caller, so
+# these checks compare names (ADR-2026-06-04-18 L73, as cited in ruling
+# msg-2224; I cannot read that ADR's text and have not verified the line). The
+# split keeps the trust boundary where it was rather than widening it, and puts
+# the checks in one place so that an authenticated posting path (mindwire
+# T-role-sessions-cannot-post-to-related-threads ruling C) can swap the
+# principal here once. One check is not here yet: a non-human passing
+# ``naysayer_override_reason`` is refused inside the pure
+# ``_assess_naysayer_gate``, which takes the human set as an argument.
+
+
+def _author_is_human(author: str) -> bool:
+    """Whether ``author`` is the human identity (by name; self-declared)."""
+    return author in HUMAN_IDENTITY_NAMES
+
+
+def _settled_caller_refusal(author: str) -> dict[str, Any] | None:
+    """Carve-out (4), the checks that need no thread: who may ask for it.
+
+    The human closes with ``owner_override_reason`` instead; a deployment with
+    no settings cannot say who is configured; and only a configured closer may
+    use the carve-out (``settled_close.closers`` ships empty).
+    """
+    if _author_is_human(author):
+        return _settled_refusal(
+            REASON_HUMAN_CALLER,
+            "the human closes with owner_override_reason, not this carve-out.",
+            author=author,
+        )
+    if _settings is None:
+        return _settled_refusal(
+            REASON_SETTINGS_UNAVAILABLE, "magickit settings are not loaded."
+        )
+    if author not in _settings.settled_close_closers:
+        # Ships empty: no closer is configured until the Tier-C enablement.
+        return _settled_refusal(
+            REASON_CLOSER_NOT_CONFIGURED,
+            f"{author!r} is not a configured settled_close closer "
+            f"(configured: {list(_settings.settled_close_closers)}).",
+            author=author,
+        )
+    return None
+
+
+def _settled_owner_is_author_refusal(author: str, owner: Any) -> dict[str, Any] | None:
+    """Carve-out (4): the owner needs no carve-out to close their own thread."""
+    if isinstance(owner, str) and owner == author:
+        return _settled_refusal(
+            REASON_OWNER_IS_AUTHOR,
+            "the closer owns this thread and needs no carve-out; close it "
+            "without settled_head_msg_id.",
+            author=author,
+        )
+    return None
+
+
+def _ledger_carve_out_applies(author: str, thread: dict[str, Any]) -> bool:
+    """Carve-out (3)'s caller: a non-human closing someone else's ledger thread.
+
+    The human already has (2), and the owner never needed a bypass at all.
+    """
+    return (
+        not _author_is_human(author)
+        and author != thread.get("owner")
+        and is_pr_gate_ledger_thread(thread)
+    )
+
+
+#: The ``close_sanction.kind`` values Conclair stores (``None`` on the wire is
+#: recorded as ``unspecified``).
+SANCTION_UNSPECIFIED = "unspecified"
+SANCTION_HUMAN_OVERRIDE = "human_override"
+SANCTION_NAYSAYER_APPROVED = "naysayer_approved"
+SANCTION_PR_GATE_LEDGER = "pr_gate_ledger"
+SANCTION_SETTLED_DISPOSITION = "settled_disposition"
+
+REPLAY_AUTHORITY_UNPROVABLE = "ReplayAuthorityUnprovable"
+CLOSE_AUTHORITY_REFUSED = "CloseAuthorityRefusedError"
+
+
+def _unprovable(detail: str, **details: Any) -> dict[str, Any]:
+    return _gate_error(
+        REPLAY_AUTHORITY_UNPROVABLE,
+        f"the authority for this stored close cannot be checked: {detail}",
+        **details,
+    )
+
+
+def _authority_refused(detail: str, **details: Any) -> dict[str, Any]:
+    return _gate_error(
+        CLOSE_AUTHORITY_REFUSED, f"this author may not make this close: {detail}", **details
+    )
+
+
+async def _close_authority(
+    *,
+    author: str,
+    thread: dict[str, Any] | None,
+    kind: Any,
+    owner_override: Any,
+) -> dict[str, Any] | None:
+    """The permission checks for one stored close, and no state proof.
+
+    ``kind`` and ``owner_override`` are what the stored close recorded;
+    ``thread`` is the thread as read *now*, so every check is made against the
+    current owner and tags (Einstein msg-2293: a changed owner refuses the
+    former owner's replay). Returns an error envelope, or ``None`` to allow.
+
+    The table is Bohr msg-2292 §1; each row runs the same predicates the first
+    post ran for that kind (pinned per row by
+    tests/unit/test_close_authority.py::test_each_kind_allows_and_refuses):
+
+    ================================  =========================================
+    stored close                      permission checked now
+    ================================  =========================================
+    ``owner_override=False``,         ``author`` is the current owner
+    kind unspecified / None
+    ``human_override``,               ``author`` is the human
+    ``naysayer_approved``
+    ``pr_gate_ledger``                ``_ledger_carve_out_applies``
+    ``settled_disposition``           ``_settled_caller_refusal``, not the
+                                      owner, ``_settled_identity_refusal``
+    anything else                     refused, ``ReplayAuthorityUnprovable``
+    ================================  =========================================
+
+    "Anything else" includes ``owner_override=True`` with kind unspecified,
+    an unknown or non-string kind, a non-bool ``owner_override`` and a thread
+    that could not be read: fail-closed (pinned by
+    tests/unit/test_close_authority.py::test_unprovable_stored_closes_are_refused).
+
+    A post that does not close the thread has no close authority to check;
+    callers do not call this for one. The closeable-role stage
+    (``_check_close_permitted``) is not repeated here: it is one of the gates
+    every post runs, replay or not.
+    """
+    if not isinstance(thread, dict):
+        return _unprovable("the thread could not be read.", author=author)
+    owner = thread.get("owner")
+    if not isinstance(owner_override, bool):
+        return _unprovable(
+            f"owner_override is {owner_override!r}, not a bool.", author=author
+        )
+    if kind is not None and not isinstance(kind, str):
+        return _unprovable(f"close_sanction kind is {kind!r}.", author=author)
+
+    if owner_override is False:
+        if kind not in (None, SANCTION_UNSPECIFIED):
+            return _unprovable(
+                f"a close without owner_override records kind {kind!r}.",
+                author=author, kind=kind,
+            )
+        if not isinstance(owner, str) or owner != author:
+            return _authority_refused(
+                f"{author!r} is not the thread's owner ({owner!r}).",
+                author=author, owner=owner, kind=kind,
+            )
+        return None
+
+    if kind in (SANCTION_HUMAN_OVERRIDE, SANCTION_NAYSAYER_APPROVED):
+        if not _author_is_human(author):
+            return _authority_refused(
+                f"a {kind} close is the human's; {author!r} is not.",
+                author=author, kind=kind,
+            )
+        return None
+    if kind == SANCTION_PR_GATE_LEDGER:
+        if not _ledger_carve_out_applies(author, thread):
+            return _authority_refused(
+                "the PR-gate ledger carve-out is for a non-human, non-owner "
+                "author on a driver-opened PR-review thread.",
+                author=author, owner=owner, kind=kind,
+            )
+        return None
+    if kind == SANCTION_SETTLED_DISPOSITION:
+        refusal = _settled_caller_refusal(author) or _settled_owner_is_author_refusal(
+            author, owner
+        )
+        if refusal is None:
+            if not isinstance(owner, str) or not owner.strip():
+                return _unprovable("the thread has no owner to check.", author=author)
+            refusal = await _settled_identity_refusal(author=author, owner=owner)
+        return None if refusal is None else refusal["envelope"]
+    return _unprovable(
+        f"owner_override is set and the close records kind {kind!r}, which "
+        "names no permission to check.",
+        author=author, kind=kind,
+    )
+
+
 async def _settled_identity_refusal(*, author: str, owner: str) -> dict[str, Any] | None:
     """The Prismind half of carve-out (4): who closes, and whose thread it is.
 
@@ -737,6 +953,13 @@ async def _enforce_close_policies(
     ``{"action": "proceed", "content": str, "owner_override": bool,
     "owner_override_reason": str | None, "close_sanction": dict | None}``.
 
+    Since PR-C0 every permission check above is one of the predicates in the
+    "close authority" section (``_author_is_human``, ``_settled_caller_refusal``,
+    ``_settled_owner_is_author_refusal``, ``_settled_identity_refusal``,
+    ``_ledger_carve_out_applies``), called at the position it always had; this
+    function keeps the state proofs and the order. ``_close_authority`` runs
+    the same predicates for a stored close without the state proofs.
+
     ``close_sanction`` (D-2) carries *which* of (2) and (3) applied, so the
     audit can tell a sanctioned close from a corrupt row instead of seeing one
     boolean for both. It is the same knowledge the two branches below already
@@ -745,7 +968,7 @@ async def _enforce_close_policies(
     records as ``kind="unspecified"`` -- never a partial claim, because the
     wire refuses those and a refused close would stop the loop.
     """
-    is_human = author in HUMAN_IDENTITY_NAMES
+    is_human = _author_is_human(author)
     gate_enabled = _settings is not None and _settings.naysayer_gate_enabled
     content = body_content
     # Humans may force-close; the flag is harmless when the human is the owner
@@ -757,24 +980,9 @@ async def _enforce_close_policies(
     #    carve-out, and every way it can fail is a refusal (fail-closed).
     settled_requested = settled_head_msg_id != ""
     if settled_requested:
-        if is_human:
-            return _settled_refusal(
-                REASON_HUMAN_CALLER,
-                "the human closes with owner_override_reason, not this carve-out.",
-                author=author,
-            )
-        if _settings is None:
-            return _settled_refusal(
-                REASON_SETTINGS_UNAVAILABLE, "magickit settings are not loaded."
-            )
-        if author not in _settings.settled_close_closers:
-            # Ships empty: no closer is configured until the Tier-C enablement.
-            return _settled_refusal(
-                REASON_CLOSER_NOT_CONFIGURED,
-                f"{author!r} is not a configured settled_close closer "
-                f"(configured: {list(_settings.settled_close_closers)}).",
-                author=author,
-            )
+        caller_refusal = _settled_caller_refusal(author)
+        if caller_refusal is not None:
+            return caller_refusal
 
     # The thread is needed to run the gate, to resolve a human force-close, and
     # to recognise a PR-gate ledger thread — which is every non-trivial case,
@@ -910,13 +1118,9 @@ async def _enforce_close_policies(
                 f"the thread carries {gate_tag!r} but the naysayer gate is disabled, "
                 "so no approving review was checked.",
             )
-        if isinstance(owner, str) and owner == author:
-            return _settled_refusal(
-                REASON_OWNER_IS_AUTHOR,
-                "the closer owns this thread and needs no carve-out; close it "
-                "without settled_head_msg_id.",
-                author=author,
-            )
+        owner_refusal = _settled_owner_is_author_refusal(author, owner)
+        if owner_refusal is not None:
+            return owner_refusal
         grace = timedelta(seconds=_settings.settled_close_grace_seconds)
         settled = assess_settled_disposition(
             thread=thread,
@@ -954,7 +1158,7 @@ async def _enforce_close_policies(
     # 3) PR-gate ledger carve-out (T-pr-gate-ledger-debt msg-1001 §2). Only for
     #    a non-human closing someone else's thread — the human already has (2),
     #    and the owner never needed a bypass at all.
-    if not is_human and author != thread.get("owner") and is_pr_gate_ledger_thread(thread):
+    if _ledger_carve_out_applies(author, thread):
         pr = parse_pr_ref(str(thread.get("title") or ""))
         verdict = (
             await fetch_ledger_verdict(pr)
