@@ -282,6 +282,26 @@ class Settings(BaseSettings):
     # 目録の再構築中は数分詰まる (その間の索引は諦めて warning を残す)。
     precedent_index_timeout_seconds: float = Field(default=30.0, gt=0)
 
+    # 前例の照合 (web/decision_precedents.py と web/precedent_search.py、判例による
+    # 一次対応 単位 2)。材料の PUT の直後に裏で、類似の判例を Prismind で探し、
+    # Lexora に当てはまるかと引用を出させ、引用を判例の本文と突き合わせてから
+    # カードに出す。失敗はヒント無し (カードは今までどおり)。
+    precedent_match_enabled: bool = Field(default=True)
+    # 照合に使う Lexora の tier。設計の未決事項「light は引用の検証で落ちる率が
+    # 高いと見ているが未計測」→ 設定値にして既定は medium (仮置き)。
+    precedent_match_tier: str = Field(default="medium", min_length=1)
+    # Prismind から取る判例の数 = Lexora に渡す数 (設計 §B の「上位 5 件」)。
+    precedent_match_candidates: int = Field(default=5, ge=1, le=10)
+    # Lexora 1 回の上限。medium は推論の分だけ長い。裏で走る (カード) か、
+    # 呼び手が待つ (MCP の precedent_search) かのどちらか。
+    precedent_match_timeout_seconds: float = Field(default=90.0, gt=0)
+    # Prismind の検索 1 回の上限。1 worker 直列で、目録の再構築中は数分詰まる
+    # (その間は「照合できない」を返す。0 件とは言わない)。
+    precedent_search_timeout_seconds: float = Field(default=15.0, gt=0)
+    # 画面を開いた時点で照合が終わっていなければ待つ秒数。間に合わなければ
+    # ヒント無しで描き、照合は裏で続ける (次に開いたときに出る)。
+    precedent_hint_wait_seconds: float = Field(default=2.0, ge=0)
+
     # 判断ページの「簡潔版」ボタン。人がボタンを押したときだけ走る ∴ 既定は
     # 有効 (digest の sweeper が既定 off なのは、誰も頼んでいないのに GPU を
     # 使い始める唯一のものだったから。こちらは押されるまで何もしない)。
@@ -796,6 +816,18 @@ class Settings(BaseSettings):
                     "precedent_index_timeout_seconds",
                     "precedent_index_timeout_seconds",
                 ),
+                ("precedent_match_enabled", "precedent_match_enabled"),
+                ("precedent_match_tier", "precedent_match_tier"),
+                ("precedent_match_candidates", "precedent_match_candidates"),
+                (
+                    "precedent_match_timeout_seconds",
+                    "precedent_match_timeout_seconds",
+                ),
+                (
+                    "precedent_search_timeout_seconds",
+                    "precedent_search_timeout_seconds",
+                ),
+                ("precedent_hint_wait_seconds", "precedent_hint_wait_seconds"),
             ):
                 if yaml_key in decisions_cfg:
                     flat_config[field] = decisions_cfg.get(yaml_key)

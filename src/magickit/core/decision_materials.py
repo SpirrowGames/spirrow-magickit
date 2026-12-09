@@ -54,6 +54,13 @@ _LATE_COLUMNS = (
     # magickit は判定しない (T-decision-page-warns-unspawnable-next-participant
     # msg-2076 D1 v0.3)。届かなければ NULL = 「確認できなかった」。
     ("spawn_blocked_json", "TEXT"),
+    # どの人止めか (mindwire ``conductor.human_stop``。``already_reviewed`` = R6 の
+    # 注記、``guard_i_redirect`` = guard (i) の書き戻し) と、R6 の注記が名指す PR。
+    # 判例による一次対応 (設計 2026-12-09 §B) の定型文の下書きにだけ使う。mindwire が
+    # 本文の書き手の文字列から分類して送る ∴ magickit は本文を読み直さない。
+    # 値は解釈せず保存し、届かなければ NULL (= 下書きを作らない)。
+    ("human_stop", "TEXT"),
+    ("human_stop_pr_ref", "TEXT"),
 )
 
 
@@ -188,6 +195,8 @@ class DecisionMaterialStore:
                 jev_json       TEXT,
                 rules_hash     TEXT,
                 spawn_blocked_json TEXT,
+                human_stop     TEXT,
+                human_stop_pr_ref TEXT,
                 question       TEXT,
                 options_json   TEXT,
                 recommendation TEXT,
@@ -265,6 +274,8 @@ class DecisionMaterialStore:
         rules_hash: str | None = None,
         rules: list[dict[str, str]] | None = None,
         spawn_blocked: dict[str, str] | None = None,
+        human_stop: str | None = None,
+        human_stop_pr_ref: str | None = None,
         options: list[dict[str, Any]] | None,
         recommendation: str | None,
         recommendation_reason: str | None,
@@ -353,10 +364,11 @@ class DecisionMaterialStore:
                 INSERT OR REPLACE INTO decision_materials (
                     project, thread_id, head_msg_id, signature, stop_reason,
                     parked_lane, operator_task, protocol_violation, jev_json,
-                    rules_hash, spawn_blocked_json, question, options_json,
+                    rules_hash, spawn_blocked_json, human_stop, human_stop_pr_ref,
+                    question, options_json,
                     recommendation, recommendation_reason, unknowns_json,
                     stored_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     project,
@@ -370,6 +382,8 @@ class DecisionMaterialStore:
                     jev_json,
                     rules_hash,
                     spawn_blocked_json,
+                    human_stop,
+                    human_stop_pr_ref,
                     question,
                     options_json,
                     recommendation,
@@ -502,7 +516,8 @@ class DecisionMaterialStore:
                 """
                 SELECT project, thread_id, head_msg_id, signature, stop_reason,
                        parked_lane, operator_task, protocol_violation, jev_json,
-                       rules_hash, spawn_blocked_json, question, options_json,
+                       rules_hash, spawn_blocked_json, human_stop, human_stop_pr_ref,
+                       question, options_json,
                        recommendation, recommendation_reason, unknowns_json,
                        stored_at
                 FROM decision_materials
@@ -533,6 +548,8 @@ class DecisionMaterialStore:
                 if row["spawn_blocked_json"]
                 else None
             ),
+            "human_stop": row["human_stop"],
+            "human_stop_pr_ref": row["human_stop_pr_ref"],
             "question": row["question"],
             "options": (
                 json.loads(row["options_json"]) if row["options_json"] else None

@@ -1,0 +1,25 @@
+{#
+  「前例どおり送る」の form — 判断 form の外に置き, ヒントの欄のボタンが
+  `form="decision-precedent-apply"` で送る (form は入れ子にできない).
+  判例による一次対応 単位 2 (C).
+
+  送る中身はヒントの欄に表示した提案そのもの (選択肢・下書き・宛先).
+  宛先は画面に出ている apply_target. 判断 form と同じ action・同じ opt-in
+  (`_decision_form=1`) ∴ 同じ投稿の検査をすべて通る (近道はない).
+  判例の欄は既定 (常設にしない・このプロジェクト) で送る ∴ この裁定も判例として
+  残り, 提案どおりだったかが記録される.
+#}
+<form method="post"
+      action="/ui/projects/{{ project }}/threads/{{ thread_id }}/messages"
+      id="decision-precedent-apply"
+      class="decision-precedent-form"
+      accept-charset="UTF-8">
+  <input type="hidden" name="_decision_form" value="1">
+  <input type="hidden" name="type" value="decide">
+  <input type="hidden" name="author" value="human">
+  <input type="hidden" name="_return_to" value="{{ return_to }}">
+  <input type="hidden" name="content" value="{{ prec_hint.content_value }}">
+  <input type="hidden" name="_freeform" value="{{ prec_hint.draft_freeform }}">
+  <input type="hidden" name="next_participant" value="{{ prec_hint.apply_target }}">
+  <input type="hidden" name="{{ prec.field_scope }}" value="{{ prec.default_scope }}">
+</form>

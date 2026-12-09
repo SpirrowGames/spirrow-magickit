@@ -206,6 +206,12 @@
     {% if material.jev %}
       <div class="decision-jev">Jev: should_ask_human={{ material.jev.should_ask_human }}（未検証、AUC 未確立）— {{ material.jev.rule }}</div>
     {% endif %}
+    {# 前例のヒント (判例による一次対応 単位 2 §C)。Jev の行の近くに出す.
+       「前例どおり送る」はこの form の外の別 form (下の precedent_apply_form)
+       を `form=` 属性で送る (form は入れ子にできない). #}
+    {% if prec_hint %}
+      {% include "partials/precedent_hint.html" %}
+    {% endif %}
     {% if material.recommendation or material.recommendation_reason %}
       {# Every meaningful line is written as ONE physical line so no
          template indentation leaks into the box. The ``{%- -%}``
@@ -308,6 +314,9 @@
   {% endif %}
   <button type="submit" class="decision-submit">送信</button>
 </form>
+{% if prec_hint and prec_hint.can_apply and prec %}
+  {% include "partials/precedent_apply_form.html" %}
+{% endif %}
 {% elif thread_write_state == "closed" %}
   <p style="margin-top:1.5rem;color:#57606a;">
     このスレッドはすでにクローズされています ({{ thread_status }}).
