@@ -1,0 +1,102 @@
+{% extends "base.html" %}
+
+{% block title %}前例どおりまとめて送る - Magickit{% endblock %}
+
+{#
+  まとめて承認 (判例による一次対応 単位 3、web/decision_bulk.py).
+  前例のヒントが当たった判断を, 送る本文つきで並べる. チェックを付けたものだけを,
+  1 件ずつ判断ページのフォームと同じルート関数で送る. 既定はどれもチェックなし.
+#}
+{% block head %}
+<style>
+  .bulk-row { border: 1px solid var(--border, #d0d7de); border-radius: 8px; padding: 0.75rem 1rem; margin: 0 0 1rem; background: var(--surface, #fff); overflow-wrap: anywhere; }
+  .bulk-row-head { display: flex; gap: 0.75rem; align-items: baseline; flex-wrap: wrap; }
+  .bulk-row-head h2 { font-size: 1rem; margin: 0; }
+  .bulk-pick { display: inline-flex; gap: 0.4rem; align-items: center; font-weight: 600; min-height: 2.25rem; }
+  .bulk-pick input { width: 1.25rem; height: 1.25rem; }
+  .bulk-meta { color: var(--muted, #57606a); font-size: 0.8125rem; }
+  .bulk-question { margin: 0.4rem 0; }
+  .bulk-body-label { margin: 0.6rem 0 0.2rem; font-weight: 600; }
+  .bulk-body { margin: 0; padding: 0.5rem 0.75rem; background: var(--code-bg, #f6f8fa); border-radius: 6px; white-space: pre-wrap; font-family: inherit; }
+  .bulk-actions { padding: 0.75rem 0; display: flex; flex-wrap: wrap; gap: 0.5rem 0.75rem; align-items: center; }
+  .bulk-result { margin: 0 0 0.6rem; }
+  .bulk-result-sent { color: var(--ok-text, #1a7f37); }
+  .bulk-result-skipped, .bulk-result-refused { color: var(--high-text, #cf222e); }
+</style>
+{% include "partials/precedent_hint_styles.html" %}
+{% endblock %}
+
+{% block content %}
+<div class="page-header">
+    <h1>前例どおりまとめて送る</h1>
+    <p class="subtitle">
+        前例のヒントが当たり、そのまま送れる判断だけを並べています。送られる本文を読んで、送るものにチェックを付けてください。
+        1 件ずつ、判断ページから送るときと同じ検査を通ります。表示した後にスレッドや判断材料が変わったものは送りません。
+    </p>
+    <p><a href="/dashboard/decisions">← やることへ戻る</a></p>
+</div>
+
+{% if error %}
+<div class="alert alert-error" role="alert">{{ error }}</div>
+{% endif %}
+{% for notice in notices or [] %}
+<div class="alert alert-error" role="status">やることの一部を読めませんでした（{{ notice }}）。ここに無い判断があるかもしれません。</div>
+{% endfor %}
+
+{% if results is not none %}
+<section aria-label="送った結果">
+    <h2>送った結果</h2>
+    {% for r in results %}
+    <p class="bulk-result bulk-result-{{ r.outcome }}">
+        {{ r.item.project }} / {{ r.item.thread_id }}:
+        {% if r.outcome == "sent" %}
+            送りました{% if r.msg_id %}（{{ r.msg_id }}）{% endif %}。
+            {% if r.href %}<a href="{{ r.href }}">スレッドで確認する →</a>{% endif %}
+        {% elif r.outcome == "skipped" %}
+            送りませんでした。{{ r.message }}
+        {% else %}
+            送れませんでした。{{ r.message }}
+        {% endif %}
+    </p>
+    {% endfor %}
+    <p><a href="{{ page_path }}">残りを見る</a> ／ <a href="/dashboard/decisions">やることへ戻る</a></p>
+</section>
+{% elif rows %}
+<form method="post" action="{{ page_path }}" accept-charset="UTF-8">
+    {% for row in rows %}
+    {% set i = loop.index0 %}
+    <article class="bulk-row">
+        <div class="bulk-row-head">
+            <label class="bulk-pick"><input type="checkbox" name="pick" value="{{ i }}"> 送る</label>
+            <h2><a href="{{ row.href }}">{{ row.project }} / {{ row.title }}</a></h2>
+            <span class="bulk-meta">{{ row.lane_label }} · {{ row.head_msg_id }}</span>
+        </div>
+        {% if row.question %}
+        <p class="bulk-question"><strong>聞かれていること:</strong> <span class="pre-wrap">{{ row.question }}</span></p>
+        {% endif %}
+        <div class="decision-precedent" role="note">
+            {% with prec_hint = row.hint %}{% include "partials/precedent_hint_source.html" %}{% endwith %}
+            {% if row.hint.recipient_dropped %}
+            <div class="decision-precedent-line">提案の宛先は宛先の候補にないため外しました。</div>
+            {% endif %}
+        </div>
+        <p class="bulk-body-label">送られる本文（宛先: {{ row.next_participant or "送らない" }}）</p>
+        <pre class="bulk-body">{{ row.body }}</pre>
+        <input type="hidden" name="p{{ i }}" value="{{ row.project }}">
+        <input type="hidden" name="t{{ i }}" value="{{ row.thread_id }}">
+        <input type="hidden" name="h{{ i }}" value="{{ row.head_msg_id }}">
+        <input type="hidden" name="fp{{ i }}" value="{{ row.material_fp }}">
+        <input type="hidden" name="c{{ i }}" value="{{ row.content_value }}">
+        <input type="hidden" name="f{{ i }}" value="{{ row.draft_freeform }}">
+        <input type="hidden" name="n{{ i }}" value="{{ row.next_participant }}">
+    </article>
+    {% endfor %}
+    <div class="bulk-actions">
+        <button type="submit" class="btn btn-primary btn-lg">チェックしたものを送る</button>
+        <span class="bulk-meta">一度に {{ max_items }} 件まで。送るのはチェックを付けたものだけです。</span>
+    </div>
+</form>
+{% elif not error %}
+<p class="empty-ok">いま前例どおりに送れる判断はありません。</p>
+{% endif %}
+{% endblock %}

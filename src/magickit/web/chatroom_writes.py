@@ -156,6 +156,9 @@ async def _render_decision_error(
     # に備え、モジュールロード時の相互依存を作らない。
     from magickit.web.decisions import _render_decision_error_page
 
+    # まとめて承認 (``decision_bulk``) は 1 件ずつこのルートを呼び、拒否の理由を
+    # 1 行で出す。描画した HTML から読み取らずに済むよう、同じ文言をここに残す。
+    request.state.decision_error = error_message
     return await _render_decision_error_page(
         request,
         project=project,

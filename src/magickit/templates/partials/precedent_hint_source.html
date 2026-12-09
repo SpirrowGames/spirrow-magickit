@@ -1,0 +1,27 @@
+{#
+  前例のヒントの「何に基づく提案か」(前例か定型文か)。判断ページのヒントの欄
+  (partials/precedent_hint.html) と、まとめて承認 (decision_bulk.html) が同じものを出す.
+  受け取るもの: prec_hint (decision_precedents.card_context の dict).
+#}
+  {% if prec_hint.kind == "precedent" and prec_hint.match %}
+    <div class="decision-precedent-line">
+      <strong>前例</strong>
+      {% if prec_hint.match_url %}<a href="{{ prec_hint.match_url }}">{{ prec_hint.match.label }}</a>{% else %}{{ prec_hint.match.label }}{% endif %}
+      （{{ prec_hint.match.project }} / {{ prec_hint.match.decide_msg_id or "-" }}、{% if prec_hint.match.status == "standing" %}常設{% else %}参考{% endif %}）
+    </div>
+    <blockquote class="decision-precedent-quote"><span class="pre-wrap">{{ prec_hint.match.quote }}</span></blockquote>
+    {% if prec_hint.match.principle %}
+      <div class="decision-precedent-line">原則: <span class="pre-wrap">{{ prec_hint.match.principle }}</span></div>
+    {% endif %}
+  {% else %}
+    <div class="decision-precedent-line">
+      <strong>定型文</strong>
+      {% if prec_hint.template == "already_reviewed" %}
+        この head はゲート済みのため、ゲートを撃っていません（R6）。もう一度ゲートに回す下書きです。
+      {% elif prec_hint.template == "absent_next" %}
+        直前の投稿に NEXT がありませんでした（absent_next）。
+      {% elif prec_hint.template == "guard_i_merged" %}
+        guard (i) で止まりました。対象の PR {{ prec_hint.pr_ref }} は merge 済みです。
+      {% endif %}
+    </div>
+  {% endif %}

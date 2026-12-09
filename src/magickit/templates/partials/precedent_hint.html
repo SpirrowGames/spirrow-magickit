@@ -11,36 +11,9 @@
     (この欄のボタン、または下の「送信」). どちらも同じ投稿の検査を通る.
   - リンクは label の外 (I-21). 自動エスケープを外すフィルタは使わない.
 #}
-<style>
-  .decision-precedent { background: #ddf4ff; border: 1px solid #54aeff; color: #0a3069; padding: 0.6rem 0.9rem; border-radius: 6px; margin: 1rem 0; overflow-wrap: anywhere; }
-  .decision-precedent .decision-precedent-quote { margin: 0.4rem 0; padding: 0.2rem 0.6rem; border-left: 3px solid #54aeff; background: #ffffff; color: #24292f; }
-  .decision-precedent .decision-precedent-line { margin: 0.2rem 0; }
-  .decision-precedent .decision-precedent-note { margin: 0.4rem 0 0; font-size: 0.8125rem; color: #57606a; }
-  .decision-precedent .decision-precedent-apply { margin-top: 0.4rem; min-height: 2.25rem; padding: 0.3rem 0.9rem; font-size: 0.9375rem; border-radius: 6px; border: 1px solid #0969da; background: #0969da; color: #ffffff; cursor: pointer; }
-</style>
+{% include "partials/precedent_hint_styles.html" %}
 <div class="decision-precedent" role="note">
-  {% if prec_hint.kind == "precedent" and prec_hint.match %}
-    <div class="decision-precedent-line">
-      <strong>前例</strong>
-      {% if prec_hint.match_url %}<a href="{{ prec_hint.match_url }}">{{ prec_hint.match.label }}</a>{% else %}{{ prec_hint.match.label }}{% endif %}
-      （{{ prec_hint.match.project }} / {{ prec_hint.match.decide_msg_id or "-" }}、{% if prec_hint.match.status == "standing" %}常設{% else %}参考{% endif %}）
-    </div>
-    <blockquote class="decision-precedent-quote"><span class="pre-wrap">{{ prec_hint.match.quote }}</span></blockquote>
-    {% if prec_hint.match.principle %}
-      <div class="decision-precedent-line">原則: <span class="pre-wrap">{{ prec_hint.match.principle }}</span></div>
-    {% endif %}
-  {% else %}
-    <div class="decision-precedent-line">
-      <strong>定型文</strong>
-      {% if prec_hint.template == "already_reviewed" %}
-        この head はゲート済みのため、ゲートを撃っていません（R6）。もう一度ゲートに回す下書きです。
-      {% elif prec_hint.template == "absent_next" %}
-        直前の投稿に NEXT がありませんでした（absent_next）。
-      {% elif prec_hint.template == "guard_i_merged" %}
-        guard (i) で止まりました。対象の PR {{ prec_hint.pr_ref }} は merge 済みです。
-      {% endif %}
-    </div>
-  {% endif %}
+  {% include "partials/precedent_hint_source.html" %}
   <div class="decision-precedent-line">
     提案: {% if prec_hint.option_id %}選択肢 {{ prec_hint.option_id }}{% else %}選択肢を選ばない（自由記述だけ）{% endif %}
     ／ 宛先: {{ prec_hint.apply_target or "送らない" }}

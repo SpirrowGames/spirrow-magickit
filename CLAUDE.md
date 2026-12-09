@@ -604,6 +604,20 @@ Takahito 2026-12-06:「NEXT は僕の裁定時点で決まっている。デフ�
 - 設定: `decisions.precedent_match_*` (tier の既定は medium = 設計の仮置き) /
   `precedent_search_timeout_seconds` / `precedent_hint_wait_seconds`
 
+#### まとめて承認 (`web/decision_bulk.py`, `/dashboard/decisions/bulk`)
+
+単位 3。やることの判断のうち「前例どおり送る」を出せるもの (判断ページのボタンと同じ条件) を、
+送られる本文 (`post_message` と同じ `_compose_decision_body` → `_maybe_append_next`) つきで並べる。
+行は詳細ペインと同じ `board.build_item_detail` から作る ∴ 画面の提案は判断ページの提案と同じ。
+
+- **チェックは既定で付けない。** 送るのは人がチェックして押したものだけ
+- **1 件ずつ `chatroom_writes.post_message` (ルート関数そのもの) を呼ぶ。** 検査 (I-20・起動できない宛先・
+  role・close の gate・判例の記録) はそこで 1 件ごとに走る。拒否の文言は `_render_decision_error` が
+  `request.state.decision_error` に残し、それを結果に 1 行出す。1 件の拒否で残りは止めない
+- 送る直前に 1 件ずつ「表示したときから動いていない」を確かめる (`_moved_since_shown`: head・材料の
+  指紋 = ヒントの `material_fp`・人の番)。同じ POST の再送は 1 度目の投稿で head が動く ∴ 送らない
+- form がおかしければ (範囲外の行・欠けた値・同じスレッド 2 回・上限 30 件超) 何も送らず 400
+
 **読めないものは空欄にしない。** Conclair が読めなければ「0 件」ではなく判定不能と書く。
 
 ### 停止 = 止まっている / 止まりかけているもの (`/dashboard/stops`)
