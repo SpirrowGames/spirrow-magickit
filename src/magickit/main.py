@@ -43,6 +43,7 @@ from magickit.web import digest_router as chatroom_digest_router
 from magickit.web import (
     board_router,
     chatroom_view_router,
+    decision_bulk_router,
     decision_summary_router,
     decisions_router,
     deploys_router,
@@ -356,6 +357,9 @@ def create_app() -> FastAPI:
     # the judgement page's are two (`/{project}/{thread_id}`) -- so the
     # split is by shape, not by registration order.
     app.include_router(board_router)
+    # まとめて承認 (判例による一次対応 単位 3): `/dashboard/decisions/bulk`。
+    # 1 セグメント ∴ 判断ページ (2) とは形で分かれる。板の `/_board` 等とも別の名前。
+    app.include_router(decision_bulk_router)
 
     # PR 一覧: org の open PR から「マージ待ち」と「停滞」を。The board
     # reads an allowlist; this page reads the whole org (web/prs.py says why).

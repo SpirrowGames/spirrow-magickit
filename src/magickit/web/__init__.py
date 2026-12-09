@@ -11,6 +11,7 @@ from magickit.web.chatroom_digest import router as digest_router
 from magickit.web.chatroom_proxy import close_client, router
 from magickit.web.chatroom_view import router as chatroom_view_router
 from magickit.web.chatroom_writes import router as writes_router
+from magickit.web.decision_bulk import router as decision_bulk_router
 from magickit.web.decision_summary import router as decision_summary_router
 from magickit.web.decisions import router as decisions_router
 from magickit.web.deploys import router as deploys_router
@@ -34,6 +35,7 @@ __all__ = [
     "precedents_router",
     "ops_router",
     "board_router",
+    "decision_bulk_router",
     "prs_router",
     "stops_router",
     "stops_view_router",

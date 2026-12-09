@@ -591,6 +591,9 @@ def card_context(
         "recipient": recipient,
         "recipient_dropped": recipient_dropped,
         "pr_ref": hint.pr_ref,
+        # まとめて承認 (単位 3) が、送る直前に「表示したときから動いていない」を確かめる。
+        "head_msg_id": hint.head_msg_id,
+        "material_fp": hint.material_fp,
     }
 
 
