@@ -445,6 +445,16 @@ class Settings(BaseSettings):
     # the ref. Read only when executor_pool_enabled is true.
     executor_tag_pat_env: str = Field(default="GITHUB_MCP_PAT_IMPLEMENTER")
 
+    # T48 stage 1 (spirrow-magickit/T-T48-stage1-identity-exclusive-claim):
+    # identity exclusive claim. OFF by default, and OFF means the claim tools
+    # are *not registered* (same shape as executor_pool_enabled's INV-0).
+    # Pin: tests/unit/test_identity_claim.py::test_tools_absent_when_disabled.
+    identity_claim_enabled: bool = Field(default=False)
+    # Read-time liveness: a claim whose last heartbeat (or claim time) is
+    # older than this is reported ``unknown``. Display only -- nothing is
+    # released or changed because of it.
+    identity_claim_stale_seconds: int = Field(default=300, gt=0)
+
     # 停止監視 (stall ledger) の途絶を Discord に知らせる watcher
     # (core/stop_ledger_watch.py)。URL は秘密なので YAML (repo に入る) ではなく
     # env ``MAGICKIT_STOP_LEDGER_DISCORD_WEBHOOK_URL`` で渡すのが本筋

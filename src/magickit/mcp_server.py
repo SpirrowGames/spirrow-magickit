@@ -11,6 +11,7 @@ import os
 from fastmcp import FastMCP
 
 from magickit.config import get_settings
+from magickit.identity_claim import tools as identity_claim_tools
 
 # Import tool modules (will be registered via decorators)
 from magickit.mcp.tools import (
@@ -182,6 +183,10 @@ rather than calling individual services separately.""",
     # ADR-2026-10-09-23 unit 4 (Magickit side). INV-0: registers nothing
     # unless settings.executor_pool_enabled is true.
     executor.register_tools(mcp, settings)
+
+    # T48 stage 1 (spirrow-magickit/T-T48-stage1-identity-exclusive-claim):
+    # registers nothing unless settings.identity_claim_enabled is true.
+    identity_claim_tools.register_tools(mcp, settings)
 
     # Expose github-mcp via passthrough dispatcher (no-op unless PAT set)
     _install_github(mcp)
