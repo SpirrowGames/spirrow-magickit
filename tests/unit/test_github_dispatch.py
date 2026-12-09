@@ -147,7 +147,9 @@ class TestMergeBlockReason:
     def test_custom_protected_set(self, monkeypatch):
         monkeypatch.setenv(_PROTECTED_BASE_ENV, "release")
         assert _merge_block_reason("release") is not None
-        assert _merge_block_reason("main") is None  # no longer protected
+        # main stays a human's merge whatever the variable says
+        # (T-pr-page-misses-develop-merges D1: human_merge_bases).
+        assert _merge_block_reason("main") is not None
 
 
 class TestPrBaseRef:

@@ -55,6 +55,26 @@ def fresh_board_pr_read(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_loop_merge_read(monkeypatch):
+    """The inbox reads ``/dashboard/prs``'s overview for the ループ merge 停滞
+    card; in the unit env that would be a github-mcp round trip per test.
+
+    Default: an empty overview (no open PRs, no notice). Tests of the card
+    itself restore the real seam (``tests/unit/test_loop_merge_stuck.py``).
+    """
+    from datetime import datetime, timezone
+
+    from magickit.web import prs as prs_module
+
+    async def _empty(settings):
+        return prs_module.Overview(
+            checked_at=datetime.now(timezone.utc), rows=[], approved=set(), notices=[]
+        ), []
+
+    monkeypatch.setattr(board_module, "_loop_merge_overview", _empty)
+
+
+@pytest.fixture(autouse=True)
 def stub_decision_identity_lookup(monkeypatch):
     """Default the *decision page's* identity lookup to "registered".
 
