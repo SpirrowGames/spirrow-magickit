@@ -261,6 +261,29 @@ def protected_base_branches() -> frozenset[str]:
     return frozenset(b.strip() for b in raw.split(",") if b.strip())
 
 
+#: Bases a human merges whatever ``GITHUB_PROTECTED_BASE_BRANCHES`` says.
+#: The env var can add bases; it cannot take ``main`` away. Dropping
+#: ``main`` from the variable used to put main-bound PRs on the loop's
+#: merge list and let the dispatcher forward their merge.
+_ALWAYS_HUMAN_MERGE_BASES = frozenset({"main"})
+
+
+def human_merge_bases() -> frozenset[str]:
+    """Bases the dispatcher refuses to merge into and a human merges.
+
+    :func:`protected_base_branches` plus ``main``, unconditionally. Both
+    the merge refusal (:func:`_merge_block_reason`) and ``/dashboard/prs``
+    (:func:`magickit.web.prs.split_approved`) read this one function, so
+    "the AI may not merge this" and "a human merges this" stay one
+    definition.
+
+    Pinned by ``tests/unit/test_human_merge_bases.py::
+    test_main_is_human_merge_even_when_env_omits_it`` and
+    ``::test_dispatcher_refuses_main_when_env_omits_it``.
+    """
+    return protected_base_branches() | _ALWAYS_HUMAN_MERGE_BASES
+
+
 def _policy_block(reason: str, base_ref: str | None) -> dict:
     """Envelope for an op refused by local policy (distinct from an upstream error)."""
     return {"error": reason, "blocked_by": "policy", "base_ref": base_ref}
@@ -309,7 +332,7 @@ async def _pr_base_ref(arguments: dict[str, Any], pat: str) -> str | None:
 
 def _merge_block_reason(base_ref: str | None) -> str | None:
     """Reason to refuse a merge into ``base_ref``, or None to allow it."""
-    protected_set = protected_base_branches()
+    protected_set = human_merge_bases()
     protected = sorted(protected_set)
     if base_ref is None:
         return (

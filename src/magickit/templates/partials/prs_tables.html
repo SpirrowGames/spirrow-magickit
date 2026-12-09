@@ -26,7 +26,8 @@
             <code>{{ item.row.repo }}</code>
             <a href="{{ item.row.html_url }}" target="_blank" rel="noopener noreferrer">#{{ item.row.number }} {{ item.row.title }}</a>
             <span class="prs-age" title="{{ item.row.updated_at | jst }}">{{ item.row.updated_at | ago }}</span>
-            {% if item.stale %}<strong>{{ stale_label }}以上止まっています — ループが merge できていません。要調査</strong>{% endif %}
+            {% if item.stale %}<strong>{{ stale_label }}以上止まっています — ループが merge できていません。要調査</strong>
+            <span class="prs-stuck-reason">（{{ item.stuck_reason }}）</span>{% endif %}
         </li>
     {% endfor %}
     </ul>

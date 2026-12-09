@@ -137,7 +137,7 @@ from magickit.mcp.pr_gate_ledger import (
 )
 from magickit.mcp.tools import chatroom as chatroom_tools
 from magickit.utils.logging import get_logger
-from magickit.web import board_verimend, decisions, identity, ops
+from magickit.web import board_verimend, decisions, identity, ops, prs
 from magickit.web.deps import JST, parse_ts, templates
 
 logger = get_logger(__name__)
@@ -156,6 +156,7 @@ KIND_LABELS = {
     "deploy": "承認",
     "loop": "ループ",
     "merge": "マージ",
+    "loop_merge_stuck": "ループ merge 停滞",
     "summon": "Summon",
     "verimend": "verimend",
 }
@@ -169,7 +170,8 @@ KIND_LABELS = {
 #: verimend (夜間 run の escalation) は人手タスクで、operator 作業 (2.5) の下・
 #: ループの上。
 _KIND_ORDER = {
-    "summon": -1, "deploy": 0, "decision": 1, "merge": 2, "verimend": 2.7, "loop": 3,
+    "summon": -1, "deploy": 0, "decision": 1, "merge": 2,
+    "loop_merge_stuck": 2.6, "verimend": 2.7, "loop": 3,
 }
 
 #: 判断カードが「何を頼んでいるか」。``kind`` は ``"decision"`` のまま
@@ -211,6 +213,10 @@ _ASK_ORDER = {
 
 INBOX_DECISION = "decision"
 INBOX_HUMAN_TASK = "human_task"
+
+#: ループが merge しないまま ``prs_stale_hours`` を超えた develop 宛ての PR
+#: (:func:`_collect_loop_merge_stuck`)。
+KIND_LOOP_MERGE_STUCK = "loop_merge_stuck"
 INBOX_MERGE_WAIT = "merge_wait"
 
 #: (値, 表示名)。並びがそのまま絞り込みの並び。
@@ -227,7 +233,8 @@ def inbox_type_of(kind: str, ask: str | None) -> str | None:
 
     - 判断 (Tier-C / ASK) と deploy 承認 → 判断。承認も人の判断で、
       押せるのは人だけ。
-    - operator 作業・宛先誤り・Summon・verimend → 人手タスク。どれも「人が
+    - operator 作業・宛先誤り・Summon・verimend・ループ merge 停滞 → 人手
+      タスク。どれも「人が
       手を動かすまで進まない」もので、選択肢を選ぶ判断ではない。
     - merge 待ち (lane ``merge_wait`` / 旧マージ lane) → merge 待ち。
     - ループ → ``None`` (停止ページの担当)。
@@ -236,7 +243,7 @@ def inbox_type_of(kind: str, ask: str | None) -> str | None:
         return None
     if kind == "merge":
         return INBOX_MERGE_WAIT
-    if kind in ("summon", board_verimend.KIND):
+    if kind in ("summon", board_verimend.KIND, KIND_LOOP_MERGE_STUCK):
         return INBOX_HUMAN_TASK
     if kind == "deploy":
         return INBOX_DECISION
@@ -1599,6 +1606,9 @@ def _gone_reason(row: dict[str, Any], live: _Live) -> str:
     if kind == "summon":
         return "Summon が解除されました（または別のスレッドに移りました）"
 
+    if kind == KIND_LOOP_MERGE_STUCK:
+        return "ループ merge 待ちから外れました（merge / close / 承認が外れた など）"
+
     if kind == "merge":
         # マージ カードは PR が MERGED / CLOSED になれば live 集合から
         # 落ちる。理由は GitHub に残るので board 側で断定しない ——— 「PR
@@ -1837,6 +1847,106 @@ async def _collect_parked_cards(
         )
         await _list_parked_threads(adapter, unread, live)
     _cards_from_parked(snapshot, live, now=now)
+
+
+# --- ループ merge 停滞 ----------------------------------------------------
+#
+# ``/dashboard/prs`` の「ループの merge 待ち」で「要調査」になった PR を、
+# 受信箱の人手タスクにも出す。PR ページを開かないと気づけなかった
+# (cognilens #8 が 13 時間、lexora #134 が 2 日)。判定は PR ページと同じ
+# ``prs.loop_merge_items`` で、読み取りも PR ページと同じ ``prs.get_overview``
+# (キャッシュは共有、期限切れ・未生成ならその場で読み直す) ——— PR ページを
+# 誰も開いていなくても、受信箱の描画だけで GitHub を読み直す
+# (``tests/unit/test_loop_merge_stuck.py::
+# test_card_appears_from_inbox_alone_with_an_empty_pr_cache`` /
+# ``::test_expired_cache_is_reread_and_a_merged_pr_takes_its_card_away``)。
+
+#: PR 一覧が読めなかったときの notice。カードを黙って消さず、黙って前の
+#: 結果を使い回さず、未確認だと言う。
+LOOP_MERGE_UNREAD_NOTICE = "PR 一覧を読めず、ループ merge 停滞は未確認です"
+
+
+async def _loop_merge_overview(
+    settings: Settings,
+) -> tuple[prs.Overview | None, list[str]]:
+    """``prs.get_overview`` そのもの。tests/unit/conftest.py が差し替える継ぎ目。"""
+    return await prs.get_overview(settings)
+
+
+def _thread_naming_pr(
+    live: _Live, owner: str, repo: str, number: int
+) -> tuple[str, str] | None:
+    """この描画で読んだスレッドのうち、題名がこの PR を名指すもの。
+
+    受信箱の他の種類が読んだスレッドを使い回すだけで、追加で読まない。
+    名指すものが無ければ ``None`` (スレッドのリンクを出さない)。
+    """
+    for (project, thread_id), thread in sorted(live.threads.items()):
+        ref = parse_pr_ref(str(thread.get("title") or ""))
+        if ref is not None and (ref.owner, ref.repo, ref.number) == (owner, repo, number):
+            return project, thread_id
+    return None
+
+
+async def _collect_loop_merge_stuck(
+    settings: Settings, live: _Live, *, now: datetime
+) -> None:
+    """``prs_stale_hours`` を超えてループが merge しない PR を人手タスクにする。
+
+    読めなかったら :data:`LOOP_MERGE_UNREAD_NOTICE` を出してカードは出さない
+    (``tests/unit/test_loop_merge_stuck.py::
+    test_unreadable_pr_list_says_so_and_shows_no_card``)。PR が open の一覧
+    から消える (merge / close) と、次の読み直しでカードも消える
+    (``::test_expired_cache_is_reread_and_a_merged_pr_takes_its_card_away``)。
+    ``loop_merge`` に入っていない PR にはカードを出さない
+    (``::test_an_approved_pr_outside_loop_merge_gets_no_card``)。
+    """
+    try:
+        overview, _failure = await _loop_merge_overview(settings)
+    except Exception as e:  # noqa: BLE001 - 受信箱の残りは出す
+        logger.warning("board: loop merge overview failed", error=str(e))
+        overview = None
+    if overview is None:
+        live.notices.append(LOOP_MERGE_UNREAD_NOTICE)
+        return
+    cutoff = now - timedelta(hours=settings.prs_stale_hours)
+    for item in prs.loop_merge_items(overview, cutoff):
+        if not item.stale:
+            continue
+        row = item.row
+        slug = f"{row.owner}/{row.repo}#{row.number}"
+        links = [
+            CardLink(href=row.html_url, label=f"GitHub PR #{row.number}",
+                     title=slug, external=True)
+        ]
+        thread = _thread_naming_pr(live, row.owner, row.repo, row.number)
+        if thread is not None:
+            project, thread_id = thread
+            links.append(
+                CardLink(
+                    href=decisions._thread_page_url(project, thread_id),
+                    label="chatroom スレッド",
+                    title=f"{project} / {thread_id}",
+                )
+            )
+        live.cards.append(
+            Card(
+                key=f"{KIND_LOOP_MERGE_STUCK}:{slug}",
+                kind=KIND_LOOP_MERGE_STUCK,
+                title=row.title or slug,
+                href=row.html_url,
+                since=parse_ts(row.updated_at),
+                note=item.stuck_reason,
+                note_full=item.stuck_reason,
+                # スレッドが見つかれば受信箱の他のカードと同じ project 名で
+                # 絞り込めるように。無ければマージカードと同じ owner/repo。
+                project=thread[0] if thread else f"{row.owner}/{row.repo}",
+                thread_id=thread[1] if thread else None,
+                detail=f"{prs._hours_label(settings.prs_stale_hours)}以上ループが merge していません",
+                links=links,
+                fingerprint=f"{row.updated_at}",
+            )
+        )
 
 
 def _jst_text(value: datetime) -> str:
@@ -2121,6 +2231,8 @@ async def collect(
         await _collect_parked_cards(
             settings, adapter if conclair_ok else None, live, now=now
         )
+        # スレッドのリンクは上で読んだスレッドから拾う ∴ この後。
+        await _collect_loop_merge_stuck(settings, live, now=now)
     finally:
         await adapter.close()
 

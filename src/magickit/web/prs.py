@@ -76,7 +76,7 @@ An APPROVE on a PR into ``develop`` is not a human's merge click: the
 loop merges into unprotected bases itself. Listing it as gate 済 put
 SpirrowGames/Spirrow-VoxelWorld#359 (base ``develop``) on the human's
 merge list (2026-10-28). So gate 済 is given only when the base is in
-:func:`magickit.mcp.github_dispatch.protected_base_branches` — the same
+:func:`magickit.mcp.github_dispatch.human_merge_bases` — the same
 set the dispatcher refuses AI merges into, so "the AI may not merge
 this" and "a human merges this" cannot disagree. An unknown base is
 fail-closed into gate 済: the dispatcher refuses to merge it too, so it
@@ -113,7 +113,7 @@ from magickit.core import pr_watch
 # and "what a human must merge" are one fact (module docstring). Imported
 # at module level so the web -> mcp dependency is visible; github_dispatch
 # imports nothing from magickit.web, so there is no cycle.
-from magickit.mcp.github_dispatch import protected_base_branches
+from magickit.mcp.github_dispatch import human_merge_bases
 from magickit.utils.logging import get_logger
 from magickit.web.deps import parse_ts, templates
 
@@ -198,6 +198,29 @@ class LoopMergeItem:
 
     row: PrRow
     stale: bool
+
+    @property
+    def stuck_reason(self) -> str:
+        """Why the loop has not merged it, as far as the read can say."""
+        return LOOP_MERGE_STUCK_REASON
+
+
+#: The 要調査 line's reason, shared by ``/dashboard/prs`` and the inbox's
+#: ループ merge 停滞 card (:mod:`magickit.web.board`).
+#:
+#: It names no cause because the read has none to name. The two causes it
+#: could state from a snapshot never reach ``loop_merge``: a push after the
+#: gate makes the approval stale (``artifact_approved`` is judged at the
+#: current head — ``tests/unit/test_pr_watch.py::
+#: test_approve_at_earlier_head_does_not_count``), and a conflicting PR is
+#: no snapshot at all (``tests/unit/test_pr_watch.py::
+#: test_conflicting_pr_is_dropped_and_counted_in_a_notice``). What is left
+#: is "approved, open, mergeable, and not merged", and the reason for that
+#: is being investigated in mindwire, not guessed here.
+LOOP_MERGE_STUCK_REASON = (
+    "理由不明 — gate は現在の head を承認済みで conflict もありません。"
+    "spirrow-mindwire/T-enforce-develop-branch-flow-all-repos の項目 4 で調査中"
+)
 
 
 def excluded_repo_names(org: str, entries: list[str]) -> list[str]:
@@ -348,7 +371,7 @@ def split_approved(
     base is known and unprotected, so the loop merges it. The protected
     set is the dispatcher's own (see module docstring).
     """
-    protected = protected_base_branches()
+    protected = human_merge_bases()
     approved: set[tuple[str, str, int]] = set()
     loop_merge: set[tuple[str, str, int]] = set()
     for s in snapshots:
@@ -456,8 +479,8 @@ def merge_reasons(
     """Every reason ``row`` is waiting for a merge click. Empty = it is not.
 
     gate 済 reads ``overview.approved`` only, which holds approved PRs
-    whose base is protected (``GITHUB_PROTECTED_BASE_BRANCHES``, default
-    ``main``) or unknown. An approved PR into ``develop`` is the loop's
+    whose base is a human's merge (``GITHUB_PROTECTED_BASE_BRANCHES``, plus
+    ``main`` whatever the variable says) or unknown. An approved PR into ``develop`` is the loop's
     merge (``overview.loop_merge``) and gets no gate 済 here.
 
     ``merge_assignees`` is lower-cased: GitHub logins are
@@ -498,7 +521,7 @@ def build_context(
         # The protected bases as configured (GITHUB_PROTECTED_BASE_BRANCHES),
         # so the loop-merge heading names the real set instead of assuming
         # the default ``main``.
-        "protected_label": ", ".join(sorted(protected_base_branches())),
+        "protected_label": ", ".join(sorted(human_merge_bases())),
         "release_heads": [h for h in settings.prs_release_heads if str(h or "").strip()],
         "merge_assignees": [a for a in settings.prs_merge_assignees if str(a or "").strip()],
     }
@@ -526,18 +549,7 @@ def build_context(
         ),
         key=lambda r: r.updated_at,
     )
-    loop_merge = [
-        LoopMergeItem(
-            row=r,
-            stale=(ts := parse_ts(r.updated_at)) is not None and ts <= cutoff,
-        )
-        for r in sorted(
-            # A draft is nobody's merge yet, the loop's included: listing
-            # it would blame the loop ("要調査") for a PR it must not merge.
-            (r for r in overview.rows if not r.draft and r.key in overview.loop_merge),
-            key=lambda r: r.updated_at,
-        )
-    ]
+    loop_merge = loop_merge_items(overview, cutoff)
     return {
         **base,
         "unavailable": False,
@@ -549,6 +561,27 @@ def build_context(
         "total": len(overview.rows),
         "checked_at": overview.checked_at,
     }
+
+
+def loop_merge_items(overview: Overview, cutoff: datetime) -> list[LoopMergeItem]:
+    """The ループの merge 待ち rows, oldest first, ``stale`` judged at ``cutoff``.
+
+    One function so the PR page's 要調査 and the inbox's ループ merge 停滞
+    card (:func:`magickit.web.board._collect_loop_merge_stuck`) cannot
+    disagree about which PR is stuck.
+    """
+    return [
+        LoopMergeItem(
+            row=r,
+            stale=(ts := parse_ts(r.updated_at)) is not None and ts <= cutoff,
+        )
+        for r in sorted(
+            # A draft is nobody's merge yet, the loop's included: listing
+            # it would blame the loop ("要調査") for a PR it must not merge.
+            (r for r in overview.rows if not r.draft and r.key in overview.loop_merge),
+            key=lambda r: r.updated_at,
+        )
+    ]
 
 
 def _hours_label(hours: float) -> str:
