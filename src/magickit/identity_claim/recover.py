@@ -2,6 +2,7 @@
 
     python -m magickit.identity_claim.recover <claim_id> --by <name> --reason <text>
     python -m magickit.identity_claim.recover --list [--project <p>] [--all]
+        [--limit <n>] [--offset <n>]
 
 In stage 1 this is the only way a claim is released: the MCP tool
 ``identity_release`` answers ``release_disabled`` unconditionally. The loop
@@ -24,18 +25,24 @@ import json
 import sys
 from typing import Any
 
-from magickit.identity_claim.store import ClaimStoreError, IdentityClaimStore
+from magickit.identity_claim.store import (
+    DEFAULT_LIST_LIMIT,
+    ClaimStoreError,
+    IdentityClaimStore,
+)
 
 
 async def _run(store: IdentityClaimStore, args: argparse.Namespace,
                stale_seconds: int) -> dict[str, Any]:
     if args.list:
-        rows = await store.list_claims(
+        page = await store.list_claims(
             project=args.project or None,
             include_inactive=args.all,
             stale_seconds=stale_seconds,
+            limit=args.limit,
+            offset=args.offset,
         )
-        return {"ok": True, "claims": rows}
+        return {"ok": True, **page}
     if not args.claim_id:
         return {"ok": False, "error": "claim_id_required",
                 "message": "give a claim_id, or --list"}
@@ -69,6 +76,11 @@ def main(argv: list[str] | None = None,
     parser.add_argument("--project", default="", help="with --list: one project")
     parser.add_argument("--all", action="store_true",
                         help="with --list: include inactive rows")
+    parser.add_argument("--limit", type=int, default=DEFAULT_LIST_LIMIT,
+                        help="with --list: rows per page (max 1000). The output "
+                             "says truncated=true and next_offset when more match")
+    parser.add_argument("--offset", type=int, default=0,
+                        help="with --list: skip this many rows (use next_offset)")
     args = parser.parse_args(argv)
 
     from magickit.config import get_settings  # noqa: PLC0415

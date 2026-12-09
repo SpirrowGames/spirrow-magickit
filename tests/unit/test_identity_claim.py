@@ -248,6 +248,7 @@ async def test_verify_identity_unconfigured_is_unverifiable(monkeypatch):
 
 @pytest.mark.parametrize("bad", [
     {"request_id": "has space"}, {"request_id": ""}, {"request_id": "x" * 65},
+    {"request_id": "r-1\n"},
     {"project": ""}, {"identity": "   "}, {"thread_id": ""}, {"executor": " "},
     {"identity": ""},
 ])
@@ -319,6 +320,32 @@ async def test_list_filters(env: Env):
     everything = await env.tools["identity_claim_list"](include_inactive=True)
     assert len(everything["claims"]) == 3
     assert claimed["claim_id"] in {c["claim_id"] for c in everything["claims"]}
+
+
+async def test_list_reports_truncation_and_pages(env: Env):
+    for i in range(5):
+        await env.claim(f"r-{i}", thread_id=f"T-{i}", project=f"p{i}")
+        env.clock.advance(seconds=1)
+    first = await env.tools["identity_claim_list"](limit=2)
+    assert first["truncated"] is True and first["next_offset"] == 2
+    seen = [c["request_id"] for c in first["claims"]]
+    assert seen == ["r-4", "r-3"]
+    offset = first["next_offset"]
+    while offset is not None:
+        page = await env.tools["identity_claim_list"](limit=2, offset=offset)
+        seen += [c["request_id"] for c in page["claims"]]
+        offset = page["next_offset"]
+    assert page["truncated"] is False
+    assert seen == ["r-4", "r-3", "r-2", "r-1", "r-0"]
+    whole = await env.tools["identity_claim_list"]()
+    assert whole["truncated"] is False and whole["next_offset"] is None
+    assert len(whole["claims"]) == 5
+
+
+async def test_lookup_refuses_trailing_newline_request_id(env: Env):
+    await env.claim("r-1")
+    out = await env.tools["identity_claim_lookup"](request_id="r-1\n")
+    assert out["ok"] is False and out["error"] == "invalid_request_id"
 
 
 # --- 5, 5b, 5c: replay after a lost answer --------------------------------
@@ -459,7 +486,19 @@ async def test_cli_list(env: Env, capsys):
     await env.claim("r-1")
     code = await asyncio.to_thread(recover.main, ["--list"], env.store())
     assert code == 0
-    assert '"liveness": "alive"' in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert '"liveness": "alive"' in out
+    assert '"truncated": false' in out
+
+
+async def test_cli_list_reports_truncation(env: Env, capsys):
+    await env.claim("r-1")
+    await env.claim("r-2", project="q")
+    code = await asyncio.to_thread(
+        recover.main, ["--list", "--limit", "1"], env.store())
+    assert code == 0
+    out = capsys.readouterr().out
+    assert '"truncated": true' in out and '"next_offset": 1' in out
 
 
 def test_release_tool_takes_no_store_path():

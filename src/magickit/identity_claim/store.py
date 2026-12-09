@@ -223,8 +223,19 @@ class IdentityClaimStore:
         include_inactive: bool = False,
         stale_seconds: int,
         limit: int = DEFAULT_LIST_LIMIT,
-    ) -> list[dict[str, Any]]:
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """One page of claims, newest first.
+
+        Returns ``{"claims", "truncated", "next_offset"}``. ``limit`` is
+        clamped to 1..MAX_LIST_LIMIT and ``offset`` to >= 0. One extra row is
+        read to tell whether more rows match: then ``truncated`` is true and
+        ``next_offset`` is the offset of the next page, else it is None, so a
+        cap never hides rows silently. Pin:
+        tests/unit/test_identity_claim.py::test_list_reports_truncation_and_pages
+        """
         limit = max(1, min(int(limit), MAX_LIST_LIMIT))
+        offset = max(0, int(offset))
         where, params = [], []
         if project is not None:
             where.append("project = ?")
@@ -234,15 +245,18 @@ class IdentityClaimStore:
         sql = "SELECT * FROM identity_claims"
         if where:
             sql += " WHERE " + " AND ".join(where)
-        sql += " ORDER BY claimed_at DESC, request_id LIMIT ?"
-        params.append(limit)
+        sql += " ORDER BY claimed_at DESC, request_id LIMIT ? OFFSET ?"
+        params.extend([limit + 1, offset])
         async with self._connect() as conn:
             cur = await conn.execute(sql, params)
             rows = [dict(r) for r in await cur.fetchall()]
             await cur.close()
+        truncated = len(rows) > limit
+        rows = rows[:limit]
         for row in rows:
             row["liveness"] = self.liveness(row, stale_seconds)
-        return rows
+        return {"claims": rows, "truncated": truncated,
+                "next_offset": offset + limit if truncated else None}
 
     # --- claim ------------------------------------------------------------
 

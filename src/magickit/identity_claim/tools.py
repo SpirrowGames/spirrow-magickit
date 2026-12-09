@@ -44,6 +44,7 @@ from fastmcp import FastMCP
 from magickit.config import Settings
 from magickit.core.identity_normalize import normalize_identity_key
 from magickit.identity_claim.store import (
+    DEFAULT_LIST_LIMIT,
     REQUEST_ID_PATTERN,
     IdentityClaimStore,
 )
@@ -117,7 +118,7 @@ async def identity_claim_flow(
 ) -> dict[str, Any]:
     """The body of ``identity_claim``, callable without MCP."""
     # Step 1: local checks only.
-    if not isinstance(request_id, str) or not _REQUEST_ID_RE.match(request_id):
+    if not isinstance(request_id, str) or not _REQUEST_ID_RE.fullmatch(request_id):
         return _error("invalid_request_id",
                       f"request_id must match {REQUEST_ID_PATTERN}")
     for name, value in (("project", project), ("identity", identity),
@@ -251,7 +252,7 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
              "identity_key", "thread_id", "executor", "claimed_at",
              "claim_id"?}
         """
-        if not isinstance(request_id, str) or not _REQUEST_ID_RE.match(request_id):
+        if not isinstance(request_id, str) or not _REQUEST_ID_RE.fullmatch(request_id):
             return _error("invalid_request_id",
                           f"request_id must match {REQUEST_ID_PATTERN}")
         row = await _make_store(settings).get_by_request(request_id)
@@ -285,20 +286,30 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
 
     @mcp.tool()
     async def identity_claim_list(
-        project: str = "", include_inactive: bool = False
+        project: str = "",
+        include_inactive: bool = False,
+        limit: int = DEFAULT_LIST_LIMIT,
+        offset: int = 0,
     ) -> dict[str, Any]:
-        """List claims; active only unless `include_inactive`.
+        """List claims, newest first; active only unless `include_inactive`.
+
+        One page holds at most `limit` rows (default 200, clamped to 1..1000). When more
+        rows match, the answer says `truncated: true` and gives
+        `next_offset`; pass it back as `offset` for the next page. Pin:
+        tests/unit/test_identity_claim.py::test_list_reports_truncation_and_pages
 
         `liveness` (active rows only) is `alive` or `unknown`, judged at read
         time from the last heartbeat. `unknown` changes nothing: the claim
         stays active until a human releases it on the host.
         """
-        rows = await _make_store(settings).list_claims(
+        page = await _make_store(settings).list_claims(
             project=project or None,
             include_inactive=include_inactive,
             stale_seconds=stale_seconds,
+            limit=limit,
+            offset=offset,
         )
-        return {"ok": True, "claims": rows}
+        return {"ok": True, **page}
 
     @mcp.tool()
     async def identity_release(claim_id: str = "", reason: str = "") -> dict[str, Any]:
