@@ -1299,6 +1299,35 @@ service_health()
 # github_mcp は GITHUB_MCP_PAT 未設定時 status="disabled"（表示はするが健全性比率からは除外）
 ```
 
+### 判例の検索 (`precedents.py`)
+
+人に聞く前に、同じ趣旨の過去の裁定 (判例) を引くための読み取り専用ツール。設計「判例による一次対応」
+(2026-12-09) の単位 6a。判断カードの前例のヒントと**同じ関数** (`web/precedent_search.py::search_precedents`)
+を呼ぶ。判例を作らず、状態も変えない。両方の MCP インスタンスにある (読み取り系のツールと同じ)。
+
+| ツール | 用途 |
+|--------|------|
+| `precedent_search` | 問いの文面に当てはまる判例を返す。引用は判例の裁定の文面と一致を確かめたものだけ |
+
+- **拘束力を持つのは `standing` だけ。** `raw` は参考として返すが、それを根拠に聞かずに進めない。
+  **第 1・3・6 条に触れる問いは、判例があっても人に聞く。**
+- `retired` は返さない。範囲: `project` はその project だけ、`global` はどこでも、`thread` はこのツールからは返さない。
+- **検索できなかった (Prismind・判例の store・Lexora の失敗や時間切れ) ときは error envelope** で、
+  `precedents` キーが無い。「判例なし」として扱い、今までどおり人に聞く。当たりなし (`[]`) とは別物。
+
+```python
+precedent_search(project="spirrow-magickit", question="PR #12 を develop へ merge してよいか")
+# -> {"precedents": [{"id": 12, "label": "P-12", "status": "standing", "scope": "project",
+#      "principle": "develop への merge は lint の警告だけなら止めない",
+#      "quote": "lint の警告だけなら develop への merge は進めてよい。",
+#      "project": "spirrow-magickit", "thread_id": "T-...", "decide_msg_id": "msg-1234"}],
+#     "searched": 3}
+
+# 検索できなかったとき
+# -> {"error_type": "PrecedentSearchUnavailable", "error": "timed out",
+#     "details": {"stage": "lexora", "timed_out": true}}
+```
+
 ### ホストの調査 (`host.py`)
 
 サービスホスト（`{{HOST_SERVICES}}`）の状態を、ssh を開けずに見るための 2 ツール。

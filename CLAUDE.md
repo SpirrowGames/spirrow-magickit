@@ -104,6 +104,7 @@ Adapter で抽象化。命名は class=PascalCase, 関数変数=snake_case, 定�
 | `github_dispatch.py` | `github` `github_operations` |
 | `health.py` | `service_health` |
 | `host.py` | `host_task_targets` `host_probe` (ホストの型付き調査。承認なし・両インスタンス) |
+| `precedents.py` | `precedent_search` (判例の検索。読み取り専用・両インスタンス。カードと同じ `search_precedents`) |
 
 `service_health` は Cognilens / Prismind / Lexora / Conclair / github-mcp を一括チェック。
 github-mcp は PAT 未設定時 `status="disabled"` で、表示はするが健全性比率からは除外する。
@@ -601,6 +602,9 @@ Takahito 2026-12-06:「NEXT は僕の裁定時点で決まっている。デフ�
 - **テストは本物を叩かない**: conftest の `isolate_decision_precedents` (autouse) が `get_hint` を
   「ヒントなし」、`search_precedents` を「当たりなし」、`pr_merged` を「分からない」にする。
   本物を試すテストは `REAL_*` を戻す
+- **MCP の `precedent_search` (単位 6a) も同じ `search_precedents`** を、スレッドなし・選択肢なしで呼ぶ。
+  失敗は error envelope (`PrecedentSearchUnavailable`、`precedents` キーなし) で、`[]` と区別できる。
+  role のセッションにこれを使わせる手順は無い (6b は裁定待ち)
 - 設定: `decisions.precedent_match_*` (tier の既定は medium = 設計の仮置き) /
   `precedent_search_timeout_seconds` / `precedent_hint_wait_seconds`
 
