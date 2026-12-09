@@ -18,6 +18,7 @@ from magickit.mcp.tools import chatroom as chatroom_tools
 from magickit.web import escalation_labels as el
 from tests.unit.test_escalation_fallback_labels import STAND_DOWN, relay_shape
 from tests.unit.test_escalation_labels import (
+    AUTHORS,
     PROJECT,
     THREAD,
     _request,
@@ -259,6 +260,127 @@ async def test_operator_task_of_a_stale_head_is_not_shown(isolated_material_stor
     other = [m("msg-1", "Bohr", HUMAN_TASK_BODY), m("msg-2", "Heisenberg", "x\n\nNEXT: human")]
     r = await label_get(fake_adapter(other), "?msg=msg-1")
     assert TASK_TEXT not in r.text
+
+
+# ---------------------------------------------------------------------------
+# PR #163 gate round 2: anchor row が material head の lane を隠さない
+# (用語は escalation_labels の「カードの lane — 用語の定義」)
+# ---------------------------------------------------------------------------
+
+
+def relay_stop_shape() -> list[dict[str, Any]]:
+    """明示的な NEXT: human (msg-2) の後に relay の停止 (msg-3) が末尾に来た形。"""
+    return [
+        m("msg-1", "Bohr", "x\n\nNEXT: Einstein"),
+        esc("msg-2"),
+        m("msg-3", "conductor-relay", "Conductor STALLED\n\nNEXT: human"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_relay_head_operator_work_reaches_target_card(
+    isolated_material_store, isolated_label_store
+):
+    """anchor row (msg-2) は lane なし、material head (relay の msg-3) が
+    operator_work で同じ target に着く → 人手タスク (表示・文面・cause 必須)。
+    判断ページとラベル画面で同じ分類になる。"""
+    await put_material(isolated_material_store, "msg-2")
+    await put_material(
+        isolated_material_store, "msg-3", parked_lane="operator_work", operator_task=TASK_TEXT,
+    )
+    r = await page_get(fake_adapter(relay_stop_shape()))
+    assert r.status_code == 200
+    assert "この人手タスクに人が必要だったか" in r.text and TASK_TEXT in r.text
+    r = await label_get(fake_adapter(relay_stop_shape()), "?msg=msg-2")
+    assert r.status_code == 200
+    assert "この人手タスクに人が必要だったか" in r.text and TASK_TEXT in r.text
+
+    # cause 無しの「不要だった」は、ラベル画面からも判断ページからも書けない
+    adapter = fake_adapter(relay_stop_shape())
+    r = await label_post(adapter, {"_esc_label": el.LABEL_SHOULD_NOT_ASK, "_esc_target": "msg-2"})
+    assert r.status_code == 400
+    assert el.ERROR_MESSAGES[el.ERR_CAUSE_REQUIRED] in r.text
+    r = await decision_post(adapter, {"_esc_label": el.LABEL_SHOULD_NOT_ASK, "_esc_target": "msg-2"})
+    assert await events(isolated_label_store, "msg-2") == []
+    r = await label_post(adapter, {
+        "_esc_label": el.LABEL_SHOULD_NOT_ASK, "_esc_target": "msg-2",
+        "_esc_cause": el.CAUSE_CROSS_THREAD_POST,
+    })
+    assert r.status_code == 303, r.text
+    [row] = await events(isolated_label_store, "msg-2")
+    assert row["cause"] == el.CAUSE_CROSS_THREAD_POST
+    assert row["route_at_save"] == el.ROUTE_NEXT_HUMAN
+
+
+@pytest.mark.asyncio
+async def test_relay_head_operator_work_unknown_target_fails_closed(
+    isolated_material_store, isolated_label_store
+):
+    """material head が operator_work で、着く先を決められない (窓に無い)
+    → 人手タスクとして cause を必須にする。文面は出さない。"""
+    msgs = [m("msg-1", "Bohr", "x\n\nNEXT: Einstein"), esc("msg-2")]
+    await put_material(isolated_material_store, "msg-2")
+    await put_material(
+        isolated_material_store, "msg-9", parked_lane="operator_work", operator_task=TASK_TEXT,
+    )
+    r = await label_get(fake_adapter(msgs), "?msg=msg-2")
+    assert r.status_code == 200
+    assert "この人手タスクに人が必要だったか" in r.text
+    assert TASK_TEXT not in r.text
+    r = await label_post(fake_adapter(msgs), {
+        "_esc_label": el.LABEL_SHOULD_NOT_ASK, "_esc_target": "msg-2",
+    })
+    assert r.status_code == 400
+    assert await events(isolated_label_store, "msg-2") == []
+
+
+@pytest.mark.asyncio
+async def test_relay_head_operator_work_of_another_target_is_not_this_card(
+    isolated_material_store, isolated_label_store
+):
+    """material head が ID で別の target に着く → このカードは人手タスクではない。"""
+    msgs = [
+        m("msg-1", "Bohr", "x\n\nNEXT: Einstein"),
+        esc("msg-2"),
+        m("msg-3", "Heisenberg", HUMAN_TASK_BODY),
+    ]
+    await put_material(isolated_material_store, "msg-2")
+    await put_material(
+        isolated_material_store, "msg-3", parked_lane="operator_work", operator_task=TASK_TEXT,
+    )
+    r = await label_get(fake_adapter(msgs), "?msg=msg-2")
+    assert r.status_code == 200
+    assert "この人手タスクに人が必要だったか" not in r.text
+    assert "聞かなくてよかった" in r.text
+    assert TASK_TEXT not in r.text
+    r = await label_post(fake_adapter(msgs), {
+        "_esc_label": el.LABEL_SHOULD_NOT_ASK, "_esc_target": "msg-2",
+    })
+    assert r.status_code == 303, r.text
+
+
+def test_material_head_resolves_to_by_id():
+    f = el._material_head_resolves_to
+    relay = relay_stop_shape()
+    assert f(relay, "msg-3", "msg-2", AUTHORS) == el._HEAD_SAME
+    assert f(relay, "msg-2", "msg-2", AUTHORS) == el._HEAD_SAME
+    # 別の msg に着く (ID が違う)
+    assert f(relay, "msg-3", "msg-1", AUTHORS) == el._HEAD_OTHER
+    # head が target より古い
+    assert f(relay, "msg-1", "msg-2", AUTHORS) == el._HEAD_OTHER
+    # 間に境界 (人の返信)
+    bounded = relay[:2] + [m("msg-3", "human", "A"), m("msg-4", "conductor-relay", "x")]
+    assert f(bounded, "msg-4", "msg-2", AUTHORS) == el._HEAD_OTHER
+    # 決められない → unknown
+    assert f(None, "msg-3", "msg-2", AUTHORS) == el._HEAD_UNKNOWN
+    assert f([], "msg-3", "msg-2", AUTHORS) == el._HEAD_UNKNOWN
+    assert f(relay, "msg-9", "msg-2", AUTHORS) == el._HEAD_UNKNOWN
+    assert f(relay, "", "msg-2", AUTHORS) == el._HEAD_UNKNOWN
+    assert f(relay, "msg-3", "", AUTHORS) == el._HEAD_UNKNOWN
+    only_relay = [m("msg-5", "conductor-relay", "x")]
+    assert f(only_relay, "msg-5", "msg-2", AUTHORS) == el._HEAD_UNKNOWN
+    no_id = [{"author": "Einstein", "content": "x\n\nNEXT: human"}, m("msg-6", "pr-gate-relay", "y")]
+    assert f(no_id, "msg-6", "msg-2", AUTHORS) == el._HEAD_UNKNOWN
 
 
 @pytest.mark.asyncio

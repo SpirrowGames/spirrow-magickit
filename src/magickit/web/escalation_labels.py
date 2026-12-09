@@ -692,31 +692,127 @@ def _is_operator_work_card(head_row: dict[str, Any] | None) -> bool:
     return _route_from_head(head_row) == ROUTE_PARKED_OPERATOR_WORK
 
 
-def _lane_row(
+# ---------------------------------------------------------------------------
+# カードの lane (人手タスクか) — 用語の定義
+# ---------------------------------------------------------------------------
+#
+# PR #163 gate round 2 (msg-2334) と人の裁定 (thread
+# T-human-work-labels-and-discretion-precedents、案 A) のために、ここで使う
+# 3 つの語を定義する。
+#
+# - **material head (材料の head)**: 今の判断材料 (``decision_materials`` の
+#   行、mindwire が ``PUT /v1/decisions/{project}/{thread}/material`` で送る)
+#   の ``head_msg_id``。mindwire の conductor がスレッドを止めて、人に
+#   カードを出した時点のスレッドの末尾の msg。lane (``parked_lane``) と
+#   ``operator_task`` はこの行に付いて届く。:func:`_head_row_from_material`
+#   が heads 行と同じ形にする。
+# - **anchor row (anchor の行)**: ラベルのイベントの anchor
+#   (#159 のキーの ``COALESCE(anchor_msg_id, target_msg_id)``) を
+#   ``head_msg_id`` に持つ heads 行 (:func:`_anchor_candidates` の値)。
+#   明示的な ``NEXT: human`` のイベントでは anchor = target なので、
+#   target の msg に向けて PUT された材料の行になる。
+# - **relay stop (relay の停止)**: label を付ける 3 役の msg の後に、
+#   :data:`SYSTEM_AUTHORS` (``pr-gate-relay`` / ``conductor-relay`` /
+#   ``ci-window-state``) が書いた停止の msg (例: ``Conductor STALLED``)。
+#   これが末尾になると材料の head は relay の msg になり、anchor row と
+#   material head が別の行になる。material head から
+#   :func:`_walk_to_target` で古い方へ遡ると、relay の msg を飛ばして元の
+#   target に着く。
+
+#: material head がこのカードの target に着くか (:func:`_material_head_resolves_to`)。
+_HEAD_SAME = "same"
+_HEAD_OTHER = "other"
+_HEAD_UNKNOWN = "unknown"
+
+
+def _material_head_resolves_to(
+    messages: list[dict[str, Any]] | None,
+    head: str,
+    target: str,
+    authors: frozenset[str],
+) -> str:
+    """material head から遡って着く msg が ``target`` かを 3 値で返す。
+
+    比べるのは msg ID の一致だけ (人の裁定の条件 1)。
+
+    - ``same``: 遡って着いた msg の ID が ``target`` と一致する。
+    - ``other``: 別の msg に着くと決まる。着いた msg の ID が違う、
+      head が target より古い、または間に境界 (3 役でも relay でもない
+      author の投稿) がある。
+    - ``unknown``: 決められない。messages が無い、head か target の ID が
+      空、head が窓に無い、窓の先頭まで遡っても着かない、着いた msg に
+      ID が無い。
+    """
+    if not messages or not head or not target:
+        return _HEAD_UNKNOWN
+    h = _index_of(messages, head)
+    if h is None:
+        return _HEAD_UNKNOWN
+    t = _index_of(messages, target)
+    if t is not None and h < t:
+        return _HEAD_OTHER
+    status, msg = _walk_to_target(messages, h, authors)
+    if status == _WALK_FOUND and msg is not None:
+        found = str(msg.get("msg_id") or "")
+        if not found:
+            return _HEAD_UNKNOWN
+        return _HEAD_SAME if found == target else _HEAD_OTHER
+    if status == _WALK_BOUNDARY:
+        return _HEAD_OTHER
+    return _HEAD_UNKNOWN
+
+
+@dataclass(frozen=True)
+class CardLane:
+    """カードが人手タスクか (``operator_work``) と、文面を読む行 (``task_row``)。
+
+    ``task_row`` は、その行がこのカードのものだと確かめられたときだけ入る。
+    fail-closed で人手タスクにしたとき (material head が着く先を決められ
+    ない) は ``None``: 別のカードの文面をこのカードのものとして見せない。
+    """
+
+    operator_work: bool
+    task_row: dict[str, Any] | None
+
+
+def _card_lane(
     candidates: dict[str, dict[str, Any]],
     anchor: str | None,
     target: str,
     messages: list[dict[str, Any]] | None,
     authors: frozenset[str],
     material: dict[str, Any] | None,
-) -> dict[str, Any] | None:
-    """カードの lane を読む heads 行。
+) -> CardLane:
+    """カードの lane (用語は上の定義)。
 
-    anchor の行。無ければ (明示的な ``NEXT: human`` の後に relay が停止を
-    書いて、材料の head が relay の msg のとき) 今の材料の head から遡って
-    同じ target に着く場合だけ、その行を使う。
+    1. anchor row の lane が ``operator_work`` → 人手タスク。
+    2. material head の lane が ``operator_work`` でない (材料が無いを含む)
+       → 人手タスクではない。
+    3. material head の lane が ``operator_work`` のとき、material head が
+       着く先 (:func:`_material_head_resolves_to`) で決める:
+       ``same`` → 人手タスク (文面も出す)、``other`` → 人手タスクではない、
+       ``unknown`` → 人手タスク (cause を必須にする側に倒す、文面は出さない)。
+
+    anchor row があっても、その lane が ``operator_work`` でなければ 2・3 を
+    見る (PR #163 gate round 2: anchor row が material head の lane を隠さない)。
+    Pinned by ``tests/unit/test_human_work_labels.py::test_relay_head_operator_work_reaches_target_card``,
+    ``::test_relay_head_operator_work_unknown_target_fails_closed`` and
+    ``::test_material_head_resolves_to_by_id``.
     """
-    if anchor and anchor in candidates:
-        return candidates[anchor]
+    anchor_row = candidates.get(anchor) if anchor else None
+    if _is_operator_work_card(anchor_row):
+        return CardLane(True, anchor_row)
     head_row = _head_row_from_material(material)
-    if head_row is None or not messages:
-        return None
-    head = str(head_row["head_msg_id"])
-    row = candidates.get(head, head_row)
-    found = _target_for_anchor(messages, head, authors)
-    if found is not None and str(found.get("msg_id") or "") == target:
-        return row
-    return None
+    if head_row is None or not _is_operator_work_card(head_row):
+        return CardLane(False, None)
+    verdict = _material_head_resolves_to(
+        messages, str(head_row["head_msg_id"]), target, authors
+    )
+    if verdict == _HEAD_SAME:
+        return CardLane(True, head_row)
+    if verdict == _HEAD_OTHER:
+        return CardLane(False, None)
+    return CardLane(True, None)
 
 
 def _resolve_cause(
@@ -1027,8 +1123,8 @@ def _operator_task_for(
     """人手タスクのカードの HUMAN-TASK の文面 (A-6)。
 
     mindwire が送った ``operator_task`` をそのまま返す (magickit は解釈しない)。
-    カードの lane を読んだ行 (:func:`_lane_row`) が今の材料の head のときだけ:
-    別の head の材料の文面を、このカードのものとして見せない。
+    このカードのものと確かめた行 (:attr:`CardLane.task_row`) が今の材料の
+    head のときだけ: 別の head の材料の文面を、このカードのものとして見せない。
     """
     if not _is_operator_work_card(lane_row) or not isinstance(material, dict):
         return None
@@ -1183,9 +1279,9 @@ async def _write_label(
         return LabelOutcome(ok=False, error=ERR_STORE)
     head_row = candidates.get(anchor)
     route = _route_for_event(found, authors, head_row)
-    operator_work = _is_operator_work_card(
-        _lane_row(candidates, anchor, target, messages, authors, material)
-    )
+    operator_work = _card_lane(
+        candidates, anchor, target, messages, authors, material
+    ).operator_work
     cause, cause_error = _resolve_cause(
         submitted.label, submitted.cause, submitted.note, route, operator_work
     )
@@ -1721,9 +1817,7 @@ async def build_judgement_label_fields(
     authors = _label_authors()
     head_row = _head_row_from_material(material) if event.fallback else None
     route = _route_for_event(target, authors, head_row)
-    lane_row = _lane_row(
-        {}, None, target_id, messages, authors, material
-    )
+    lane = _card_lane({}, None, target_id, messages, authors, material)
     return _field_context(
         target_msg_id=target_id,
         escalated_by=_msg_author(target),
@@ -1734,8 +1828,8 @@ async def build_judgement_label_fields(
         anchor_msg_id=event.anchor_msg_id,
         fallback=event.fallback,
         route=route,
-        operator_work=_is_operator_work_card(lane_row),
-        operator_task=_operator_task_for(material, lane_row),
+        operator_work=lane.operator_work,
+        operator_task=_operator_task_for(material, lane.task_row),
     )
 
 
@@ -1871,7 +1965,7 @@ async def _render_label_page(
     elif verdict in (VERIFY_FOUND, VERIFY_FOUND_FALLBACK) and found is not None:
         rule_kind, rules = await _rule_catalog_for(material)
         route = _route_for_event(found, authors, candidates.get(norm_anchor or ""))
-        lane_row = _lane_row(candidates, norm_anchor, target, messages, authors, material)
+        lane = _card_lane(candidates, norm_anchor, target, messages, authors, material)
         ctx["fields"] = _field_context(
             target_msg_id=target,
             escalated_by=_msg_author(found),
@@ -1882,8 +1976,8 @@ async def _render_label_page(
             anchor_msg_id=norm_anchor,
             fallback=verdict == VERIFY_FOUND_FALLBACK,
             route=route,
-            operator_work=_is_operator_work_card(lane_row),
-            operator_task=_operator_task_for(material, lane_row),
+            operator_work=lane.operator_work,
+            operator_task=_operator_task_for(material, lane.task_row),
         )
     return templates.TemplateResponse(
         request, "escalation_label.html", ctx,
