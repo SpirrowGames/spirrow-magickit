@@ -419,6 +419,17 @@ def _in_routes(card: Card, routes: list[str]) -> bool:
     return not routes or card.route in routes
 
 
+def judge_window(w0: date) -> tuple[dict[int, date], datetime]:
+    """W0 から、W-4〜W2 の各週の月曜と W2 の終わり (排他) を出す。
+
+    ``judge`` と ``judge_window_supported`` が共有する唯一の窓の計算。
+    ``date`` の範囲を外れると ``OverflowError`` を投げる。
+    Pinned by ``tests/unit/test_label_stats.py::test_ledger_deploy_date_window_boundaries``.
+    """
+    starts = {n: w0 + timedelta(days=7 * n) for n in JUDGE_WEEKS}
+    return starts, week_end(starts[JUDGE_WEEKS[-1]])
+
+
 def judge(entry: dict[str, Any], cards: Cards, now: datetime) -> dict[str, Any]:
     """台帳の 1 行 (current) の判定と、W-4〜W2 の生の件数。
 
@@ -432,6 +443,7 @@ def judge(entry: dict[str, Any], cards: Cards, now: datetime) -> dict[str, Any]:
         out["notice"] = None
         return out
     w0 = week_of(deployed)
+    week_starts, w2_end = judge_window(w0)
     routes = list(entry.get("routes") or [])
     causes = set(entry.get("causes") or [])
     rel: dict[int, dict[str, int]] = {
@@ -450,7 +462,6 @@ def judge(entry: dict[str, Any], cards: Cards, now: datetime) -> dict[str, Any]:
             rel[n]["target"] += 1
         if card.cause_unknown:
             rel[n]["unknown"] += 1
-    w2_end = week_end(w0 + timedelta(days=14))
     baseline = sum(rel[n]["target"] for n in (-4, -3, -2, -1))
     after_target = rel[1]["target"] + rel[2]["target"]
     after_unknown = rel[1]["unknown"] + rel[2]["unknown"]
@@ -469,7 +480,7 @@ def judge(entry: dict[str, Any], cards: Cards, now: datetime) -> dict[str, Any]:
     out["verdict_display"] = VERDICT_DISPLAY[verdict]
     out["notice"] = ZERO_TWO_WEEKS_NOTICE if verdict == VERDICT_ZERO_TWO_WEEKS else None
     out["weeks"] = [
-        {"n": n, "week": w0 + timedelta(days=7 * n), **rel[n]} for n in JUDGE_WEEKS
+        {"n": n, "week": week_starts[n], **rel[n]} for n in JUDGE_WEEKS
     ]
     out["arrivals"] = {
         f"{p} / {lane}": [counts.get(n, 0) for n in JUDGE_WEEKS]
@@ -486,8 +497,8 @@ def judge(entry: dict[str, Any], cards: Cards, now: datetime) -> dict[str, Any]:
 def judge_window_supported(deployed_at: str) -> bool:
     """保存する ``deployed_at`` で ``judge`` の週の計算がすべてできるか。
 
-    ``judge`` と同じ計算 (``_parse_ts`` → ``week_of`` → W-4〜W2 の各週の月曜と
-    W2 の終わり (排他)) を通し、``date`` の範囲を外れたら偽。台帳はこれが偽の
+    ``judge`` と同じ計算 (``_parse_ts`` → ``week_of`` → ``judge_window``: W-4〜W2 の
+    各週の月曜と W2 の終わり (排他)) を通し、``date`` の範囲を外れたら偽。台帳はこれが偽の
     日付を保存しない (1 行で ``build_stats`` が落ち、画面全体が 503 になるため)。
 
     Pinned by ``tests/unit/test_label_stats.py::test_ledger_deploy_date_window_boundaries``
@@ -497,10 +508,7 @@ def judge_window_supported(deployed_at: str) -> bool:
         ts = _parse_ts(deployed_at)
         if ts is None:
             return False
-        w0 = week_of(ts)
-        for n in JUDGE_WEEKS:
-            w0 + timedelta(days=7 * n)
-        week_end(w0 + timedelta(days=14))
+        judge_window(week_of(ts))
     except (OverflowError, ValueError):
         return False
     return True
