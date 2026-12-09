@@ -50,6 +50,7 @@ from magickit.web import (
     ledger_router,
     ops_router,
     nav_router,
+    precedents_router,
     prs_router,
     stops_router,
     stops_view_router,
@@ -344,6 +345,9 @@ def create_app() -> FastAPI:
     # 3 セグメント) と export (`/v1/escalation-labels`)。T-decision-page-
     # escalation-feedback-label 単位 A。
     app.include_router(escalation_labels_router)
+    # 判例 (判例による一次対応 単位 1): export `/v1/precedents`。記録は
+    # chatroom_writes の判断ページ経路から web/precedents.py を呼ぶ。
+    app.include_router(precedents_router)
 
     # The board: 「僕を待って止まっているもの」を 1 枚に。Claims
     # `/dashboard/decisions` itself, which used to be a 302 stub inside the

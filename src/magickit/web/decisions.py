@@ -1277,6 +1277,7 @@ async def _render_decision_page(
     submitted_freeform_value = submitted.get("freeform_value", "")
     submitted_next_participant_value = submitted.get("next_participant_value", "")
     submitted_label = submitted.get("label_input")
+    submitted_precedent = submitted.get("precedent_input")
     submitted_ack_target = submitted.get("ack_target", "")
     thread_ui_url = _thread_page_url(project, thread_id)
 
@@ -1390,6 +1391,7 @@ async def _render_decision_page(
         submitted_next_participant_value=submitted_next_participant_value,
         submitted_label=submitted_label,
         submitted_ack_target=submitted_ack_target,
+        submitted_precedent=submitted_precedent,
     )
 
 
@@ -1505,6 +1507,7 @@ async def build_judgement_context(
     submitted_next_participant_value: str = "",
     submitted_label: Any = None,
     submitted_ack_target: str = "",
+    submitted_precedent: Any = None,
 ) -> dict[str, Any]:
     """``mode="judgement"`` の描画 context を組む。
 
@@ -1583,6 +1586,17 @@ async def build_judgement_context(
             thread_meta=thread_meta,
             material=material,
             submitted=submitted_label if is_post_rerender else None,
+        )
+
+    # 判例の欄 (判例による一次対応 単位 1)。フォームがあるときだけ。入力の
+    # 保持は ``submitted_precedent`` (D-31 の再描画) だけで、状態の主張に
+    # 使わない (R-5)。遅延 import: precedents はこの module の helper を使う。
+    prec_fields = None
+    if thread_write_state == "open":
+        from magickit.web.precedents import form_context as precedent_form_context
+
+        prec_fields = precedent_form_context(
+            submitted_precedent if is_post_rerender else None
         )
 
     recommendation = (material_for_render or {}).get("recommendation") or None
@@ -1669,6 +1683,7 @@ async def build_judgement_context(
         "thread_write_state": thread_write_state,
         "thread_status": str(thread_meta.get("status") or ""),
         "esc": esc_fields,
+        "prec": prec_fields,
         # 送信が成功したあとの着地先。やることに戻る (スレッドへは飛ばない)。
         # やることの右ペインでは inbox.js が今のタブ・絞り込みに書き換える。
         "return_to": RETURN_TO_INBOX,
@@ -1694,6 +1709,7 @@ async def _render_judgement_view(
     submitted_next_participant_value: str,
     submitted_label: Any = None,
     submitted_ack_target: str = "",
+    submitted_precedent: Any = None,
 ) -> Response:
     """Render the ``mode="judgement"`` branch for both GET and POST re-render.
 
@@ -1713,6 +1729,7 @@ async def _render_judgement_view(
         submitted_next_participant_value=submitted_next_participant_value,
         submitted_label=submitted_label,
         submitted_ack_target=submitted_ack_target,
+        submitted_precedent=submitted_precedent,
     )
     return templates.TemplateResponse(
         request,
@@ -1906,6 +1923,7 @@ async def _render_decision_error_page(
     status_code: int = 400,
     label_input: Any = None,
     ack_target: str = "",
+    precedent_input: Any = None,
 ) -> Response:
     """D-31 POST-error re-render (back-compat shim over ``_render_decision_page``).
 
@@ -1933,6 +1951,7 @@ async def _render_decision_error_page(
             "next_participant_value": next_participant_value,
             "label_input": label_input,
             "ack_target": ack_target,
+            "precedent_input": precedent_input,
         },
         post_error_message=error_message,
     )

@@ -1,0 +1,52 @@
+{#
+  判例の欄 — 判断ページのフォーム (と、やることの右ペイン) が描く.
+  判例による一次対応 単位 1 (A).
+
+  - 裁定は送るたびに判例として残る (この欄に触らなくても). この欄で決めるのは
+    「次から同じ趣旨は前例どおりでよい」(常設) にするかどうかだけ.
+  - 常設は人が印を付けたときだけ. 印を付けたら原則の一文が要る.
+  - 第 1・3・6 条のタグが付いた件は常設にできない (送信時にサーバが拒否する.
+    ここの注記は説明であって検査ではない).
+  - 既定は印なし・適用範囲 = このプロジェクト ∴ 触らなければ手数 0.
+  - ワイヤ名は context (`prec.field_*`) から読む. 自動エスケープを外すフィルタは使わない.
+
+  context: `prec` (precedents.form_context の dict).
+#}
+<style>
+  .prec-fields { border: 1px solid #d0d7de; border-radius: 6px; padding: 0.5rem 0.75rem 0.75rem; margin: 1rem 0 0; }
+  .prec-fields legend { font-weight: 600; color: #24292f; padding: 0 0.25rem; }
+  .prec-fields label.prec-standing,
+  .prec-fields label.prec-scope { display: inline-flex; align-items: center; gap: 0.3rem; margin: 0.2rem 0; font-weight: 400; min-height: 2rem; }
+  .prec-fields .prec-scope-choices { display: flex; flex-wrap: wrap; gap: 0.25rem 1rem; }
+  .prec-fields .prec-note { margin: 0.25rem 0 0; font-size: 0.8125rem; color: #57606a; }
+  .prec-fields label.prec-principle-label,
+  .prec-fields .prec-scope-label { display: block; margin: 0.75rem 0 0.3rem; font-weight: 600; }
+  .prec-fields .prec-principle { width: 100%; padding: 0.5rem 0.6rem; font-size: 1rem; border: 1px solid #d0d7de; border-radius: 6px; box-sizing: border-box; }
+</style>
+<fieldset class="prec-fields">
+  <legend>判例 (任意)</legend>
+  <label class="prec-standing">
+    <input type="checkbox" name="{{ prec.field_standing }}" value="1"
+           {% if prec.standing %}checked{% endif %}>
+    次から同じ趣旨は前例どおりでよい（常設の判例にする）
+  </label>
+  <p class="prec-note">
+    {{ prec.non_standing_rules_text }}に当たる件は常設にできません。
+    この欄に触らなくても、送った裁定は判例として記録されます。
+  </p>
+  <label class="prec-principle-label" for="prec-principle">原則の一文（常設にするときは必須）</label>
+  <input type="text" id="prec-principle" class="prec-principle"
+         name="{{ prec.field_principle }}" maxlength="{{ prec.principle_max }}"
+         value="{{ prec.principle }}"
+         placeholder="例: 依存の patch 更新は CI が緑なら merge してよい">
+  <p class="prec-scope-label">適用範囲</p>
+  <div class="prec-scope-choices">
+    {% for value, text in prec.scope_choices %}
+      <label class="prec-scope">
+        <input type="radio" name="{{ prec.field_scope }}" value="{{ value }}"
+               {% if prec.scope == value %}checked{% endif %}>
+        {{ text }}
+      </label>
+    {% endfor %}
+  </div>
+</fieldset>

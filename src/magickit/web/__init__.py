@@ -18,6 +18,7 @@ from magickit.web.escalation_labels import router as escalation_labels_router
 from magickit.web.ledger import router as ledger_router
 from magickit.web.nav import router as nav_router
 from magickit.web.ops import router as ops_router
+from magickit.web.precedents import router as precedents_router
 from magickit.web.prs import router as prs_router
 from magickit.web.stops import router as stops_router
 from magickit.web.stops_view import router as stops_view_router
@@ -30,6 +31,7 @@ __all__ = [
     "decisions_router",
     "deploys_router",
     "escalation_labels_router",
+    "precedents_router",
     "ops_router",
     "board_router",
     "prs_router",

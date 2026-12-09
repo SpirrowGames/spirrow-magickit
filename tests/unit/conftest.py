@@ -256,3 +256,26 @@ def isolate_decision_next_hints(monkeypatch, tmp_path):
     _decision_next_module._INFLIGHT.clear()
     _decision_next_module._LATEST.clear()
     _decision_next_module._STORE_LOCKS.clear()
+
+
+@pytest.fixture(autouse=True)
+def isolated_precedent_store(monkeypatch, tmp_path):
+    """判例 (判例による一次対応 単位 1) を ``data/magickit.db`` と Prismind から切り離す。
+
+    - store はテストごとの一時ファイル。戻り値はその store を返す callable。
+    - Prismind の索引 (``schedule_index``) は既定で何もしない。索引を試す
+      テストは ``REAL_SCHEDULE_INDEX`` / ``index_precedent`` を直接使う。
+    """
+    from magickit.core.precedents import PrecedentStore
+    from magickit.web import precedents as precedents_module
+
+    store = PrecedentStore(db_path=str(tmp_path / "precedents.db"))
+    monkeypatch.setattr(precedents_module, "_get_precedent_store", lambda: store)
+    monkeypatch.setattr(precedents_module, "schedule_index", lambda row: None)
+    yield lambda: store
+
+
+from magickit.web import precedents as _precedents_module  # noqa: E402
+
+#: The production ``precedents.schedule_index`` captured at import time.
+REAL_SCHEDULE_INDEX = _precedents_module.schedule_index
