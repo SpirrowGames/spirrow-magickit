@@ -55,6 +55,7 @@ from magickit.web import (
     stops_view_router,
 )
 from magickit.web import router as chatroom_ui_router
+from magickit.web.label_stats import router as label_stats_router
 from magickit.web import writes_router as chatroom_writes_router
 
 logger = get_logger(__name__)
@@ -344,6 +345,10 @@ def create_app() -> FastAPI:
     # 3 セグメント) と export (`/v1/escalation-labels`)。T-decision-page-
     # escalation-feedback-label 単位 A。
     app.include_router(escalation_labels_router)
+    # ラベルの集計と根本対応の台帳 (`/dashboard/decisions/label-stats`、1
+    # セグメントで param を持たない ∴ 判断ページ (2) とも板とも衝突しない)。
+    # T-human-work-labels-and-discretion-precedents A2。
+    app.include_router(label_stats_router)
 
     # The board: 「僕を待って止まっているもの」を 1 枚に。Claims
     # `/dashboard/decisions` itself, which used to be a 302 stub inside the

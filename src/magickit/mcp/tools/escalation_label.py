@@ -78,6 +78,7 @@ def register_tools(mcp: FastMCP, settings: Settings, *, allow_write: bool) -> No
         cause: str = "",
         note: str = "",
         tags: list[str] | None = None,
+        fix_ref: str = "",
     ) -> dict[str, Any]:
         """Record whether a card that reached the human needed the human.
 
@@ -99,6 +100,8 @@ def register_tools(mcp: FastMCP, settings: Settings, *, allow_write: bool) -> No
                 except next_human; `other` requires `note`.
             note: one line, up to 200 characters.
             tags: reason tags, as on the dashboard form.
+            fix_ref: optional, the root fix that covers this card, as
+                "<project>/<thread_id>".
             basis_project / basis_thread_id / basis_msg_id: the message
                 that carries Takahito's words.
             basis_quote: Takahito's words, 1-200 characters, copied from that
@@ -123,4 +126,5 @@ def register_tools(mcp: FastMCP, settings: Settings, *, allow_write: bool) -> No
             basis_thread_id=basis_thread_id,
             basis_msg_id=basis_msg_id,
             basis_quote=basis_quote,
+            fix_ref=fix_ref,
         )

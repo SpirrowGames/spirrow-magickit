@@ -33,6 +33,7 @@ from magickit.mcp.tools import (
     progress,
     project,
     quality,
+    remediation_ledger,
     reporting,
     research,
     session,
@@ -174,6 +175,9 @@ rather than calling individual services separately.""",
     # registered only where the caller authenticated (same split as
     # deploy_approve). The loop instance has no such tool.
     escalation_label.register_tools(mcp, settings, allow_write=not auth_disabled())
+    # A-4: the remediation ledger is written only from the dashboard and the
+    # OAuth instance; the loop instance gets neither a write nor a read tool.
+    remediation_ledger.register_tools(mcp, settings, allow_write=not auth_disabled())
 
     # T-chatroom-relay-authenticated-post M-1 / M-4: the relay tool and the
     # middleware confining the relay credential exist only where the caller
