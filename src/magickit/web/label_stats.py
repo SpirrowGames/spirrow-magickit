@@ -156,6 +156,7 @@ ERR_LEDGER_STATUS = "status_invalid"
 ERR_LEDGER_DEPLOY_DATE = "deploy_date_invalid"
 ERR_LEDGER_DEPLOY_UNKNOWN = "deploy_request_unknown"
 ERR_LEDGER_DEPLOY_NOT_SUCCEEDED = "deploy_not_succeeded"
+ERR_LEDGER_DEPLOY_RANGE = "deploy_date_out_of_range"
 ERR_LEDGER_STORE = "store"
 LEDGER_ERROR_MESSAGES: dict[str, str] = {
     ERR_LEDGER_FIX_REF: "根本対応は「<project>/<thread_id>」の形で書いてください。",
@@ -171,6 +172,10 @@ LEDGER_ERROR_MESSAGES: dict[str, str] = {
     ),
     ERR_LEDGER_DEPLOY_UNKNOWN: "その deploy の request ID は Deploy の記録にありません。",
     ERR_LEDGER_DEPLOY_NOT_SUCCEEDED: "その deploy はまだ succeeded になっていません。",
+    ERR_LEDGER_DEPLOY_RANGE: (
+        "その deploy の日付では、判定に使う W-4〜W2 の週が扱える日付の範囲を"
+        "はみ出します。"
+    ),
     ERR_LEDGER_STORE: "台帳に保存できませんでした (store の例外)。",
 }
 
@@ -478,6 +483,29 @@ def judge(entry: dict[str, Any], cards: Cards, now: datetime) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def judge_window_supported(deployed_at: str) -> bool:
+    """保存する ``deployed_at`` で ``judge`` の週の計算がすべてできるか。
+
+    ``judge`` と同じ計算 (``_parse_ts`` → ``week_of`` → W-4〜W2 の各週の月曜と
+    W2 の終わり (排他)) を通し、``date`` の範囲を外れたら偽。台帳はこれが偽の
+    日付を保存しない (1 行で ``build_stats`` が落ち、画面全体が 503 になるため)。
+
+    Pinned by ``tests/unit/test_label_stats.py::test_ledger_deploy_date_window_boundaries``
+    and ``tests/unit/test_label_stats.py::test_dashboard_out_of_range_deploy_date_keeps_page_up``.
+    """
+    try:
+        ts = _parse_ts(deployed_at)
+        if ts is None:
+            return False
+        w0 = week_of(ts)
+        for n in JUDGE_WEEKS:
+            w0 + timedelta(days=7 * n)
+        week_end(w0 + timedelta(days=14))
+    except (OverflowError, ValueError):
+        return False
+    return True
+
+
 def _resolve_deployed_at(
     deploy_request_id: str, deployed_on: str
 ) -> tuple[dict[str, Any] | None, str | None]:
@@ -501,6 +529,8 @@ def _resolve_deployed_at(
             return None, ERR_LEDGER_DEPLOY_UNKNOWN
         if getattr(request, "status", None) != "succeeded" or not request.finished_at:
             return None, ERR_LEDGER_DEPLOY_NOT_SUCCEEDED
+        if not judge_window_supported(request.finished_at):
+            return None, ERR_LEDGER_DEPLOY_RANGE
         return {
             "deployed_at": request.finished_at,
             "deployed_at_source": ledger_core.DEPLOYED_AT_DEPLOY_RECORD,
@@ -511,9 +541,15 @@ def _resolve_deployed_at(
             parsed = date.fromisoformat(day)
         except ValueError:
             return None, ERR_LEDGER_DEPLOY_DATE
-        at = datetime(parsed.year, parsed.month, parsed.day, tzinfo=JST)
+        try:
+            at = datetime(parsed.year, parsed.month, parsed.day, tzinfo=JST)
+            deployed_at = at.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+        except (OverflowError, ValueError):
+            return None, ERR_LEDGER_DEPLOY_RANGE
+        if not judge_window_supported(deployed_at):
+            return None, ERR_LEDGER_DEPLOY_RANGE
         return {
-            "deployed_at": at.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "deployed_at": deployed_at,
             "deployed_at_source": ledger_core.DEPLOYED_AT_MANUAL,
             "deploy_request_id": None,
         }, None

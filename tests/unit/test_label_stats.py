@@ -404,6 +404,65 @@ async def test_dashboard_ledger_post_and_page(isolated_material_store, isolated_
     assert ls.LEDGER_ERROR_MESSAGES[ls.ERR_LEDGER_FIX_REF] in bad.text.replace("&lt;", "<").replace("&gt;", ">")
 
 
+@pytest.mark.asyncio
+async def test_ledger_deploy_date_window_boundaries(ledger_store):
+    """W-4 の月曜と W2 の終わり (排他) が ``date`` の範囲に収まる日付だけ受ける。
+
+    0001-01-01 は月曜。0001-01-29 の週の W-4 は 0001-01-01 で最初の可。
+    9999-12-12 (日) の週の W2 の終わりは 9999-12-27、9999-12-13 (月) からは
+    10000 年に入る。
+    """
+    w = ls.write_ledger
+    for day in ("0001-01-01", "0001-01-28", "9999-12-13", "9999-12-31"):
+        assert (await w(actor=DASH, fix_ref="p/T-x", causes=["thread_open"],
+                        deployed_on=day))[1] == ls.ERR_LEDGER_DEPLOY_RANGE, day
+    assert await ledger_store.list_rows(history=True) == []
+    now = datetime(2026, 12, 10, tzinfo=timezone.utc)
+    for day in ("0001-01-29", "9999-12-12"):
+        row, err = await w(actor=DASH, fix_ref=f"p/T-{day}", causes=["thread_open"],
+                           deployed_on=day)
+        assert err is None, day
+        verdict = ls.judge(row, ls.build_cards([], []), now)
+        assert len(verdict["weeks"]) == len(ls.JUDGE_WEEKS)
+
+
+@pytest.mark.asyncio
+async def test_ledger_deploy_record_out_of_range_rejected(ledger_store, monkeypatch):
+    class Store:
+        def load(self, rid):
+            return SimpleNamespace(status="succeeded", finished_at="9999-12-31T00:00:00Z")
+
+    monkeypatch.setattr(ls, "_get_deploy_store", lambda: Store())
+    assert (await ls.write_ledger(actor=DASH, fix_ref="p/T-x", causes=["thread_open"],
+                                  deploy_request_id="far"))[1] == ls.ERR_LEDGER_DEPLOY_RANGE
+    assert await ledger_store.list_rows(history=True) == []
+
+
+@pytest.mark.asyncio
+async def test_dashboard_out_of_range_deploy_date_keeps_page_up(
+    isolated_material_store, isolated_label_store, ledger_store
+):
+    ok = await _request(
+        "POST", "/dashboard/decisions/label-stats",
+        data={"fix_ref": "spirrow-mindwire/T-fix", "causes": ["thread_open"],
+              "deployed_on": "2026-11-05", "status": "active"},
+        headers={"tailscale-user-login": "Takahito@Example"},
+    )
+    assert ok.status_code == 303
+    bad = await _request(
+        "POST", "/dashboard/decisions/label-stats",
+        data={"fix_ref": "spirrow-mindwire/T-far", "causes": ["thread_open"],
+              "deployed_on": "9999-12-31", "status": "active"},
+        headers={"tailscale-user-login": "Takahito@Example"},
+    )
+    assert bad.status_code == 400
+    assert ls.LEDGER_ERROR_MESSAGES[ls.ERR_LEDGER_DEPLOY_RANGE] in bad.text
+    assert [r["fix_ref"] for r in await ledger_store.list_rows()] == ["spirrow-mindwire/T-fix"]
+    page = await _request("GET", "/dashboard/decisions/label-stats")
+    assert page.status_code == 200
+    assert "spirrow-mindwire/T-fix" in page.text
+
+
 # ===========================================================================
 # OAuth 版の MCP だけに出す (A-4 改)
 # ===========================================================================
