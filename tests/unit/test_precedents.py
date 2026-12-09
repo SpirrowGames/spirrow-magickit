@@ -650,6 +650,26 @@ async def test_index_writes_category_precedent_with_source(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_a_global_precedent_is_indexed_without_a_project(monkeypatch):
+    """Prismind の検索は「その project + project が空」しか返さない ∴ global は空で索引する。"""
+    calls: list[dict[str, Any]] = []
+
+    async def fake_add(self, **kw):
+        calls.append(kw)
+        return {"success": True}
+
+    monkeypatch.setattr(pm.PrismindAdapter, "add_knowledge", fake_add)
+    row = {"id": 3, "project": PROJECT, "thread_id": THREAD, "status": "standing",
+           "scope": "global", "principle": "p"}
+    assert await pm.index_precedent(row, settings=Settings()) is True
+    assert calls[0]["project"] == ""
+    assert PROJECT in calls[0]["content"].splitlines()[0]
+    calls.clear()
+    assert await pm.index_precedent({**row, "scope": "thread"}, settings=Settings()) is True
+    assert calls[0]["project"] == PROJECT
+
+
+@pytest.mark.asyncio
 async def test_index_refusal_or_error_returns_false(monkeypatch):
     async def refused(self, **kw):
         return {"success": False, "message": "無効なカテゴリです"}

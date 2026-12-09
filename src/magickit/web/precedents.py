@@ -549,6 +549,17 @@ def index_tags(row: dict[str, Any]) -> list[str]:
     ]
 
 
+def index_project(row: dict[str, Any]) -> str:
+    """索引の ``project``。``global`` の判例は空 (Prismind の一般知見) にする。
+
+    Prismind の ``search_knowledge(project=X)`` は X の知見と project が空の知見だけを
+    返す (spirrow-prismind ``KnowledgeTools.search_knowledge``)。``global`` の判例を
+    元の project で索引すると、別の project の検索に出てこない。元の project は
+    SQLite の行と索引の本文 1 行目に残る。
+    """
+    return "" if row.get("scope") == SCOPE_GLOBAL else str(row["project"])
+
+
 async def index_precedent(row: dict[str, Any], *, settings: Settings | None = None) -> bool:
     """Prismind に索引を 1 件書く。書けたら ``True``。例外を投げない。"""
     settings = settings or get_settings()
@@ -560,7 +571,7 @@ async def index_precedent(row: dict[str, Any], *, settings: Settings | None = No
             adapter.add_knowledge(
                 content=index_content(row),
                 category=INDEX_CATEGORY,
-                project=row["project"],
+                project=index_project(row),
                 tags=index_tags(row),
                 source=index_source(row["id"]),
                 user=get_current_user(),
