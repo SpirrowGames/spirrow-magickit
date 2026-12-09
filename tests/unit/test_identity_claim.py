@@ -327,19 +327,64 @@ async def test_list_reports_truncation_and_pages(env: Env):
         await env.claim(f"r-{i}", thread_id=f"T-{i}", project=f"p{i}")
         env.clock.advance(seconds=1)
     first = await env.tools["identity_claim_list"](limit=2)
-    assert first["truncated"] is True and first["next_offset"] == 2
+    assert first["truncated"] is True and first["next_cursor"]
     seen = [c["request_id"] for c in first["claims"]]
     assert seen == ["r-4", "r-3"]
-    offset = first["next_offset"]
-    while offset is not None:
-        page = await env.tools["identity_claim_list"](limit=2, offset=offset)
+    cursor = first["next_cursor"]
+    while cursor is not None:
+        page = await env.tools["identity_claim_list"](limit=2, cursor=cursor)
         seen += [c["request_id"] for c in page["claims"]]
-        offset = page["next_offset"]
+        cursor = page["next_cursor"]
     assert page["truncated"] is False
     assert seen == ["r-4", "r-3", "r-2", "r-1", "r-0"]
     whole = await env.tools["identity_claim_list"]()
-    assert whole["truncated"] is False and whole["next_offset"] is None
+    assert whole["truncated"] is False and whole["next_cursor"] is None
     assert len(whole["claims"]) == 5
+
+
+async def test_list_cursor_survives_release_between_pages(env: Env):
+    # Active A, B, C newest first; release A after page 1 -> B still listed.
+    for i, rid in enumerate(["r-c", "r-b", "r-a"]):
+        await env.claim(rid, thread_id=f"T-{i}", project=f"p{i}")
+        env.clock.advance(seconds=1)
+    first = await env.tools["identity_claim_list"](limit=1)
+    assert [c["request_id"] for c in first["claims"]] == ["r-a"]
+    assert first["truncated"] is True
+    code = await asyncio.to_thread(
+        recover.main,
+        [first["claims"][0]["claim_id"], "--by", "t", "--reason", "x"],
+        env.store())
+    assert code == 0
+    seen, cursor = [], first["next_cursor"]
+    while cursor is not None:
+        page = await env.tools["identity_claim_list"](limit=1, cursor=cursor)
+        seen += [c["request_id"] for c in page["claims"]]
+        cursor = page["next_cursor"]
+    assert seen == ["r-b", "r-c"]
+
+
+async def test_list_cursor_breaks_ties_on_request_id(env: Env):
+    # Same claimed_at for every row: the request_id tie-break still pages
+    # through all of them exactly once.
+    for i in range(3):
+        await env.claim(f"r-{i}", thread_id=f"T-{i}", project=f"p{i}")
+    seen, cursor = [], None
+    while True:
+        page = await env.tools["identity_claim_list"](limit=1, cursor=cursor or "")
+        seen += [c["request_id"] for c in page["claims"]]
+        cursor = page["next_cursor"]
+        if cursor is None:
+            break
+    assert seen == ["r-0", "r-1", "r-2"]
+
+
+@pytest.mark.parametrize("cursor", [
+    "garbage", "|r-1", "2026-01-01|r-1", "not-a-time|r-1", "x|bad id",
+])
+async def test_list_rejects_malformed_cursor(env: Env, cursor):
+    await env.claim("r-1")
+    out = await env.tools["identity_claim_list"](cursor=cursor)
+    assert out["ok"] is False and out["error"] == "invalid_cursor"
 
 
 async def test_lookup_refuses_trailing_newline_request_id(env: Env):
@@ -498,7 +543,7 @@ async def test_cli_list_reports_truncation(env: Env, capsys):
         recover.main, ["--list", "--limit", "1"], env.store())
     assert code == 0
     out = capsys.readouterr().out
-    assert '"truncated": true' in out and '"next_offset": 1' in out
+    assert '"truncated": true' in out and '"next_cursor": "' in out
 
 
 def test_release_tool_takes_no_store_path():

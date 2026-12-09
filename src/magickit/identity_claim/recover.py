@@ -2,7 +2,7 @@
 
     python -m magickit.identity_claim.recover <claim_id> --by <name> --reason <text>
     python -m magickit.identity_claim.recover --list [--project <p>] [--all]
-        [--limit <n>] [--offset <n>]
+        [--limit <n>] [--cursor <next_cursor>]
 
 In stage 1 this is the only way a claim is released: the MCP tool
 ``identity_release`` answers ``release_disabled`` unconditionally. The loop
@@ -35,13 +35,16 @@ from magickit.identity_claim.store import (
 async def _run(store: IdentityClaimStore, args: argparse.Namespace,
                stale_seconds: int) -> dict[str, Any]:
     if args.list:
-        page = await store.list_claims(
-            project=args.project or None,
-            include_inactive=args.all,
-            stale_seconds=stale_seconds,
-            limit=args.limit,
-            offset=args.offset,
-        )
+        try:
+            page = await store.list_claims(
+                project=args.project or None,
+                include_inactive=args.all,
+                stale_seconds=stale_seconds,
+                limit=args.limit,
+                after=args.cursor or None,
+            )
+        except ClaimStoreError as exc:
+            return {"ok": False, "error": exc.error, "message": exc.message}
         return {"ok": True, **page}
     if not args.claim_id:
         return {"ok": False, "error": "claim_id_required",
@@ -78,9 +81,9 @@ def main(argv: list[str] | None = None,
                         help="with --list: include inactive rows")
     parser.add_argument("--limit", type=int, default=DEFAULT_LIST_LIMIT,
                         help="with --list: rows per page (max 1000). The output "
-                             "says truncated=true and next_offset when more match")
-    parser.add_argument("--offset", type=int, default=0,
-                        help="with --list: skip this many rows (use next_offset)")
+                             "says truncated=true and next_cursor when more match")
+    parser.add_argument("--cursor", default="",
+                        help="with --list: continue after this next_cursor")
     args = parser.parse_args(argv)
 
     from magickit.config import get_settings  # noqa: PLC0415

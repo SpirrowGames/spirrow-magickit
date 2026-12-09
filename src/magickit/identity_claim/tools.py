@@ -46,6 +46,7 @@ from magickit.core.identity_normalize import normalize_identity_key
 from magickit.identity_claim.store import (
     DEFAULT_LIST_LIMIT,
     REQUEST_ID_PATTERN,
+    ClaimStoreError,
     IdentityClaimStore,
 )
 from magickit.utils.logging import get_logger
@@ -289,26 +290,32 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
         project: str = "",
         include_inactive: bool = False,
         limit: int = DEFAULT_LIST_LIMIT,
-        offset: int = 0,
+        cursor: str = "",
     ) -> dict[str, Any]:
         """List claims, newest first; active only unless `include_inactive`.
 
         One page holds at most `limit` rows (default 200, clamped to 1..1000). When more
         rows match, the answer says `truncated: true` and gives
-        `next_offset`; pass it back as `offset` for the next page. Pin:
+        `next_cursor`; pass it back as `cursor` for the next page. Pin:
         tests/unit/test_identity_claim.py::test_list_reports_truncation_and_pages
+        The cursor is the last row's ordering key, so releasing a listed
+        claim between pages does not skip a still-active one. Pin:
+        tests/unit/test_identity_claim.py::test_list_cursor_survives_release_between_pages
 
         `liveness` (active rows only) is `alive` or `unknown`, judged at read
         time from the last heartbeat. `unknown` changes nothing: the claim
         stays active until a human releases it on the host.
         """
-        page = await _make_store(settings).list_claims(
-            project=project or None,
-            include_inactive=include_inactive,
-            stale_seconds=stale_seconds,
-            limit=limit,
-            offset=offset,
-        )
+        try:
+            page = await _make_store(settings).list_claims(
+                project=project or None,
+                include_inactive=include_inactive,
+                stale_seconds=stale_seconds,
+                limit=limit,
+                after=cursor or None,
+            )
+        except ClaimStoreError as exc:
+            return _error(exc.error, exc.message)
         return {"ok": True, **page}
 
     @mcp.tool()

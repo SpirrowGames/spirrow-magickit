@@ -36,6 +36,7 @@ No chatroom producer lives here: nothing in this module posts to a thread.
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import uuid
 from collections.abc import AsyncIterator, Callable
@@ -77,6 +78,24 @@ class ClaimStoreError(Exception):
         super().__init__(message or error)
         self.error = error
         self.message = message or error
+
+
+CURSOR_SEP = "|"
+_REQUEST_ID_FULL = re.compile(REQUEST_ID_PATTERN)
+
+
+def _parse_cursor(cursor: str) -> tuple[str, str]:
+    """Split a list cursor into ``(claimed_at, request_id)`` or refuse it."""
+    ts, sep, rid = str(cursor).rpartition(CURSOR_SEP)
+    try:
+        ok = (bool(sep) and _REQUEST_ID_FULL.fullmatch(rid) is not None
+              and format_ts(parse_ts(ts)) == ts)
+    except (ValueError, TypeError):
+        ok = False
+    if not ok:
+        raise ClaimStoreError("invalid_cursor",
+                              "cursor must be a next_cursor from a previous page")
+    return ts, rid
 
 
 def bound_mismatch(row: dict[str, Any], args: dict[str, Any]) -> list[str]:
@@ -223,30 +242,43 @@ class IdentityClaimStore:
         include_inactive: bool = False,
         stale_seconds: int,
         limit: int = DEFAULT_LIST_LIMIT,
-        offset: int = 0,
+        after: str | None = None,
     ) -> dict[str, Any]:
         """One page of claims, newest first.
 
-        Returns ``{"claims", "truncated", "next_offset"}``. ``limit`` is
-        clamped to 1..MAX_LIST_LIMIT and ``offset`` to >= 0. One extra row is
-        read to tell whether more rows match: then ``truncated`` is true and
-        ``next_offset`` is the offset of the next page, else it is None, so a
-        cap never hides rows silently. Pin:
+        Returns ``{"claims", "truncated", "next_cursor"}``. ``limit`` is
+        clamped to 1..MAX_LIST_LIMIT. One extra row is read to tell whether
+        more rows match: then ``truncated`` is true and ``next_cursor`` is
+        set, else it is None, so a cap never hides rows silently. Pin:
         tests/unit/test_identity_claim.py::test_list_reports_truncation_and_pages
+
+        The continuation is a keyset cursor on the ordering key
+        ``(claimed_at DESC, request_id ASC)`` of the last row returned, not
+        an offset: a row on an earlier page that stops matching (e.g. a
+        claim released between pages) does not shift the later pages, so a
+        still-matching row is not skipped. Pin:
+        tests/unit/test_identity_claim.py::test_list_cursor_survives_release_between_pages
+
+        A malformed ``after`` raises :class:`ClaimStoreError`
+        ``invalid_cursor``. Pin:
+        tests/unit/test_identity_claim.py::test_list_rejects_malformed_cursor
         """
         limit = max(1, min(int(limit), MAX_LIST_LIMIT))
-        offset = max(0, int(offset))
         where, params = [], []
         if project is not None:
             where.append("project = ?")
             params.append(project)
         if not include_inactive:
             where.append("state = 'active'")
+        if after:
+            cur_ts, cur_rid = _parse_cursor(after)
+            where.append("(claimed_at < ? OR (claimed_at = ? AND request_id > ?))")
+            params.extend([cur_ts, cur_ts, cur_rid])
         sql = "SELECT * FROM identity_claims"
         if where:
             sql += " WHERE " + " AND ".join(where)
-        sql += " ORDER BY claimed_at DESC, request_id LIMIT ? OFFSET ?"
-        params.extend([limit + 1, offset])
+        sql += " ORDER BY claimed_at DESC, request_id LIMIT ?"
+        params.append(limit + 1)
         async with self._connect() as conn:
             cur = await conn.execute(sql, params)
             rows = [dict(r) for r in await cur.fetchall()]
@@ -255,8 +287,11 @@ class IdentityClaimStore:
         rows = rows[:limit]
         for row in rows:
             row["liveness"] = self.liveness(row, stale_seconds)
-        return {"claims": rows, "truncated": truncated,
-                "next_offset": offset + limit if truncated else None}
+        next_cursor = (
+            f"{rows[-1]['claimed_at']}{CURSOR_SEP}{rows[-1]['request_id']}"
+            if truncated else None
+        )
+        return {"claims": rows, "truncated": truncated, "next_cursor": next_cursor}
 
     # --- claim ------------------------------------------------------------
 
