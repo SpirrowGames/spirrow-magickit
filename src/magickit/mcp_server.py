@@ -30,6 +30,7 @@ from magickit.mcp.tools import (
     lifecycle,
     loop_control,
     orchestration,
+    precedents,
     progress,
     project,
     quality,
@@ -185,6 +186,11 @@ rather than calling individual services separately.""",
     # read-only probes. Registered on both instances: nothing here changes
     # the host, and the cost is bounded by hosts.limits.
     host.register_tools(mcp, settings)
+
+    # 判例による一次対応 単位 6a (設計 §F): read-only precedent search, the same
+    # search_precedents the decision card uses. Registered on both instances like
+    # the other read tools: reading a precedent grants nothing.
+    precedents.register_tools(mcp, settings)
 
     # ADR-2026-10-09-23 unit 4 (Magickit side). INV-0: registers nothing
     # unless settings.executor_pool_enabled is true.
