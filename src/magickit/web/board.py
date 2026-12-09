@@ -483,6 +483,12 @@ class _Live:
     #: (``board_verimend_url`` が空)。完了列の verimend 行の許可リストは
     #: ここの ``closed`` だけ (:func:`_verimend_done`)。
     verimend: board_verimend.Attention | None = None
+    #: この描画で PR 一覧が読めなかった (:func:`_collect_loop_merge_stuck`)。
+    #: 真のとき、ループ merge 停滞の行は完了列にも出さない ——— 読めなかった
+    #: ことは「merge 待ちから外れた」の根拠にならない
+    #: (``tests/unit/test_loop_merge_stuck.py::
+    #: test_failed_refresh_does_not_move_a_stuck_card_to_done``)。
+    loop_merge_unread: bool = False
 
 
 def _pr_link(*texts: str) -> CardLink | None:
@@ -1893,9 +1899,11 @@ async def _collect_loop_merge_stuck(
 ) -> None:
     """``prs_stale_hours`` を超えてループが merge しない PR を人手タスクにする。
 
-    読めなかったら :data:`LOOP_MERGE_UNREAD_NOTICE` を出してカードは出さない
+    読めなかったら :data:`LOOP_MERGE_UNREAD_NOTICE` を出してカードは出さず、
+    前に出ていたカードを完了列にも出さない
     (``tests/unit/test_loop_merge_stuck.py::
-    test_unreadable_pr_list_says_so_and_shows_no_card``)。PR が open の一覧
+    test_unreadable_pr_list_says_so_and_shows_no_card`` /
+    ``::test_failed_refresh_does_not_move_a_stuck_card_to_done``)。PR が open の一覧
     から消える (merge / close) と、次の読み直しでカードも消える
     (``::test_expired_cache_is_reread_and_a_merged_pr_takes_its_card_away``)。
     ``loop_merge`` に入っていない PR にはカードを出さない
@@ -1908,6 +1916,7 @@ async def _collect_loop_merge_stuck(
         overview = None
     if overview is None:
         live.notices.append(LOOP_MERGE_UNREAD_NOTICE)
+        live.loop_merge_unread = True
         return
     cutoff = now - timedelta(hours=settings.prs_stale_hours)
     for item in prs.loop_merge_items(overview, cutoff):
@@ -2302,6 +2311,12 @@ async def collect(
         # 控えた loop: 行が完了に混ざらないように。verimend の行は
         # last_seen_at では決めない (許可リスト: :func:`_verimend_done`)。
         if str(row.get("kind") or "") not in ("loop", board_verimend.KIND)
+        # PR 一覧が読めなかった描画では、停滞カードが live に無いのは
+        # 「読めなかった」だけ。完了として出さない (次に読めた描画で決まる)。
+        and not (
+            live.loop_merge_unread
+            and str(row.get("kind") or "") == KIND_LOOP_MERGE_STUCK
+        )
     ]
     if verimend_done:
         done = sorted(

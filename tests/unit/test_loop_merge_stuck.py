@@ -246,6 +246,52 @@ async def test_unreadable_pr_list_says_so_and_shows_no_card(
     assert board.LOOP_MERGE_UNREAD_NOTICE in context["notices"]
 
 
+async def test_failed_refresh_does_not_move_a_stuck_card_to_done(
+    temp_db_path, monkeypatch, real_overview
+):
+    """success -> failed refresh -> recovery (PR-gate round 1 on #165).
+
+    A failed read proves nothing about the PR, so the card neither stays
+    active nor appears as done with a "left merge waiting" reason. Once a
+    read succeeds again the real state decides: still stuck brings the
+    card back; merged moves it to done.
+    """
+    _no_deploys(monkeypatch)
+    key = "loop_merge_stuck:SpirrowGames/spirrow-lexora#134"
+    stuck = _overview([_pr("spirrow-lexora", 134, hours_ago=61)])
+    failed = prs._SearchFailedError(["GitHub の PR 検索に失敗しました (boom)"])
+    merged = _overview([])
+    reads = _Reads(stuck, failed, stuck, failed, merged)
+    monkeypatch.setattr(prs, "read_overview", reads)
+    settings = _settings(temp_db_path, prs_stale_hours=24, prs_refresh_seconds=300)
+
+    first = await _collect(_adapter(), settings)
+    assert [c.key for c in _stuck(first)] == [key]
+
+    real_overview.t += 301
+    second = await _collect(_adapter(), settings)
+    assert _stuck(second) == []
+    assert board.LOOP_MERGE_UNREAD_NOTICE in second["notices"]
+    assert key not in {d.key for d in second["done"]}
+
+    # recovery, still stuck: the card is back and not in done
+    real_overview.t += 301
+    third = await _collect(_adapter(), settings)
+    assert [c.key for c in _stuck(third)] == [key]
+    assert key not in {d.key for d in third["done"]}
+
+    # another failure, then recovery with the PR merged: now it is done
+    real_overview.t += 301
+    fourth = await _collect(_adapter(), settings)
+    assert key not in {d.key for d in fourth["done"]}
+    real_overview.t += 301
+    fifth = await _collect(_adapter(), settings)
+    assert reads.calls == 5
+    assert _stuck(fifth) == []
+    done = {d.key: d for d in fifth["done"]}
+    assert "ループ merge 待ちから外れました" in done[key].reason
+
+
 async def test_card_links_the_thread_that_names_the_pr(
     temp_db_path, monkeypatch, real_overview
 ):
