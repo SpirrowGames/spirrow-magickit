@@ -65,6 +65,14 @@ from magickit.web.escalation_labels import (
 )
 from magickit.web.mojibake import first_mojibake
 
+# 判例 (判例による一次対応 単位 1)。判定はすべて precedents 側にあり、ここは
+# 呼ぶだけ (ラベルと同じ語彙制約)。
+from magickit.web.precedents import (
+    commit_precedent,
+    precedent_input_from_form,
+    prepare_precedent,
+)
+
 logger = get_logger(__name__)
 
 router = APIRouter(tags=["chatroom-ui"])
@@ -136,6 +144,7 @@ async def _render_decision_error(
     error_message: str,
     label_input: Any = None,
     ack_target: str = "",
+    precedent_input: Any = None,
 ) -> HTMLResponse:
     """D-31: 判断ページを入力保持のまま再描画する。
 
@@ -158,6 +167,7 @@ async def _render_decision_error(
         status_code=400,
         label_input=label_input,
         ack_target=ack_target,
+        precedent_input=precedent_input,
     )
 
 
@@ -439,6 +449,11 @@ async def post_message(
     # msg-2074 Obj-1-1)。値は確認した実効宛先の正規化キー。判断ページ由来の
     # 分岐の中でだけ読む (G-1)。
     ack_unspawnable: Annotated[str | None, Form(alias="_ack_unspawnable")] = None,
+    # 判例 (判例による一次対応 単位 1)。「次から同じ趣旨は前例どおりでよい」の
+    # 印・原則の一文・適用範囲。判断ページ由来の分岐の中でだけ読む (G-1)。
+    prec_standing: Annotated[str | None, Form(alias="_prec_standing")] = None,
+    prec_principle: Annotated[str | None, Form(alias="_prec_principle")] = None,
+    prec_scope: Annotated[str | None, Form(alias="_prec_scope")] = None,
 ) -> Response:
     """Post a message from the browser, through every gate that applies.
 
@@ -496,11 +511,18 @@ async def post_message(
     original_content = ""
     original_freeform = ""
     label_input = None
+    precedent_input = None
+    material: dict[str, Any] | None = None
     if is_decision_post:
         # ラベル入力。D-31 の再描画で保持するためにだけここで組み立てる
         # (状態の主張には使わない — R-5)。書くのは回答が成立した後。
         label_input = label_input_from_form(
             esc_label, esc_tags, esc_note, esc_target, esc_anchor, esc_cause
+        )
+        # 判例の指定。ラベルと同じく D-31 の再描画で保持するためにここで組む。
+        # 常設の検査と記録は gate 群を通った後 (下の prepare / commit)。
+        precedent_input = precedent_input_from_form(
+            prec_standing, prec_principle, prec_scope
         )
         # sentinel は user 視点で「選択肢なし」を意味する ∴ 復元時は sentinel の
         # まま渡し、template 側で「自由記述のみ」radio に checked が付く。
@@ -543,6 +565,7 @@ async def post_message(
                 freeform_value=original_freeform,
                 next_participant_value=next_participant,
                 label_input=label_input,
+                precedent_input=precedent_input,
                 error_message=refusal,
             )
 
@@ -564,6 +587,7 @@ async def post_message(
                 freeform_value=original_freeform,
                 next_participant_value=next_participant,
                 label_input=label_input,
+                precedent_input=precedent_input,
                 error_message=ack_refusal,
                 ack_target=ack_target,
             )
@@ -580,6 +604,7 @@ async def post_message(
                 freeform_value=original_freeform,
                 next_participant_value=next_participant,
                 label_input=label_input,
+                precedent_input=precedent_input,
                 error_message=_error_envelope_message(envelope),
             )
         return _error_flash(envelope)
@@ -614,6 +639,7 @@ async def post_message(
                 freeform_value=original_freeform,
                 next_participant_value=next_participant,
                 label_input=label_input,
+                precedent_input=precedent_input,
                 error_message=_error_envelope_message(gate.error),
             )
         return _error_flash(gate.error)
@@ -633,9 +659,30 @@ async def post_message(
                 freeform_value=original_freeform,
                 next_participant_value=next_participant,
                 label_input=label_input,
+                precedent_input=precedent_input,
                 error_message=_next_participant_error_message(next_error),
             )
         return _error_flash(next_error)
+
+    # 判例: 裁定を書く**前に**状態を取り直し、常設の指定を検査する。拒否は
+    # 常設の指定 (印・原則・範囲) にだけ起き、印を外せば今までどおり送れる。
+    # 記録は裁定の成功の後で、何が起きても 303 を変えない (fail-open)。
+    prepared_precedent = None
+    if is_decision_post:
+        prepared_precedent, precedent_refusal = await prepare_precedent(
+            project, thread_id, precedent_input, label_input, material
+        )
+        if precedent_refusal is not None:
+            return await _render_decision_error(
+                request,
+                project=project, thread_id=thread_id,
+                content_value=original_content,
+                freeform_value=original_freeform,
+                next_participant_value=next_participant,
+                label_input=label_input,
+                precedent_input=precedent_input,
+                error_message=precedent_refusal,
+            )
 
     # ラベル: 回答を書く**前に** thread と material を取り直す (msg-1407
     # §3.2'')。書くのは回答成功の後。未ラベル (``none``) なら何も取らない。
@@ -677,6 +724,7 @@ async def post_message(
                         freeform_value=original_freeform,
                         next_participant_value=next_participant,
                         label_input=label_input,
+                        precedent_input=precedent_input,
                         error_message=_error_envelope_message(decision["envelope"]),
                     )
                 return _error_flash(decision["envelope"])
@@ -721,6 +769,7 @@ async def post_message(
                 freeform_value=original_freeform,
                 next_participant_value=next_participant,
                 label_input=label_input,
+                precedent_input=precedent_input,
                 error_message=_error_envelope_message(result),
             )
         return _error_flash(result)
@@ -748,6 +797,16 @@ async def post_message(
             else None
         )
         label_outcome = await commit_decision_label(prepared_label)
+        # 判例はラベルの後 (今のラベルを写す)。例外を投げない。
+        await commit_precedent(
+            prepared_precedent,
+            decide_msg_id=str((result.get("msg") or {}).get("msg_id") or ""),
+            content_value=original_content,
+            freeform=original_freeform,
+            next_participant=next_participant,
+            body=content,
+            provenance=dashboard_provenance(request),
+        )
         if not label_outcome.ok and label_input is not None:
             location = label_page_url(
                 project,

@@ -301,6 +301,11 @@
   {% if esc %}
     {% include "partials/escalation_label_fields.html" %}
   {% endif %}
+  {# 判例の欄 (判例による一次対応 単位 1). 「次から同じ趣旨は前例どおりでよい」
+     の印と原則の一文. フォームがあるとき (`prec` が None でない) だけ. #}
+  {% if prec %}
+    {% include "partials/precedent_fields.html" %}
+  {% endif %}
   <button type="submit" class="decision-submit">送信</button>
 </form>
 {% elif thread_write_state == "closed" %}

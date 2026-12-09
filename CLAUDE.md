@@ -555,6 +555,23 @@ Takahito 2026-12-06:「NEXT は僕の裁定時点で決まっている。デフ�
   作業ツリーの `data/magickit.db` に書いた (実際に起きた)
 - 一覧は `collect_cached` (15s) — サイドバーの件数 (`/dashboard/_nav_counts`) と共有
 
+#### 判例 (`web/precedents.py`, `core/precedents.py`)
+
+設計「判例による一次対応」(2026-12-09) の単位 1。裁定を送るたびに、送信時点の判断材料・人の答え・
+経路・ラベルを `precedents` table に 1 行残す (追記式、ラベルと同じ DB ファイル)。Prismind の
+`add_knowledge(category="precedent")` に索引を裏で 1 件書くが、**正本は SQLite** (索引は無くても行は残る)。
+
+- **記録するのは判例の欄を描いたフォームからの送信だけ** (`_prec_scope` が届いたとき。
+  `_decision_form` と同じ opt-in)。さらにサーバ側で「人の番だった」(`_is_waiting_on_the_human`) を
+  確かめる。「判断待ちではありません」の書き足しは判例にしない
+- **fail-open**: 記録・索引が失敗しても裁定の送信と 303 は変わらない (`commit_precedent` は例外を投げない)
+- **常設 (`standing`) は人が印を付けたときだけ**、原則の一文が必須。**第 1・3・6 条のタグが付いた件は
+  常設にできない** (`standing_blockers`)。この検査は**送信の前**で、拒否は 400 で入力を保って描き直す
+  (裁定は送らない。印を外せば送れる)。タグを確かめられないときも常設だけ拒否する。store も同じ規則で拒否する
+- 判断材料を写すのは材料が新鮮なとき (head == 材料の head) だけ。古い材料の問いを判例に残さない
+- `GET /v1/precedents` は件数と一致率を測るための export (無認証・tailnet、ラベルの export と同じ)
+- retire / supersede の操作はまだ無い (列だけある)
+
 **読めないものは空欄にしない。** Conclair が読めなければ「0 件」ではなく判定不能と書く。
 
 ### 停止 = 止まっている / 止まりかけているもの (`/dashboard/stops`)

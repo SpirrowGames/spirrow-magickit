@@ -272,6 +272,16 @@ class Settings(BaseSettings):
         default_factory=lambda: ["Bohr", "Einstein", "Heisenberg", "Fermi"]
     )
 
+    # 判例 (web/precedents.py、判例による一次対応 単位 1)。裁定を送るたびに
+    # SQLite の ``precedents`` に 1 行書き (正本)、Prismind の
+    # ``add_knowledge(category="precedent")`` に索引を裏で 1 件書く。索引は
+    # 無くても正本は残る (fail-open) ∴ ここで止められるのは索引だけ。
+    # Prismind が ``precedent`` カテゴリを受け付けるのは spirrow-prismind#43 から。
+    precedent_index_enabled: bool = Field(default=True)
+    # 索引 1 件の上限。裏で書くので人は待たない。Prismind は 1 worker 直列で、
+    # 目録の再構築中は数分詰まる (その間の索引は諦めて warning を残す)。
+    precedent_index_timeout_seconds: float = Field(default=30.0, gt=0)
+
     # 判断ページの「簡潔版」ボタン。人がボタンを押したときだけ走る ∴ 既定は
     # 有効 (digest の sweeper が既定 off なのは、誰も頼んでいないのに GPU を
     # 使い始める唯一のものだったから。こちらは押されるまで何もしない)。
@@ -781,6 +791,11 @@ class Settings(BaseSettings):
                 ("next_hint_enabled", "decision_next_hint_enabled"),
                 ("next_hint_timeout_seconds", "decision_next_hint_timeout_seconds"),
                 ("next_hint_wait_seconds", "decision_next_hint_wait_seconds"),
+                ("precedent_index_enabled", "precedent_index_enabled"),
+                (
+                    "precedent_index_timeout_seconds",
+                    "precedent_index_timeout_seconds",
+                ),
             ):
                 if yaml_key in decisions_cfg:
                     flat_config[field] = decisions_cfg.get(yaml_key)
