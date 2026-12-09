@@ -1,7 +1,7 @@
 """develop 運用に合わせた PR の分類と、ループ merge 停滞のカード。
 
 Thread spirrow-magickit/T-pr-page-misses-develop-merges (Bohr msg-2380 / msg-2387,
-Einstein go msg-2388):
+and Einstein's go on msg-2387):
 
 - D1: a PR into ``main`` is a human's merge whatever
   ``GITHUB_PROTECTED_BASE_BRANCHES`` says, on the PR page and in the
