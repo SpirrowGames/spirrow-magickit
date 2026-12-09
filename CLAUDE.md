@@ -572,6 +572,38 @@ Takahito 2026-12-06:「NEXT は僕の裁定時点で決まっている。デフ�
 - `GET /v1/precedents` は件数と一致率を測るための export (無認証・tailnet、ラベルの export と同じ)
 - retire / supersede の操作はまだ無い (列だけある)
 
+#### 前例のヒント (`web/decision_precedents.py`, `web/precedent_search.py`)
+
+単位 2。材料の PUT の直後に裏で 1 回作り (`decision_next` と同じ型: 同時に 1 本・head と材料の指紋で
+1 スレッド 1 行・失敗も保存)、判断フォームの初期値と「前例どおり送る」の中身にする。
+
+- **投稿はしない。** 送るのは人のボタンだけ。「前例どおり送る」は判断 form の外の別 form
+  (`partials/precedent_apply_form.html`、ボタンは `form=` 属性) で、判断 form と同じ action・
+  同じ `_decision_form=1` ∴ 同じ検査をすべて通る。宛先も NEXT 行も無ければ I-20 で必ず落ちるので
+  ボタンを出さない
+- **経路で分ける**: `next_human` だけ前例の照合 (LLM)。仕組みのフォールバックは定型文で LLM を
+  呼ばない — R6 (`human_stop=already_reviewed`、merge 待ちを除く) → `NEXT: pr-review <PR>`・宛先なし /
+  `absent_next` → 継続の一文・直前の作者 / guard (i) (`human_stop=guard_i_redirect`) で止められた
+  投稿の PR がちょうど 1 本 (URL か `owner/repo#n`、mindwire の `parse_pr_ref` と同じ) で merge 済み
+  → 読み取り確認の一文・その投稿の `NEXT:`。**R6 と guard (i) は mindwire が送る `human_stop` で
+  見分ける** (本文の言い回しから分類しない)
+- **照合は `precedent_search.search_precedents` の 1 か所** (MCP の `precedent_search` も同じ関数)。
+  Prismind は索引で、状態・範囲は SQLite の行で判定し直す。退役は Lexora にも渡さない。
+  `project` は同じ project、`thread` は同じスレッド (スレッドを渡さない呼び手には返さない)、
+  `global` はどこでも (索引は project 空で書いてある)。**引用は裁定の文面** (選んだ選択肢・人の
+  自由記述・原則の一文のどれか) **に部分一致したものだけ** (ラベルの `basis_quote` と同じ正規化)。
+  当時の問いは引用として認めない
+- **失敗は「当たりなし」と言わない**: Prismind / store / Lexora の失敗・時間切れは
+  `outcome=unavailable` (`stage` と `timed_out` 付き)。既存の `PrismindAdapter.search_knowledge`
+  は `success:false` を `[]` にしてしまうので、照合は `search_knowledge_checked` を使う
+- 送ったとき、カードに出ていたヒントと「提案どおりか」を判例の行に残す (`hint_kind` /
+  `hint_precedent_id` / `hint_followed` / `hint_json`)。一致率はこれで数える
+- **テストは本物を叩かない**: conftest の `isolate_decision_precedents` (autouse) が `get_hint` を
+  「ヒントなし」、`search_precedents` を「当たりなし」、`pr_merged` を「分からない」にする。
+  本物を試すテストは `REAL_*` を戻す
+- 設定: `decisions.precedent_match_*` (tier の既定は medium = 設計の仮置き) /
+  `precedent_search_timeout_seconds` / `precedent_hint_wait_seconds`
+
 **読めないものは空欄にしない。** Conclair が読めなければ「0 件」ではなく判定不能と書く。
 
 ### 停止 = 止まっている / 止まりかけているもの (`/dashboard/stops`)

@@ -279,3 +279,61 @@ from magickit.web import precedents as _precedents_module  # noqa: E402
 
 #: The production ``precedents.schedule_index`` captured at import time.
 REAL_SCHEDULE_INDEX = _precedents_module.schedule_index
+
+from magickit.web import decision_precedents as _decision_precedents_module  # noqa: E402
+from magickit.web import precedent_search as _precedent_search_module  # noqa: E402
+
+#: The production functions the fixture below replaces, captured at import time.
+REAL_GET_PRECEDENT_HINT = _decision_precedents_module.get_hint
+REAL_PRECEDENT_SCHEDULE_FOR_MATERIAL = _decision_precedents_module.schedule_for_material
+REAL_SEARCH_PRECEDENTS = _precedent_search_module.search_precedents
+REAL_PR_MERGED = _decision_precedents_module.pr_merged
+
+
+@pytest.fixture(autouse=True)
+def isolate_decision_precedents(monkeypatch, tmp_path):
+    """前例のヒント (判例による一次対応 単位 2) を Prismind / Lexora / GitHub と
+    ``data/magickit.db`` から切り離す。
+
+    - 描画時のヒント (``get_hint``) は既定で「ヒントなし」(``None``)。これが無いと、
+      判断ページを描くだけの既存テストの既定値 (選択肢・宛先) が定型文で変わり、
+      ``next_human`` の材料では本物の Prismind / Lexora を叩く。
+    - 照合 (``precedent_search.search_precedents``) は既定で「当たりなし」、
+      GitHub の PR の状態 (``pr_merged``) は既定で「分からない」。
+    - 材料 PUT 後の裏の作成は既定で何もしない。保存先はテストごとの一時ファイル。
+
+    本物の経路を試すテストは ``REAL_*`` を monkeypatch で戻す。戻り値は mock の
+    束 (``.get_hint`` / ``.search`` / ``.pr_merged`` / ``.store``)。
+    """
+    from types import SimpleNamespace
+
+    from magickit.core.decision_precedent_hints import DecisionPrecedentHintStore
+
+    store = DecisionPrecedentHintStore(db_path=str(tmp_path / "decision_precedent_hints.db"))
+    monkeypatch.setattr(_decision_precedents_module, "_store", lambda settings: store)
+    get_hint = AsyncMock(return_value=None)
+    monkeypatch.setattr(_decision_precedents_module, "get_hint", get_hint)
+    monkeypatch.setattr(
+        _decision_precedents_module, "schedule_for_material", lambda *a, **k: None
+    )
+    search = AsyncMock(
+        return_value=_precedent_search_module.PrecedentSearchResult(
+            outcome=_precedent_search_module.OUTCOME_NO_HITS
+        )
+    )
+    monkeypatch.setattr(_precedent_search_module, "search_precedents", search)
+    merged = AsyncMock(return_value=None)
+    monkeypatch.setattr(_decision_precedents_module, "pr_merged", merged)
+    for registry in (
+        _decision_precedents_module._INFLIGHT,
+        _decision_precedents_module._LATEST,
+        _decision_precedents_module._STORE_LOCKS,
+    ):
+        registry.clear()
+    yield SimpleNamespace(get_hint=get_hint, search=search, pr_merged=merged, store=store)
+    for registry in (
+        _decision_precedents_module._INFLIGHT,
+        _decision_precedents_module._LATEST,
+        _decision_precedents_module._STORE_LOCKS,
+    ):
+        registry.clear()

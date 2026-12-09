@@ -629,6 +629,53 @@ class PrismindAdapter(MCPBaseAdapter):
 
         return self._parse_list_result(result)
 
+    async def search_knowledge_checked(
+        self,
+        query: str,
+        category: str = "",
+        project: str = "",
+        limit: int = 10,
+        user: str = "",
+    ) -> list[dict[str, Any]]:
+        """:meth:`search_knowledge` that tells a failure apart from "no hits".
+
+        :meth:`search_knowledge` returns ``[]`` both when nothing matched and when
+        Prismind answered ``{"success": false, "knowledge": []}`` (its list parser
+        takes the empty list), and turns an ``isError`` envelope into a one-item
+        list. A caller that must not show a failure as "nothing found" (the
+        precedent search) uses this instead.
+
+        Returns:
+            The ``knowledge`` entries (dicts), in Prismind's relevance order.
+
+        Raises:
+            RuntimeError: the call failed, Prismind answered ``success: false``, or
+                the answer is not ``{"success": true, "knowledge": [...]}``.
+        """
+        arguments: dict[str, Any] = {"query": query, "limit": limit}
+        if category:
+            arguments["category"] = category
+        if project:
+            arguments["project"] = project
+        if user:
+            arguments["user"] = user
+        result = await self.call_tool("search_knowledge", arguments)
+        if isinstance(result, dict) and "error_type" in result:
+            raise RuntimeError(f"search_knowledge failed: {result.get('error')}")
+        data: Any = result
+        if isinstance(result, str):
+            try:
+                data = json.loads(result)
+            except json.JSONDecodeError as e:
+                raise RuntimeError(f"search_knowledge answered non-JSON: {e}") from e
+        if not isinstance(data, dict) or data.get("success") is not True:
+            message = data.get("message") if isinstance(data, dict) else None
+            raise RuntimeError(f"search_knowledge did not succeed: {message or data!r}"[:300])
+        knowledge = data.get("knowledge")
+        if not isinstance(knowledge, list):
+            raise RuntimeError("search_knowledge answered without a knowledge list")
+        return [entry for entry in knowledge if isinstance(entry, dict)]
+
     async def add_knowledge(
         self,
         content: str,

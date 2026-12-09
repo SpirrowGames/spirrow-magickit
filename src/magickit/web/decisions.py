@@ -1599,7 +1599,39 @@ async def build_judgement_context(
             submitted_precedent if is_post_rerender else None
         )
 
+    # 前例のヒント (判例による一次対応 単位 2 §C)。新鮮な材料で、フォームを出す
+    # ときだけ。照合の失敗・未完了は ``None`` (カードは今までどおり)。
+    # 遅延 import: decision_precedents はこの module の helper を使う。
+    prec_hint = None
+    if thread_write_state == "open" and material_for_render is not None:
+        from magickit.web import decision_precedents
+
+        prec_hint = decision_precedents.card_context(
+            await decision_precedents.get_hint(
+                project, thread_id, material_for_render, messages, thread_meta
+            ),
+            choice_options=choice_options,
+            participant_choices=participant_choices,
+        )
+
     recommendation = (material_for_render or {}).get("recommendation") or None
+    if prec_hint is not None:
+        # 「前例どおり送る」の宛先。提案に含まれない (前例の照合) なら、選んだ
+        # 選択肢の推定 → 直前に作業していた人 (選択肢を選んだときと同じ規則)。
+        if prec_hint["recipient"] is not None:
+            prec_hint["apply_target"] = prec_hint["recipient"]
+        else:
+            prec_hint["apply_target"] = decision_next.initial_target(
+                next_hints,
+                checked_option_id=prec_hint["option_id"] or _FREEFORM_ONLY_VALUE,
+                recommendation=recommendation,
+                fallback=next_fallback,
+            )
+        # 宛先を送らず本文に単独の NEXT: 行も無ければ I-20 で必ず拒否される ∴
+        # そのときはボタンを出さない (下書きと選択肢の初期値は残す)。
+        prec_hint["can_apply"] = bool(prec_hint["apply_target"]) or (
+            no_target_refusal(prec_hint["draft_freeform"]) is None
+        )
     # 送られた宛先が候補に無かったとき、その名前 (選び直しを促す 1 行に使う)。
     next_reselect = ""
     if is_post_rerender:
@@ -1627,6 +1659,12 @@ async def build_judgement_context(
             selected_target = NO_TARGET_VALUE
             if submitted_next_participant_value:
                 next_reselect = submitted_next_participant_value
+    elif prec_hint is not None:
+        # 前例のヒントがあるときは、その提案を初期値にする (送るのは人のボタン)。
+        content_value = ""
+        freeform_value = prec_hint["draft_freeform"]
+        checked_choice_value = prec_hint["content_value"]
+        selected_target = prec_hint["apply_target"]
     else:
         content_value = ""
         freeform_value = ""
@@ -1684,6 +1722,8 @@ async def build_judgement_context(
         "thread_status": str(thread_meta.get("status") or ""),
         "esc": esc_fields,
         "prec": prec_fields,
+        # 前例のヒント。再描画 (400) では初期値に使わないが、表示はする。
+        "prec_hint": prec_hint,
         # 送信が成功したあとの着地先。やることに戻る (スレッドへは飛ばない)。
         # やることの右ペインでは inbox.js が今のタブ・絞り込みに書き換える。
         "return_to": RETURN_TO_INBOX,
@@ -2262,6 +2302,22 @@ async def put_decision_material(
             "InvalidMaterialPayload",
             "spawn_blocked must be an object of string to string when present",
         )
+    # どの人止めか (R6 の注記 / guard (i) の書き戻し) と R6 の PR。mindwire の
+    # ``conductor.human_stop`` が書き手の文字列から分類した値をそのまま保存する
+    # (``parked_lane`` と同じ扱い。magickit は本文から分類し直さない)。判例による
+    # 一次対応の定型文の下書きにだけ使う (web/decision_precedents.py)。
+    human_stop = body.get("human_stop")
+    if human_stop is not None and not isinstance(human_stop, str):
+        return _bad_request(
+            "InvalidMaterialPayload",
+            "human_stop must be a string when present",
+        )
+    human_stop_pr_ref = body.get("human_stop_pr_ref")
+    if human_stop_pr_ref is not None and not isinstance(human_stop_pr_ref, str):
+        return _bad_request(
+            "InvalidMaterialPayload",
+            "human_stop_pr_ref must be a string when present",
+        )
 
     store = _get_material_store()
     try:
@@ -2278,6 +2334,8 @@ async def put_decision_material(
             rules_hash=rules_hash,
             rules=rules,
             spawn_blocked=spawn_blocked,
+            human_stop=human_stop,
+            human_stop_pr_ref=human_stop_pr_ref,
             question=question,
             options=options,
             recommendation=recommendation,
@@ -2321,6 +2379,24 @@ async def put_decision_material(
         project,
         thread_id,
         {"head_msg_id": head_msg_id, "question": question, "options": options},
+    )
+    # 前例の照合 (判例による一次対応 §B) も同じく裏で始める。遅延 import:
+    # decision_precedents はこの module の helper を使う。
+    from magickit.web import decision_precedents
+
+    decision_precedents.schedule_for_material(
+        project,
+        thread_id,
+        {
+            "head_msg_id": head_msg_id,
+            "question": question,
+            "options": options,
+            "stop_reason": stop_reason,
+            "parked_lane": parked_lane,
+            "protocol_violation": protocol_violation,
+            "human_stop": human_stop,
+            "human_stop_pr_ref": human_stop_pr_ref,
+        },
     )
 
     return JSONResponse(status_code=200, content=result)

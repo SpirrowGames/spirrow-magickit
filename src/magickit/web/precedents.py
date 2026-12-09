@@ -205,6 +205,7 @@ def form_context(submitted: PrecedentInput | None = None) -> dict[str, Any]:
         "field_standing": FIELD_STANDING,
         "field_principle": FIELD_PRINCIPLE,
         "field_scope": FIELD_SCOPE,
+        "default_scope": DEFAULT_SCOPE,
         "non_standing_rules_text": NON_STANDING_RULES_TEXT,
     }
 
@@ -231,6 +232,9 @@ class PreparedPrecedent:
     route: str
     #: anchor の heads 行 (または今の材料から作った同じ形)。経路の値の出どころ。
     head_row: dict[str, Any] | None
+    #: 送る時点でカードに出ていた前例のヒント (``decision_precedents.PrecedentHint``)。
+    #: 新鮮な材料のときだけ読む。無ければ ``None``。
+    hint: Any = None
 
 
 def _event_key(
@@ -378,6 +382,12 @@ async def _prepare(
         route = labels_module._route_from_head(head_row)
     if head_row is None and fresh:
         head_row = labels_module._head_row_from_material(material)
+    hint = None
+    if fresh:
+        # 遅延 import: decision_precedents はこの module を (precedent_search 経由で) 使う。
+        from magickit.web import decision_precedents
+
+        hint = await decision_precedents.stored_hint(project, thread_id, material)
     return (
         PreparedPrecedent(
             project=project,
@@ -390,6 +400,7 @@ async def _prepare(
             event_key=key,
             route=route,
             head_row=head_row,
+            hint=hint,
         ),
         None,
     )
@@ -449,7 +460,21 @@ def build_row(
         "scope": prepared.submitted.scope,
         "principle": prepared.submitted.principle.strip() or None,
         **{k: v for k, v in (provenance or {}).items() if k in ("actor_via", "actor_email")},
+        **_suggestion_columns(prepared.hint, chosen, freeform, next_participant),
     }
+
+
+def _suggestion_columns(
+    hint: Any, chosen: str | None, freeform: str, next_participant: str
+) -> dict[str, Any]:
+    """「前例の提案どおりか、変えたか」(単位 2 §C)。ヒントが無ければ空。"""
+    if hint is None:
+        return {}
+    from magickit.web import decision_precedents
+
+    return decision_precedents.suggestion_columns(
+        hint, chosen_option=chosen, freeform=freeform, next_participant=next_participant
+    )
 
 
 async def commit_precedent(

@@ -111,9 +111,21 @@ _COLUMNS = (
     # 書いた主体 (ラベルの ``actor_*`` と同じ。記録であって扉ではない)
     "actor_via",
     "actor_email",
+    # 送ったときカードに出ていた前例のヒントと、それに従ったか (単位 2 §C)。
+    # ヒントが無ければ NULL。一致率はこの列で数える。
+    "hint_kind",
+    "hint_precedent_id",
+    "hint_followed",
+    "hint_json",
 )
 #: 後から足す列 (guarded ADD COLUMN、``escalation_labels`` と同じ作法)。
-_LATE_COLUMNS: tuple[tuple[str, str], ...] = ()
+#: 単位 1 の表が先に本番に出ても、単位 2 の起動で列が足される。
+_LATE_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("hint_kind", "TEXT"),
+    ("hint_precedent_id", "INTEGER"),
+    ("hint_followed", "INTEGER"),
+    ("hint_json", "TEXT"),
+)
 _INSERT_COLUMNS = _COLUMNS[1:]  # id は AUTOINCREMENT
 _SELECT = ", ".join(_COLUMNS)
 
@@ -129,13 +141,15 @@ def _row_to_dict(row: aiosqlite.Row) -> dict[str, Any]:
         ("options_json", "options"),
         ("unknowns_json", "unknowns"),
         ("tags_json", "tags"),
+        ("hint_json", "hint"),
     ):
         raw = out.pop(raw_key)
         out[key] = json.loads(raw) if raw else None
     if out["tags"] is None:
         out["tags"] = []
-    if out.get("followed_recommendation") is not None:
-        out["followed_recommendation"] = bool(out["followed_recommendation"])
+    for flag in ("followed_recommendation", "hint_followed"):
+        if out.get(flag) is not None:
+            out[flag] = bool(out[flag])
     return out
 
 
@@ -228,13 +242,18 @@ class PrecedentStore:
         values["scope"] = scope
         values["principle"] = principle
         values["tags_json"] = json.dumps(tags, ensure_ascii=False)
-        for key, raw_key in (("options", "options_json"), ("unknowns", "unknowns_json")):
+        for key, raw_key in (
+            ("options", "options_json"),
+            ("unknowns", "unknowns_json"),
+            ("hint", "hint_json"),
+        ):
             value = values.pop(key, None)
             values[raw_key] = (
                 json.dumps(value, ensure_ascii=False) if value is not None else None
             )
-        followed = values.get("followed_recommendation")
-        values["followed_recommendation"] = None if followed is None else int(bool(followed))
+        for flag in ("followed_recommendation", "hint_followed"):
+            followed = values.get(flag)
+            values[flag] = None if followed is None else int(bool(followed))
         values["created_at"] = _now_iso()
         params = tuple(values.get(name) for name in _INSERT_COLUMNS)
         placeholders = ", ".join("?" for _ in _INSERT_COLUMNS)
