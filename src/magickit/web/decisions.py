@@ -1981,6 +1981,9 @@ async def decision_page(
 #: parse ではない (`_decision_form == "1"` と同型)。
 _COMPOSER_STATUS_OK = "ok"
 
+#: ``operator_task`` の上限 (字数、設計 v1 A-6)。
+OPERATOR_TASK_MAX = 500
+
 
 #: 条文一覧の受け取り上限 (msg-2062 Obj-1-4)。
 RULES_MAX_COUNT = 50
@@ -2107,6 +2110,17 @@ async def put_decision_material(
         return _bad_request(
             "InvalidMaterialPayload",
             "operator_task must be a string when present",
+        )
+    # HUMAN-TASK: 行のコロンより後ろ、そのままの文面 (T-human-work-labels-and-
+    # discretion-precedents 設計 v1 A-6、msg-2312)。上限を超えたら拒否し、途中
+    # で切らない: 切った文面を人手タスクの中身として見せると、送った側が
+    # 書いたものと違うものが人に届く。中身は解釈しない。
+    # Pinned by tests/unit/test_human_work_labels.py::test_operator_task_over_limit_is_refused.
+    if operator_task is not None and len(operator_task) > OPERATOR_TASK_MAX:
+        return _bad_request(
+            "InvalidMaterialPayload",
+            f"operator_task must be at most {OPERATOR_TASK_MAX} characters",
+            length=len(operator_task),
         )
     # Strict JSON boolean. ``isinstance(x, bool)`` -- not ``bool(x)``, and not
     # a coercing schema type -- so ``"yes"`` / ``"true"`` / ``1`` are refused

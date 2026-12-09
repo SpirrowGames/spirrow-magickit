@@ -21,6 +21,7 @@ from magickit.mcp.tools import (
     deploy,
     document,
     document_maintenance,
+    escalation_label,
     execution,
     executor,
     generation,
@@ -168,6 +169,11 @@ rather than calling individual services separately.""",
     # -- is registered only where the caller had to authenticate. On the
     # tailnet instance the approval tool simply does not exist.
     deploy.register_tools(mcp, settings, allow_approval=not auth_disabled())
+
+    # T-human-work-labels-and-discretion-precedents A-7: writing a label is
+    # registered only where the caller authenticated (same split as
+    # deploy_approve). The loop instance has no such tool.
+    escalation_label.register_tools(mcp, settings, allow_write=not auth_disabled())
 
     # T-chatroom-relay-authenticated-post M-1 / M-4: the relay tool and the
     # middleware confining the relay credential exist only where the caller

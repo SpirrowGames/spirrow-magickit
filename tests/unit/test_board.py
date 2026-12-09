@@ -1317,6 +1317,23 @@ async def test_operator_work_shows_the_task_as_its_note(temp_db_path, monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_operator_work_with_only_the_task_is_not_material_less(temp_db_path, monkeypatch):
+    """A-6 (T-human-work-labels-and-discretion-precedents): head + lane +
+    operator_task だけの材料でも、カードは文面を出し「判断材料なし」にしない。"""
+    card = await _one_card(
+        temp_db_path,
+        monkeypatch,
+        parked_lane="operator_work",
+        question="",
+        operator_task="GitHub の branch protection に required check を足す",
+    )
+
+    assert card.note == "GitHub の branch protection に required check を足す"
+    assert "判断材料なし" not in (card.detail or "")
+    assert card.has_material is True
+
+
+@pytest.mark.asyncio
 async def test_operator_work_without_a_task_falls_back_to_the_question(
     temp_db_path, monkeypatch
 ):
