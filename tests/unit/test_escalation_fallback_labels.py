@@ -156,6 +156,8 @@ async def test_fallback_label_saved_with_anchor_and_route(isolated_material_stor
     )
     r = await label_post(fake_adapter(relay_shape()), {
         "_esc_label": el.LABEL_SHOULD_NOT_ASK, "_esc_target": "msg-2", "_esc_anchor": "msg-3",
+        # fallback の経路では cause が必須 (T-human-work-labels-and-discretion-precedents A-2)
+        "_esc_cause": el.CAUSE_MECHANISM_FALSE_POSITIVE,
     })
     assert r.status_code == 303, r.text
     [row] = await events(isolated_label_store, "msg-2", "msg-3")
@@ -177,6 +179,7 @@ async def test_two_anchors_on_same_target_are_separate_events(isolated_material_
     for anchor, label in (("msg-3", el.LABEL_SHOULD_ASK), ("msg-4", el.LABEL_SHOULD_NOT_ASK)):
         r = await label_post(adapter, {
             "_esc_label": label, "_esc_target": "msg-2", "_esc_anchor": anchor,
+            "_esc_cause": el.CAUSE_HUMAN_ONLY if label == el.LABEL_SHOULD_ASK else el.CAUSE_DISCRETION,
         })
         assert r.status_code == 303, r.text
     [h1] = await events(isolated_label_store, "msg-2", "msg-3")
@@ -288,6 +291,7 @@ async def test_route_follows_later_put_of_same_head(isolated_material_store, iso
     await put_material(isolated_material_store, "msg-2")
     r = await label_post(fake_adapter(msgs), {
         "_esc_label": el.LABEL_SHOULD_NOT_ASK, "_esc_target": "msg-2", "_esc_anchor": "msg-2",
+        "_esc_cause": el.CAUSE_DISCRETION,
     })
     assert r.status_code == 303, r.text
     await put_material(isolated_material_store, "msg-2", stop_reason="no_handoff_to_human")

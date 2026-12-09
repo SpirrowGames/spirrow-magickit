@@ -28,13 +28,16 @@
   .esc-label .esc-label-note { width: 100%; padding: 0.5rem 0.6rem; font-size: 1rem; border: 1px solid #d0d7de; border-radius: 6px; box-sizing: border-box; }
 </style>
 <fieldset class="esc-label">
-  <legend>この件は人に聞くべきだったか (任意)</legend>
+  <legend>{% if esc.operator_work %}この人手タスクに人が必要だったか (任意){% else %}この件は人に聞くべきだったか (任意){% endif %}</legend>
   <input type="hidden" name="_esc_target" value="{{ esc.target_msg_id }}">
   <input type="hidden" name="_esc_anchor" value="{{ esc.anchor_msg_id }}">
   <p class="esc-label-target">
     対象: <code>{{ esc.target_msg_id }}</code>{% if esc.escalated_by %} by <code>{{ esc.escalated_by }}</code>{% endif %}
     {% if esc.anchor_msg_id != esc.target_msg_id %}(停止: <code>{{ esc.anchor_msg_id }}</code>){% endif %}
   </p>
+  {% if esc.operator_task %}
+    <p class="esc-label-target esc-label-operator-task">人手タスク: <span class="pre-wrap">{{ esc.operator_task }}</span></p>
+  {% endif %}
   {% if esc.fallback_notice %}
     <p class="esc-label-rules-notice esc-label-fallback-notice">{{ esc.fallback_notice }}</p>
   {% endif %}
@@ -76,6 +79,21 @@
       <label class="esc-label-tag"{% if title %} title="{{ title }}"{% endif %}>
         <input type="checkbox" name="_esc_tags" value="{{ value }}"
                {% if value in esc.selected_tags %}checked{% endif %}>
+        {{ text }}
+      </label>
+    {% endfor %}
+  </div>
+  <div class="esc-label-tags esc-label-causes">
+    <p class="esc-label-tags-heading">{{ esc.cause_heading }}</p>
+    <label class="esc-label-tag">
+      <input type="radio" name="_esc_cause" value=""
+             {% if not esc.selected_cause %}checked{% endif %}>
+      未選択
+    </label>
+    {% for value, text in esc.causes %}
+      <label class="esc-label-tag">
+        <input type="radio" name="_esc_cause" value="{{ value }}"
+               {% if esc.selected_cause == value %}checked{% endif %}>
         {{ text }}
       </label>
     {% endfor %}
