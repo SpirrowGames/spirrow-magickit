@@ -27,6 +27,7 @@ from magickit.mcp.tools import (
     generation,
     health,
     host,
+    knowledge,
     lifecycle,
     loop_control,
     orchestration,
@@ -174,6 +175,11 @@ rather than calling individual services separately.""",
     # registered only where the caller authenticated (same split as
     # deploy_approve). The loop instance has no such tool.
     escalation_label.register_tools(mcp, settings, allow_write=not auth_disabled())
+
+    # T-knowledge-category-voxel-mesh-inspection (msg-2417): searching is on
+    # both instances; adding and deleting only where the caller
+    # authenticated, so the loop cannot write or delete knowledge.
+    knowledge.register_tools(mcp, settings, allow_write=not auth_disabled())
 
     # T-chatroom-relay-authenticated-post M-1 / M-4: the relay tool and the
     # middleware confining the relay credential exist only where the caller

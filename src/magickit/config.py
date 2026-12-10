@@ -408,6 +408,26 @@ class Settings(BaseSettings):
     # queue this page is belongs to the deployment, not to the code.
     prs_release_heads: list[str] = Field(default_factory=lambda: ["develop"])
     prs_merge_assignees: list[str] = Field(default_factory=list)
+
+    # knowledge_add / knowledge_delete (mcp/tools/knowledge.py) may touch
+    # only these Prismind categories. The rest are records that Magickit's
+    # own tools write in a fixed shape and read back by category
+    # (decision / velocity / milestone / quality_gate / task / precedent ...);
+    # a hand-written row there would be read as a real record. Chatroom
+    # spirrow-magickit T-knowledge-category-voxel-mesh-inspection msg-2417.
+    # An explicit empty list (YAML ``knowledge.writable_categories: []``)
+    # turns writing and deleting off.
+    knowledge_writable_categories: list[str] = Field(
+        default_factory=lambda: [
+            "問題解決",
+            "技術Tips",
+            "ベストプラクティス",
+            "落とし穴",
+            "設計パターン",
+            "その他",
+            "voxel-mesh-inspection",
+        ]
+    )
     # How long one GitHub read is reused. The page polls far more often
     # than this; each poll re-renders the cached result so the relative
     # ages keep moving without spending API calls.
@@ -860,6 +880,14 @@ class Settings(BaseSettings):
                 if yaml_key in prs:
                     raw = prs.get(yaml_key)
                     flat_config[field] = [] if raw is None else raw
+
+        # Reads the key rather than truth-testing it: `[]` means nothing
+        # is writable.
+        if (knowledge := yaml_config.get("knowledge")) is not None:
+            if "writable_categories" in knowledge:
+                flat_config["knowledge_writable_categories"] = list(
+                    knowledge.get("writable_categories") or []
+                )
 
         # Who may approve a deploy from the dashboard. An explicit empty
         # list is meaningful (nobody), so this reads the key rather than

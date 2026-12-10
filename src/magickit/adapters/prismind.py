@@ -11,6 +11,10 @@ from magickit.utils.logging import get_logger
 logger = get_logger(__name__)
 
 
+class PrismindCallError(RuntimeError):
+    """Prismind did not give a usable answer (call failed or malformed reply)."""
+
+
 # === Type Definitions ===
 
 
@@ -206,6 +210,39 @@ class PrismindAdapter(MCPBaseAdapter):
             raise RuntimeError(f"delete_knowledge failed: {result}")
 
         return self._parse_json_result(result)
+
+    async def call_knowledge_tool(
+        self, name: str, arguments: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Call a Prismind knowledge tool and return its reply as a dict.
+
+        Unlike :meth:`search_knowledge` / :meth:`delete_knowledge`, a failure
+        is never folded into an ordinary-looking value: those return
+        ``[{"success": false, ...}]`` / ``{"success": false, ...}`` without
+        raising, which let ``cleanup_documents`` count deletions that never
+        happened (Prismind's ``delete_knowledge`` answered "name 'user' is
+        not defined" on every call from 2026-02-04 to prismind#45).
+
+        Args:
+            name: Prismind tool name (``search_knowledge`` / ``add_knowledge`` /
+                ``get_knowledge`` / ``delete_knowledge``).
+            arguments: Tool arguments.
+
+        Returns:
+            The reply, which carries a boolean ``success``. The caller still
+            has to read it: ``success: false`` is an answer, not an outage.
+
+        Raises:
+            PrismindCallError: the call failed, or the reply is not a JSON
+                object with a boolean ``success``.
+        """
+        ok, result = await self._call_tool_safe(name, arguments)
+        if not ok:
+            raise PrismindCallError(f"{name}: {result}")
+        parsed = self._parse_json_result(result)
+        if not isinstance(parsed.get("success"), bool):
+            raise PrismindCallError(f"{name}: unexpected reply {str(result)[:200]}")
+        return parsed
 
     # === Helper methods ===
 
