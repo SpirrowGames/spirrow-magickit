@@ -37,7 +37,7 @@
 
 | HTTP | MCP `error_type` | `error` |
 |---|---|---|
-| 503 | `TierCRulesUnavailable` | `not_configured` / `git_missing` / `git_timeout` / `git_failed` / `path_missing` / `not_utf8` |
+| 503 | `TierCRulesUnavailable` | `not_configured` / `git_missing` / `git_timeout` / `git_failed` / `path_missing` / `not_utf8` / `partial_clone` |
 | 400 | `TierCRulesCommitRejected` | `malformed_commit` |
 | 404 | `TierCRulesCommitRejected` | `commit_not_on_ref` |
 
@@ -51,6 +51,8 @@
 
 - シェルは通さない。タイムアウトは 1 コマンド 5 s。子の環境はサービスの環境を継がない（`PATH`・`HOME`・locale と `GIT_TERMINAL_PROMPT=0`・`GIT_OPTIONAL_LOCKS=0` だけ）。
 - fetch・checkout・書き込みはしない。同期は Prismind の仕事。キャッシュも持たない。
+- `refs/replace/*` は無視する（`--no-replace-objects` と `GIT_NO_REPLACE_OBJECTS=1`）。置き換えオブジェクトで、承認済みのコミットに別の本文や別の祖先関係が付くのを防ぐ（PR #174 gate 指摘 1）。
+- partial clone（`extensions.partialClone`、または `remote.<name>.promisor=true`）は `partial_clone` で拒否する。足りないオブジェクトを読むと git が promisor から取得して書き込むため（PR #174 gate 指摘 2）。git 2.44 以上なら `GIT_NO_LAZY_FETCH=1` も効くが、版に頼らず構造で拒否する。
 
 設定:
 

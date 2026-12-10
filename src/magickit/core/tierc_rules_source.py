@@ -8,10 +8,14 @@ msg-2472. In short:
   out of a git checkout that Prismind keeps in sync, and returns its bytes
   as text together with the version: the commit sha it was read at and the
   sha256 of the blob bytes.
-* Only read-only git plumbing is run: ``rev-parse``, ``merge-base
-  --is-ancestor``, ``cat-file``. No fetch, no checkout, no write. Syncing
-  is Prismind's job. ``GIT_OPTIONAL_LOCKS=0`` keeps git from taking the
-  index lock Prismind's own sync may want.
+* Only read-only git plumbing is run: ``config --get``, ``rev-parse``,
+  ``merge-base --is-ancestor``, ``cat-file``. No fetch, no checkout, no
+  write. Syncing is Prismind's job. ``GIT_OPTIONAL_LOCKS=0`` keeps git from
+  taking the index lock Prismind's own sync may want. Partial / promisor
+  checkouts are refused (a missing object would be fetched and written;
+  tests/unit/test_tierc_rules_source.py::test_partial_clone_is_refused_without_fetching),
+  and replacement objects are ignored (tests/unit/test_tierc_rules_source.py::
+  test_replacement_objects_are_ignored).
 * One call resolves the ref **once** (``base``) and every later step uses
   that sha, so a sync that moves the ref in the middle of a call cannot
   make the returned commit and the returned text come from two versions
@@ -54,6 +58,11 @@ REASON_GIT_TIMEOUT = "git_timeout"
 REASON_GIT_FAILED = "git_failed"
 REASON_PATH_MISSING = "path_missing"
 REASON_NOT_UTF8 = "not_utf8"
+#: The checkout is a partial clone / has a promisor remote: reading a missing
+#: object there would fetch it over the network and write it (PR #174 gate
+#: objection 2). Refused rather than relying on the git version honouring
+#: ``GIT_NO_LAZY_FETCH``.
+REASON_PARTIAL_CLONE = "partial_clone"
 
 #: Closed set of reasons for :class:`TierCRulesCommitRejected`.
 REASON_MALFORMED_COMMIT = "malformed_commit"
@@ -105,6 +114,13 @@ def _child_env() -> dict[str, str]:
         "LC_ALL": "C.UTF-8",
         "GIT_TERMINAL_PROMPT": "0",
         "GIT_OPTIONAL_LOCKS": "0",
+        # Local refs/replace/* must not substitute content or ancestry for an
+        # approved commit (PR #174 gate objection 1). Also passed as
+        # ``--no-replace-objects`` in :func:`_git`.
+        "GIT_NO_REPLACE_OBJECTS": "1",
+        # git >= 2.44: never lazily fetch a missing promised object. Older git
+        # ignores it, which is why partial clones are also refused outright.
+        "GIT_NO_LAZY_FETCH": "1",
     }
     # HOME lets git read the service user's own global config exactly as it
     # does today; nothing here adds to it (no safe.directory, msg-2476 Obj-1-1).
@@ -118,7 +134,7 @@ def _git(source: TierCRulesSource, *args: str) -> subprocess.CompletedProcess[by
     """Run one fixed git command in the checkout. No shell; stderr dropped."""
     try:
         return subprocess.run(
-            ["git", "-C", source.docs_dir, *args],
+            ["git", "--no-replace-objects", "-C", source.docs_dir, *args],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -132,6 +148,26 @@ def _git(source: TierCRulesSource, *args: str) -> subprocess.CompletedProcess[by
         raise TierCRulesUnavailable(REASON_GIT_TIMEOUT) from e
     except OSError as e:
         raise TierCRulesUnavailable(REASON_GIT_FAILED) from e
+
+
+def _is_partial_clone(source: TierCRulesSource) -> bool:
+    """True when the checkout could lazily fetch objects (partial / promisor).
+
+    ``extensions.partialClone`` is set by every partial clone; a
+    ``remote.<name>.promisor`` set to true makes a remote a promisor even
+    without it. Either one means a missing object is fetched on read, so the
+    checkout is refused. Pinned by
+    tests/unit/test_tierc_rules_source.py::test_partial_clone_is_refused_without_fetching.
+    """
+    ext = _git(source, "config", "--get", "extensions.partialClone")
+    if ext.returncode == 0 and ext.stdout.strip():
+        return True
+    promisor = _git(source, "config", "--bool", "--get-regexp", r"^remote\..*\.promisor$")
+    if promisor.returncode == 0:
+        for line in promisor.stdout.decode("utf-8", "replace").splitlines():
+            if line.rsplit(" ", 1)[-1].strip() == "true":
+                return True
+    return False
 
 
 def _valid_repo_path(path: str) -> bool:
@@ -191,6 +227,9 @@ def read_rules(source: TierCRulesSource | None, commit: str = "") -> dict[str, A
         raise TierCRulesUnavailable(REASON_NOT_CONFIGURED)
     if not _valid_repo_path(source.path) or source.ref.startswith("-"):
         raise TierCRulesUnavailable(REASON_NOT_CONFIGURED)
+
+    if _is_partial_clone(source):
+        raise TierCRulesUnavailable(REASON_PARTIAL_CLONE)
 
     proc = _git(source, "rev-parse", "--verify", "--quiet", f"{source.ref}^{{commit}}")
     base = proc.stdout.decode("ascii", "replace").strip()

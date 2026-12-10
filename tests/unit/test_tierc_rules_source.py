@@ -330,3 +330,89 @@ def test_errors_never_carry_the_path_or_ref(docs: Docs, tmp_path: Path) -> None:
         text = repr(error_payload(e.value)) + str(e.value)
         for marker in ("HOSTPATH-marker", "REFMARKER", "PATHMARKER", str(tmp_path)):
             assert marker not in text
+
+
+# PR #174 gate objection 1: replacement objects ------------------------------
+
+
+def test_replacement_objects_are_ignored(docs: Docs) -> None:
+    """A local refs/replace/* entry must not change content or ancestry."""
+    c1 = _git(docs.checkout, "rev-parse", "origin/main")
+    blob = _git(docs.checkout, "rev-parse", f"{c1}:{RULES_PATH}")
+    # a blob with unmerged content, substituted for the approved blob
+    fake = subprocess.run(
+        ["git", "hash-object", "-w", "--stdin"], cwd=docs.checkout, env=_GIT_ENV,
+        input=b"UNMERGED CONTENT\n", capture_output=True, check=True,
+    ).stdout.decode().strip()
+    _git(docs.checkout, "replace", blob, fake)
+    # sanity: plain git now shows the substituted content
+    assert _git(docs.checkout, "cat-file", "blob", f"{c1}:{RULES_PATH}") == "UNMERGED CONTENT"
+    out = read_rules(docs.source())
+    assert (out["commit_sha"], out["content"]) == (c1, V1)
+    assert out["sha256"] == hashlib.sha256(V1.encode()).hexdigest()
+
+
+def test_replacement_commit_cannot_forge_ancestry(docs: Docs) -> None:
+    """Replacing main's head with a commit whose parent is an unmerged one does not make it 'on main'."""
+    c1 = _git(docs.checkout, "rev-parse", "origin/main")
+    _git(docs.author, "checkout", "-b", "feature")
+    side = docs.commit("unmerged\n", branch="feature")
+    docs.sync()
+    tree = _git(docs.checkout, "rev-parse", f"{c1}^{{tree}}")
+    forged = subprocess.run(
+        ["git", "commit-tree", tree, "-p", side, "-m", "forged"],
+        cwd=docs.checkout, env=_GIT_ENV, capture_output=True, check=True,
+    ).stdout.decode().strip()
+    _git(docs.checkout, "replace", c1, forged)
+    # sanity: plain git is fooled
+    assert subprocess.run(
+        ["git", "merge-base", "--is-ancestor", side, "origin/main"],
+        cwd=docs.checkout, env=_GIT_ENV,
+    ).returncode == 0
+    with pytest.raises(TierCRulesCommitRejected) as e:
+        read_rules(docs.source(), commit=side)
+    assert e.value.reason == src.REASON_COMMIT_NOT_ON_REF
+
+
+def test_child_env_disables_replace_and_lazy_fetch() -> None:
+    env = src._child_env()
+    assert env["GIT_NO_REPLACE_OBJECTS"] == "1"
+    assert env["GIT_NO_LAZY_FETCH"] == "1"
+
+
+# PR #174 gate objection 2: partial clones -----------------------------------
+
+
+def _object_files(repo: Path) -> set[str]:
+    objects = repo / ".git" / "objects"
+    return {str(p.relative_to(objects)) for p in objects.rglob("*") if p.is_file()}
+
+
+def test_partial_clone_is_refused_without_fetching(docs: Docs, tmp_path: Path) -> None:
+    _git(docs.bare, "config", "uploadpack.allowFilter", "true")
+    partial = tmp_path / "partial"
+    _git(tmp_path, "clone", "--no-checkout", "--filter=blob:none", docs.bare.as_uri(), str(partial))
+    c1 = _git(partial, "rev-parse", "origin/main")
+    # the rules blob is promised, not present
+    missing = subprocess.run(
+        ["git", "cat-file", "-e", f"{c1}:{RULES_PATH}"], cwd=partial,
+        env={**_GIT_ENV, "GIT_NO_LAZY_FETCH": "1"}, capture_output=True,
+    )
+    assert missing.returncode != 0
+    before = _object_files(partial)
+    with pytest.raises(TierCRulesUnavailable) as e:
+        read_rules(TierCRulesSource(docs_dir=str(partial)))
+    assert e.value.reason == src.REASON_PARTIAL_CLONE
+    assert _object_files(partial) == before
+
+
+def test_promisor_remote_alone_is_refused(docs: Docs) -> None:
+    _git(docs.checkout, "config", "remote.origin.promisor", "true")
+    with pytest.raises(TierCRulesUnavailable) as e:
+        read_rules(docs.source())
+    assert e.value.reason == src.REASON_PARTIAL_CLONE
+
+
+def test_non_promisor_remote_setting_is_served(docs: Docs) -> None:
+    _git(docs.checkout, "config", "remote.origin.promisor", "false")
+    assert read_rules(docs.source())["content"] == V1
