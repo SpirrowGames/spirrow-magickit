@@ -129,6 +129,55 @@ resume(project="trapxtrap", author="claude.ai")
 | `research_and_summarize` | Prismind検索 + Cognilens圧縮 |
 | `analyze_documents` | ドキュメント検索 + エッセンス抽出 |
 
+### knowledge (`knowledge.py`)
+
+Prismind の knowledge をそのまま入れる・探す・消す口。chatroom spirrow-magickit
+`T-knowledge-category-voxel-mesh-inspection` (計画 msg-2417)。
+
+| ツール | 面 | 用途 |
+|--------|----|------|
+| `knowledge_search` | 両方 | category / project / tags で絞って探す。要約しない。各行に `knowledge_id` が付く |
+| `knowledge_add` | 認証のある面だけ | 1 件入れる。書ける category だけ |
+| `knowledge_delete` | 認証のある面だけ | 1 件消す。消す前に magickit の SQLite (`knowledge_deletions`) に退避する |
+
+- **書ける・消せる category** は `knowledge.writable_categories` (既定: `問題解決` / `技術Tips` /
+  `ベストプラクティス` / `落とし穴` / `設計パターン` / `その他` / `voxel-mesh-inspection`)。
+  `decision` / `velocity` / `milestone` / `quality_gate` / `task` / `precedent` などは magickit の
+  道具が決まった形で書いて category で読み戻す記録なので不可。探すのは制限しない
+- `knowledge_add` / `knowledge_delete` は検証済みの OAuth 主体 (`sub`) が無ければ拒否する
+- `knowledge_search` は返ってきた行の category を magickit 側でも照合し直し、違うものは落として
+  `dropped_other_category` に数える (prismind#44 より前の Prismind は project を伴うと category を無視する)
+- `KnowledgeUnavailable` は「探せなかった」で、「0 件」ではない
+
+```python
+knowledge_search(query="fold on bg_floor", category="voxel-mesh-inspection",
+                 project="spirrow-voxelworld")
+# -> {"ok": true, "count": 1, "results": [{"knowledge_id": "knowledge:...", "content": "...",
+#      "category": "voxel-mesh-inspection", "project": "spirrow-voxelworld",
+#      "tags": ["fold"], "source": "ledger:rule-3", "score": 0.82}], "dropped_other_category": 0}
+
+knowledge_add(content="規則 3: ...", category="voxel-mesh-inspection",
+              project="spirrow-voxelworld", tags=["fold", "reg0"], source="ledger:rule-3")
+# -> {"ok": true, "knowledge_id": "knowledge:...", "tags": [...], "message": "..."}
+
+knowledge_delete(knowledge_id="knowledge:...", category="voxel-mesh-inspection",
+                 project="spirrow-voxelworld", reason="台帳の規則 3 を取り下げた")
+# -> {"ok": true, "deleted": true, "knowledge_id": "...", "archive_id": 12,
+#     "archive_status_recorded": true}
+```
+
+`knowledge_delete` の順序 (本体と退避先が同じトランザクションに入らないので、順序で守る):
+
+1. `get_knowledge` で ID の行を読む。読めなければ (`KnowledgeUnavailable`)・無ければ (`NotFound`) 何もしない
+2. 戻すのに要る値 (本文・category・project・tags・source・type、同じ ID) が応答に揃っていること。欠けた値を既定値で埋めない — 空の本文を退避して消すと本文が失われる (`KnowledgeUnavailable`)。そのうえで category / project が引数と一致し、type が knowledge であること (`EntryMismatch`)
+3. `knowledge_deletions` に `pending` で書いて commit。書けなければ消さない (`ArchiveUnavailable`)
+4. Prismind の `delete_knowledge` (Prismind も category を照合する)
+5. 結果を書く: `deleted` / `not_deleted` (Prismind が断った。本体は残る) / `unknown` (答えが無い。
+   `knowledge_search` で確かめる)。書けなくても 3 の行に本文は残る (`archive_status_recorded: false`)
+
+戻すときは `knowledge_deletions` の行の `content` / `category` / `project` / `tags_json` / `source` を
+`knowledge_add` に渡す (knowledge の ID は新しくなる)。
+
 ### オーケストレーション (`orchestration.py`)
 
 `orchestrate_workflow`で使用可能なサービス・アクション一覧。

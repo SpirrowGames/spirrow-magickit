@@ -99,6 +99,7 @@ Adapter で抽象化。命名は class=PascalCase, 関数変数=snake_case, 定�
 | `execution.py` | `spec_executor_*` (decompose / next_task / complete_task / status / finalize / report / run) |
 | `smart_read.py` | `smart_read` `smart_analyze` (開発PC の Phanthand 経由) |
 | `research.py` | `research_and_summarize` `analyze_documents` |
+| `knowledge.py` | `knowledge_search` (両インスタンス) `knowledge_add` `knowledge_delete` (認証のある面だけ) |
 | `generation.py` | `generate_with_context` |
 | `orchestration.py` | `intelligent_route` `orchestrate_workflow` |
 | `github_dispatch.py` | `github` `github_operations` |
@@ -107,6 +108,23 @@ Adapter で抽象化。命名は class=PascalCase, 関数変数=snake_case, 定�
 
 `service_health` は Cognilens / Prismind / Lexora / Conclair / github-mcp を一括チェック。
 github-mcp は PAT 未設定時 `status="disabled"` で、表示はするが健全性比率からは除外する。
+
+### knowledge の口 (`knowledge.py`)
+
+*(chatroom T-knowledge-category-voxel-mesh-inspection msg-2417、Takahito 承認済み 2026-12-10)*
+
+- **書ける・消せる category を絞る** (`knowledge.writable_categories`)。`decision` / `velocity` /
+  `milestone` / `quality_gate` / `task` / `precedent` などは magickit の道具が決まった形で書いて
+  category で読み戻す記録 ∴ 手書きの行が混ざると本物として読まれる。これは柵であって境界ではない
+  (rag-server :8100 は無認証で直接書ける)
+- **削除は物理削除 + 退避テーブル** (`core/knowledge_deletions.py`)。rag-server と SQLite は同じ
+  トランザクションに入らない ∴ 「読む → 確かめる → 退避して commit → 消す → 結果を書く」の順序で
+  守る。**退避が書けなければ消さない**
+- **既存の `PrismindAdapter.search_knowledge` / `delete_knowledge` は失敗を値に化かす**
+  (`[{"success": false}]` / `{"success": false}` を raise せず返す)。新しい口は
+  `call_knowledge_tool` (失敗は `PrismindCallError`、`success: false` は答えとして読む) を使う。
+  Prismind の `delete_knowledge` は 2026-02-04 から prismind#45 まで毎回
+  `name 'user' is not defined` を返しており、`cleanup_documents` は消えていない行を「消した」と数えていた
 
 ### UTID / project_uid
 
