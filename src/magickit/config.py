@@ -450,6 +450,11 @@ class Settings(BaseSettings):
     # development loop has no user login and so can never appear here.
     deploy_approver_logins: list[str] = Field(default_factory=list)
 
+    # T-human-work-labels-and-discretion-precedents B-2: the most discretion
+    # precedents that may be active at once. Only a transition that raises
+    # the active count (candidate -> active) is refused at this limit.
+    precedents_max_active: int = Field(default=30, ge=0)
+
     # ADR-2026-10-09-23 unit 4, Magickit side (D10 tag path, D12 switch
     # reports, D13 reservations). One switch for all of it. OFF by default,
     # and OFF means INV-0: the executor tools are *not registered* (not
@@ -897,6 +902,11 @@ class Settings(BaseSettings):
                 flat_config["deploy_approver_logins"] = list(
                     deploy.get("approver_logins") or []
                 )
+
+        # Discretion precedents (B-2): the active limit, only when present.
+        if (precedents := yaml_config.get("precedents")) is not None:
+            if "max_active" in precedents:
+                flat_config["precedents_max_active"] = int(precedents.get("max_active"))
 
         # Stall-ledger stale notice. Each key only when present, so an env
         # var still wins when the YAML leaves it out.
