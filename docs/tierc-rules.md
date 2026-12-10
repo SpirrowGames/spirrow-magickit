@@ -60,6 +60,22 @@
 | `MAGICKIT_TIERC_DOCS_REF` | `origin/main` | 読む ref |
 | `MAGICKIT_TIERC_DOCS_PATH` | `spirrow-mindwire/spec/tierc_rules.toml` | repo 内のパス（相対・`..` なし） |
 
+## 3.5 判断材料との版の照合（msg-2476 §3）
+
+- 判断材料の PUT は任意項目 `rules_commit`（40 桁の小文字 16 進数）を受ける。形が違う・`rules_hash` が無いときは 400 で、材料も書かない。
+- `rules_commit` があれば、PUT のたびに §3 の手順（`commit=rules_commit`）でそのコミットの blob を読み、sha256 を `rules_hash`（`<hex64>` / `sha256:<hex64>`）と突き合わせて `rules_verified` に書く。
+
+| `rules_verified` | 意味 | 見出しの版表記 |
+|---|---|---|
+| `match` | 一致 | `commit <7桁> · sha256 <8桁>` |
+| `unverifiable` | 読めなかった（未設定・git 失敗・checkout の ref にまだ無いコミット） | `commit <7桁>（未照合）· sha256 <8桁>` |
+| `mismatch` | 一致しない（`rules_hash` が sha256 の形でない場合も）。ERROR ログ | commit は出さず警告 1 行と `sha256 <8桁>` |
+| NULL | `rules_commit` の無い PUT（前の値は持ち越さない） | 何も足さない（今までどおり） |
+
+- 照合は保存を止めない（fail-open、mindwire D-34 に合わせる）。
+- 条文一覧は今までどおり材料の `rules_hash` だけで引く（`tierc_rule_catalogs` のキーは変えない）。版表記は catalog の一覧を出しているときだけ添える。現行 main との比較注記は出さない（Obj-1-4 cut）。
+- ラベルの行（`escalation_labels`）は判定時の材料の `rules_commit` も snapshot として持つ（`material_head` 由来の snapshot では NULL）。
+
 ## 4. 到達性と権限（msg-2476 Obj-1-1）
 
 - 対象にするのは、MCP unit の**今の**権限（`User=` のサービスユーザー、`ProtectSystem=strict`、`ProtectHome=read-only`）で読める配置だけ。

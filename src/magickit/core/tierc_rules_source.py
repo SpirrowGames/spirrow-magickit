@@ -246,3 +246,46 @@ def error_payload(exc: TierCRulesUnavailable | TierCRulesCommitRejected) -> dict
         else "TierCRulesCommitRejected"
     )
     return {"error_type": error_type, "error": exc.reason}
+
+
+#: ``rules_verified`` values (msg-2476 Obj-1-3). NULL (``None``) = not checked.
+VERIFIED_MATCH = "match"
+VERIFIED_MISMATCH = "mismatch"
+VERIFIED_UNVERIFIABLE = "unverifiable"
+
+_HASH64 = re.compile(r"[0-9a-f]{64}")
+
+
+def normalise_rules_hash(rules_hash: str) -> str | None:
+    """``<hex64>`` or ``sha256:<hex64>`` -> ``<hex64>``; any other shape -> ``None``."""
+    bare = rules_hash.removeprefix("sha256:")
+    return bare if _HASH64.fullmatch(bare) else None
+
+
+async def verify_rules_commit(
+    source: TierCRulesSource | None, rules_commit: str, rules_hash: str
+) -> str:
+    """Check that ``rules_commit``'s blob hashes to ``rules_hash`` (msg-2476 §3).
+
+    Reads with :func:`read_rules` (``commit=rules_commit``: ancestry against a
+    once-resolved base, then the blob at that commit). Never raises:
+
+    - ``match``: the sha256 of the blob at the commit equals ``rules_hash``.
+    - ``mismatch``: it does not, or ``rules_hash`` is not a sha256 at all.
+    - ``unverifiable``: the blob could not be read -- the checkout is not
+      configured or git failed, or the commit is not (yet) in the
+      checkout's ref history. The last is not ``mismatch``: the sender's
+      clone may be ahead of the checkout Prismind syncs.
+
+    Pinned by tests/unit/test_tierc_rules_material.py::test_verification_states.
+    """
+    try:
+        out = await read_rules_async(source, rules_commit)
+    except (TierCRulesUnavailable, TierCRulesCommitRejected):
+        return VERIFIED_UNVERIFIABLE
+    except Exception:  # noqa: BLE001 - verification must never block the PUT
+        return VERIFIED_UNVERIFIABLE
+    expected = normalise_rules_hash(rules_hash)
+    if expected is None or out["sha256"] != expected:
+        return VERIFIED_MISMATCH
+    return VERIFIED_MATCH

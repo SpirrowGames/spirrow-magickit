@@ -921,6 +921,39 @@ async def _rule_catalog_for(
     return RULES_CATALOG, rules
 
 
+#: 照合が ``mismatch`` のときに見出しの代わりに出す警告 (msg-2476 Obj-1-3)。
+RULES_MISMATCH_WARNING = "判断材料の版表記とコミットの条文が一致しません"
+
+
+def _rules_version_for(material: dict[str, Any] | None) -> dict[str, str | None] | None:
+    """当たる条の見出しに添える版表記 (msg-2476 Obj-1-3 の表)。
+
+    - ``rules_commit`` が無い (照合 NULL) → ``None``: 今までどおり何も足さない。
+    - ``match`` → ``commit <7桁> · sha256 <8桁>``
+    - ``unverifiable`` → ``commit <7桁>（未照合）· sha256 <8桁>``
+    - ``mismatch`` → commit は出さず、警告と ``sha256 <8桁>``
+    - それ以外の値 (知らない状態) → ``unverifiable`` と同じに扱う
+      (検証済みに見せない)。
+
+    欄の中身 (条文一覧) はこれに関わらず ``rules_hash`` だけで引く (D-3)。
+    Pinned by tests/unit/test_tierc_rules_material.py::test_heading_per_verification_state.
+    """
+    if not isinstance(material, dict):
+        return None
+    commit = material.get("rules_commit")
+    rules_hash = material.get("rules_hash")
+    if not isinstance(commit, str) or not commit or not isinstance(rules_hash, str):
+        return None
+    hex_hash = rules_hash.removeprefix("sha256:")
+    sha_part = f"sha256 {hex_hash[:8]}"
+    state = material.get("rules_verified")
+    if state == "mismatch":
+        return {"text": sha_part, "warning": RULES_MISMATCH_WARNING}
+    if state == "match":
+        return {"text": f"commit {commit[:7]} · {sha_part}", "warning": None}
+    return {"text": f"commit {commit[:7]}（未照合）· {sha_part}", "warning": None}
+
+
 def _rule_number(rule_id: str) -> str:
     return rule_id[len("rule_"):] if rule_id.startswith("rule_") else rule_id
 
@@ -1005,6 +1038,7 @@ def _empty_snapshot(source: str) -> dict[str, Any]:
     return {
         "snapshot_source": source,
         "rules_hash": None,
+        "rules_commit": None,
         "jev_p": None,
         "jev_rule": None,
         "jev_model_version": None,
@@ -1028,6 +1062,9 @@ def _snapshot_from_material(material: dict[str, Any] | None, target: str) -> dic
     rules_hash = material.get("rules_hash")
     if isinstance(rules_hash, str):
         snap["rules_hash"] = rules_hash
+    rules_commit = material.get("rules_commit")
+    if isinstance(rules_commit, str):
+        snap["rules_commit"] = rules_commit
     jev = material.get("jev")
     if isinstance(jev, dict):
         p = jev.get("should_ask_human")
@@ -1175,6 +1212,7 @@ def _resolve_snapshot(
             return {
                 "snapshot_source": row.get("snapshot_source"),
                 "rules_hash": row.get("rules_hash"),
+                "rules_commit": row.get("rules_commit"),
                 "jev_p": row.get("jev_p"),
                 "jev_rule": row.get("jev_rule"),
                 "jev_model_version": row.get("jev_model_version"),
@@ -1720,6 +1758,7 @@ def _field_context(
     route: str = ROUTE_NEXT_HUMAN,
     operator_work: bool = False,
     operator_task: str | None = None,
+    rules_version: dict[str, str | None] | None = None,
 ) -> dict[str, Any]:
     """``partials/escalation_label_fields.html`` に渡す dict。
 
@@ -1792,6 +1831,9 @@ def _field_context(
         "tags_should_not_ask": list(TAGS_SHOULD_NOT_ASK),
         "tags_should_ask": choices,
         "rules_notice": LEGACY_RULES_NOTICE if rule_kind == RULES_LEGACY else None,
+        # 版表記は条文一覧 (catalog) を出しているときだけ。legacy の欄に版を
+        # 添えると、その版の条文を出しているように読める。
+        "rules_version": rules_version if rule_kind == RULES_CATALOG else None,
         "selected_tags": tags,
         "note": note,
         "note_max": NOTE_MAX,
@@ -1852,6 +1894,7 @@ async def build_judgement_label_fields(
         route=route,
         operator_work=lane.operator_work,
         operator_task=_operator_task_for(material, lane.task_row),
+        rules_version=_rules_version_for(material),
     )
 
 
@@ -2000,6 +2043,7 @@ async def _render_label_page(
             route=route,
             operator_work=lane.operator_work,
             operator_task=_operator_task_for(material, lane.task_row),
+            rules_version=_rules_version_for(material),
         )
     return templates.TemplateResponse(
         request, "escalation_label.html", ctx,

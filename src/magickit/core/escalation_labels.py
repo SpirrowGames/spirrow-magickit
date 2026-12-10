@@ -73,6 +73,8 @@ _COLUMNS = (
     "basis_declared",
     # A-4 (設計 v1 msg-2312): この件を受け持つ根本対応 ``<project>/<thread_id>``。
     "fix_ref",
+    # 六ヶ条の版のコミット (T-tierc-rules-served-by-magickit rev.2 §3)。
+    "rules_commit",
 )
 #: 後から足した列 (guarded ADD COLUMN、``decision_materials`` と同じ作法)。
 #: 名前は literal なので f-string の ALTER は安全。既存の行は NULL で読まれる:
@@ -99,6 +101,8 @@ _LATE_COLUMNS = (
     ("basis_declared", "INTEGER"),
     # A-4 の根本対応への参照 (任意)。NULL = 記録なし。
     ("fix_ref", "TEXT"),
+    # 判定時の材料の ``rules_commit`` (msg-2476 §3)。NULL = 記録なし。
+    ("rules_commit", "TEXT"),
 )
 #: ラベルのイベントの key。``anchor_msg_id`` が NULL の行 (この列より前の行) は
 #: anchor = target として読む (設計 v3 Obj-2-1: 明示的な ``NEXT: human`` の

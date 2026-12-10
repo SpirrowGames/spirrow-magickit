@@ -54,6 +54,14 @@ _LATE_COLUMNS = (
     # magickit は判定しない (T-decision-page-warns-unspawnable-next-participant
     # msg-2076 D1 v0.3)。届かなければ NULL = 「確認できなかった」。
     ("spawn_blocked_json", "TEXT"),
+    # 六ヶ条の版のコミット (T-tierc-rules-served-by-magickit rev.2 §3)。
+    # mindwire が rev-parse した 40 桁をそのまま受ける。NULL = 送られなかった。
+    ("rules_commit", "TEXT"),
+    # ``rules_commit`` の blob の sha256 と ``rules_hash`` の照合結果
+    # (``match`` / ``mismatch`` / ``unverifiable``)。NULL = 照合していない
+    # (``rules_commit`` が無い PUT)。PUT のたびに上書きし、前の値を持ち越さない
+    # (msg-2476 Obj-1-3)。
+    ("rules_verified", "TEXT"),
 )
 
 
@@ -265,6 +273,8 @@ class DecisionMaterialStore:
         rules_hash: str | None = None,
         rules: list[dict[str, str]] | None = None,
         spawn_blocked: dict[str, str] | None = None,
+        rules_commit: str | None = None,
+        rules_verified: str | None = None,
         options: list[dict[str, Any]] | None,
         recommendation: str | None,
         recommendation_reason: str | None,
@@ -355,8 +365,8 @@ class DecisionMaterialStore:
                     parked_lane, operator_task, protocol_violation, jev_json,
                     rules_hash, spawn_blocked_json, question, options_json,
                     recommendation, recommendation_reason, unknowns_json,
-                    stored_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    stored_at, rules_commit, rules_verified
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     project,
@@ -376,6 +386,8 @@ class DecisionMaterialStore:
                     recommendation_reason,
                     unknowns_json,
                     stored_at,
+                    rules_commit,
+                    rules_verified,
                 ),
             )
             await conn.commit()
@@ -504,7 +516,7 @@ class DecisionMaterialStore:
                        parked_lane, operator_task, protocol_violation, jev_json,
                        rules_hash, spawn_blocked_json, question, options_json,
                        recommendation, recommendation_reason, unknowns_json,
-                       stored_at
+                       stored_at, rules_commit, rules_verified
                 FROM decision_materials
                 WHERE project = ? AND thread_id = ?
                 """,
@@ -528,6 +540,8 @@ class DecisionMaterialStore:
             # must not reach json.loads -- it would raise TypeError.
             "jev": json.loads(row["jev_json"]) if row["jev_json"] else None,
             "rules_hash": row["rules_hash"],
+            "rules_commit": row["rules_commit"],
+            "rules_verified": row["rules_verified"],
             "spawn_blocked": (
                 json.loads(row["spawn_blocked_json"])
                 if row["spawn_blocked_json"]
