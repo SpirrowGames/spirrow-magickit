@@ -1,0 +1,113 @@
+{% extends "base.html" %}
+
+{#
+  ラベルの集計と根本対応の台帳 — A-4 / A-5.
+  T-human-work-labels-and-discretion-precedents (msg-2312 / msg-2314 / msg-2316 / msg-2385).
+  値は web/label_stats.py が保存値だけから作る. `|safe` は使わない.
+#}
+
+{% block title %}ラベルの集計 - Magickit{% endblock %}
+
+{% block head %}
+<style>
+  .stats-container { max-width: 1100px; margin: 0 auto; padding: 1rem; }
+  .stats-container table { border-collapse: collapse; margin: 0.5rem 0 1rem; font-size: 0.875rem; }
+  .stats-container th, .stats-container td { border: 1px solid #d0d7de; padding: 0.25rem 0.5rem; text-align: left; vertical-align: top; }
+  .stats-notice { color: #9a6700; font-size: 0.875rem; }
+  .stats-error { color: #cf222e; }
+  .stats-form label { display: inline-flex; gap: 0.25rem; margin-right: 0.75rem; }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="stats-container">
+  <h1>ラベルの集計</h1>
+  {% if error_message %}<p class="stats-error" role="alert">{{ error_message }}</p>{% endif %}
+  {% if saved %}<p role="status">台帳に保存しました。</p>{% endif %}
+  {% if unavailable %}
+    <p class="stats-error">集計の元の表を読めませんでした。</p>
+  {% else %}
+
+  <h2>根本対応ごとの判定</h2>
+  {% for j in judgements %}
+    <section class="stats-judgement">
+      <h3><code>{{ j.entry.fix_ref }}</code> (rev {{ j.entry.rev }}) — <span class="stats-verdict">{{ j.verdict_display }}</span></h3>
+      <p>受け持つ cause: {{ j.entry.causes | join(", ") }} / route: {{ j.entry.routes | join(", ") if j.entry.routes else "全 route" }}
+        / deploy: {{ j.entry.deployed_at or "なし" }}{% if j.entry.deployed_at_source %} ({{ j.entry.deployed_at_source }}){% endif %}</p>
+      {% if j.notice %}<p class="stats-notice">{{ j.notice }}</p>{% endif %}
+      {% if j.weeks %}
+      <table>
+        <tr><th>週</th>{% for w in j.weeks %}<th>W{{ w.n }}<br>{{ w.week }}</th>{% endfor %}</tr>
+        <tr><th>対象カード</th>{% for w in j.weeks %}<td>{{ w.target }}</td>{% endfor %}</tr>
+        <tr><th>原因不明</th>{% for w in j.weeks %}<td>{{ w.unknown }}</td>{% endfor %}</tr>
+      </table>
+      <table>
+        <tr><th>到達件数 (project / lane)</th>{% for n in judge_weeks %}<th>W{{ n }}</th>{% endfor %}</tr>
+        {% for key, counts in j.arrivals.items() %}
+          <tr><td>{{ key }}</td>{% for c in counts %}<td>{{ c }}</td>{% endfor %}</tr>
+        {% endfor %}
+      </table>
+      {% endif %}
+    </section>
+  {% else %}
+    <p>有効な根本対応はまだありません。</p>
+  {% endfor %}
+
+  <h2>週ごと (JST、月曜始まり)</h2>
+  <p class="stats-notice">{{ operator_work_notice }}</p>
+  {% for w in weeks %}
+    <section class="stats-week">
+      <h3>{{ w.week }} の週 — 人に届いたカード {{ w.total }} 件 / ラベル未記入 {{ w.unlabeled }} 件</h3>
+      <table>
+        <tr>{% for lane, text in denominator_lanes %}<th>{{ text }}</th>{% endfor %}</tr>
+        <tr>{% for lane, text in denominator_lanes %}<td>{{ w.denominator[lane] }}</td>{% endfor %}</tr>
+      </table>
+      <p>イベントが 2 つ以上のカード: {{ w.multi_event }} 件 / 保存時の route と違うカード: {{ w.route_mismatch }} 件</p>
+      <table>
+        <tr><th>cause</th><th>件数</th><th>label 別</th></tr>
+        {% for cause, n in w.by_cause | dictsort %}
+          <tr><td>{{ cause }}</td><td>{{ n }}</td>
+            <td>{% for label, c in (w.by_cause_label[cause] or {}) | dictsort %}{{ label }}: {{ c }} {% endfor %}</td></tr>
+        {% endfor %}
+      </table>
+      <table>
+        <tr><th>route</th><th>cause 別</th></tr>
+        {% for route, by in w.by_route_cause | dictsort %}
+          <tr><td>{{ route }}</td><td>{% for cause, c in by | dictsort %}{{ cause }}: {{ c }} {% endfor %}</td></tr>
+        {% endfor %}
+      </table>
+    </section>
+  {% else %}
+    <p>集計するカードはまだありません。</p>
+  {% endfor %}
+
+  <h2>head の無いラベル</h2>
+  <table>
+    <tr><th>週 (ラベルを付けた時刻)</th><th>件数</th><th>cause 別</th></tr>
+    {% for w in headless %}
+      <tr><td>{{ w.week }}</td><td>{{ w.count }}</td><td>{% for cause, c in w.by_cause | dictsort %}{{ cause }}: {{ c }} {% endfor %}</td></tr>
+    {% endfor %}
+  </table>
+
+  {% if retired %}
+  <h2>retired の根本対応</h2>
+  <ul>{% for e in retired %}<li><code>{{ e.fix_ref }}</code> (rev {{ e.rev }})</li>{% endfor %}</ul>
+  {% endif %}
+  {% endif %}
+
+  <h2>台帳に足す</h2>
+  <form method="post" action="/dashboard/decisions/label-stats" class="stats-form">
+    <p><label>根本対応 <input type="text" name="fix_ref" placeholder="project/thread_id" required></label></p>
+    <p>受け持つ cause:
+      {% for value, text in causes %}<label><input type="checkbox" name="causes" value="{{ value }}">{{ text }}</label>{% endfor %}</p>
+    <p>route (空なら全 route):
+      {% for value in routes %}<label><input type="checkbox" name="routes" value="{{ value }}">{{ value }}</label>{% endfor %}</p>
+    <p><label>deploy の request ID <input type="text" name="deploy_request_id"></label>
+       または <label>deploy の日付 (手入力) <input type="date" name="deployed_on"></label></p>
+    <p><label><input type="radio" name="status" value="active" checked>active</label>
+       <label><input type="radio" name="status" value="retired">retired</label></p>
+    <p><label>メモ <input type="text" name="note" maxlength="200"></label></p>
+    <p><button type="submit">保存</button></p>
+  </form>
+</div>
+{% endblock %}

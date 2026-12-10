@@ -270,6 +270,12 @@ ERR_NOTE_TOO_LONG = "note_too_long"
 ERR_CAUSE_REQUIRED = "cause_required"
 ERR_CAUSE_INVALID = "cause_invalid"
 ERR_CAUSE_NOTE_REQUIRED = "cause_note_required"
+#: ``fix_ref`` が ``<project>/<thread_id>`` の形でない (設計 v1 A-4)。
+ERR_FIX_REF_INVALID = "fix_ref_invalid"
+
+#: 根本対応の参照 ``<project>/<thread_id>`` の形 (設計 v1 A-4)。台帳
+#: (:mod:`magickit.web.label_stats`) も同じ式で確かめる。
+FIX_REF_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9][A-Za-z0-9._-]{0,199}")
 
 #: ``?error=`` に知らないコードが来たときの固定文言。
 ERROR_UNKNOWN_MESSAGE = "不明な理由で保存できませんでした。"
@@ -340,6 +346,9 @@ ERROR_MESSAGES: dict[str, str] = {
         "保存していません。"
     ),
     ERR_CAUSE_NOTE_REQUIRED: "理由が「その他」のときはメモが必須です。保存していません。",
+    ERR_FIX_REF_INVALID: (
+        "根本対応は「<project>/<thread_id>」の形で書いてください。保存していません。"
+    ),
 }
 
 
@@ -643,6 +652,8 @@ class LabelInput:
     anchor: str = ""
     #: ``_esc_cause`` (設計 v1 A-2)。空 = 未選択。
     cause: str = ""
+    #: ``_esc_fix_ref`` (設計 v1 A-4)。空 = 記録しない。``<project>/<thread_id>``。
+    fix_ref: str = ""
 
 
 def label_input_from_form(
@@ -652,6 +663,7 @@ def label_input_from_form(
     target: str | None,
     anchor: str | None = None,
     cause: str | None = None,
+    fix_ref: str | None = None,
 ) -> LabelInput | None:
     """フォームの生値から :class:`LabelInput` を作る。ラベル欄が無ければ ``None``。"""
     if label is None:
@@ -663,6 +675,7 @@ def label_input_from_form(
         target=target or "",
         anchor=anchor or "",
         cause=cause or "",
+        fix_ref=(fix_ref or "").strip(),
     )
 
 
@@ -966,7 +979,7 @@ def _label_write_plan(
 
     1. ``none`` → 書かない
     2. ``cleared`` だが current が無い → 書かない
-    3. current と label・tags・note・cause がすべて同じ → 書かない
+    3. current と label・tags・note・cause・fix_ref がすべて同じ → 書かない
     4. それ以外 → 書く
 
     ``cause`` は :func:`_resolve_cause` で決めた保存する値 (未入力の
@@ -982,6 +995,7 @@ def _label_write_plan(
         and (current.get("note") or "") == submitted.note
         and (current.get("cause") or None)
         == (cause if cause is not None else (submitted.cause or None))
+        and (current.get("fix_ref") or None) == (submitted.fix_ref or None)
     ):
         return False
     return True
@@ -1231,6 +1245,8 @@ async def _write_label(
         return LabelOutcome(ok=False, error=ERR_INVALID_LABEL)
     if len(submitted.note) > NOTE_MAX:
         return LabelOutcome(ok=False, error=ERR_NOTE_TOO_LONG)
+    if submitted.fix_ref and not FIX_REF_RE.fullmatch(submitted.fix_ref):
+        return LabelOutcome(ok=False, error=ERR_FIX_REF_INVALID)
     if submitted.label == LABEL_NONE:
         return LabelOutcome(ok=True)
     target = submitted.target
@@ -1332,6 +1348,7 @@ async def _write_label(
         },
         "heads_revision": (head_row or {}).get("revision"),
         "cause": cause,
+        "fix_ref": None if cleared else (submitted.fix_ref or None),
         **(provenance or {}),
     }
     try:
@@ -1468,6 +1485,7 @@ async def oauth_label_write(
     basis_thread_id: str = "",
     basis_msg_id: str = "",
     basis_quote: str = "",
+    fix_ref: str = "",
 ) -> dict[str, Any]:
     """``escalation_label_write`` の本体。検査は web と同じ :func:`_write_label`。
 
@@ -1493,6 +1511,7 @@ async def oauth_label_write(
         target=target_msg_id,
         anchor=anchor_msg_id or "",
         cause=cause or "",
+        fix_ref=(fix_ref or "").strip(),
     )
     messages, thread_meta = await _fetch_thread(project, thread_id)
     material, _ok = await decisions_module._load_material(project, thread_id)
@@ -1725,13 +1744,15 @@ def _field_context(
         tags = list(submitted.tags)
         note = submitted.note
         cause = submitted.cause
+        fix_ref = submitted.fix_ref
     elif current is not None:
         selected = str(current.get("label") or LABEL_NONE)
         tags = list(current.get("reason_tags") or [])
         note = str(current.get("note") or "")
         cause = str(current.get("cause") or "")
+        fix_ref = str(current.get("fix_ref") or "")
     else:
-        selected, tags, note, cause = LABEL_NONE, [], "", ""
+        selected, tags, note, cause, fix_ref = LABEL_NONE, [], "", "", ""
     display = LABEL_DISPLAY_OPERATOR_WORK if operator_work else LABEL_DISPLAY
     required = _cause_required(route, operator_work)
     show_cleared = current is not None
@@ -1774,6 +1795,7 @@ def _field_context(
         "selected_tags": tags,
         "note": note,
         "note_max": NOTE_MAX,
+        "fix_ref": fix_ref,
         "current": current,
     }
 
@@ -2037,6 +2059,7 @@ async def label_page_post(
     esc_target: Annotated[str | None, Form(alias="_esc_target")] = None,
     esc_anchor: Annotated[str | None, Form(alias="_esc_anchor")] = None,
     esc_cause: Annotated[str | None, Form(alias="_esc_cause")] = None,
+    esc_fix_ref: Annotated[str | None, Form(alias="_esc_fix_ref")] = None,
 ) -> Response:
     """ラベル画面 (POST)。書けた / no-op なら自画面へ 303、書けなければ 400 で再描画。"""
     submitted = LabelInput(
@@ -2046,6 +2069,7 @@ async def label_page_post(
         target=esc_target or "",
         anchor=esc_anchor or "",
         cause=esc_cause or "",
+        fix_ref=(esc_fix_ref or "").strip(),
     )
     messages, thread_meta = await _fetch_thread(project, thread_id)
     material, _ok = await decisions_module._load_material(project, thread_id)
