@@ -404,6 +404,64 @@ async def test_delete_stops_before_the_archive(tmp_path, found, error_type):
     assert await _rows(store) == []
 
 
+def _found_without(key: str) -> dict[str, Any]:
+    reply = _found()
+    del reply["knowledge"][key]
+    return reply
+
+
+# PR #171 gate round 1: the archive row is the only copy after the delete, so
+# a read that lacks something knowledge_add needs to put the entry back must
+# stop before the archive, not archive a default ("" content, [] tags).
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "found",
+    [
+        pytest.param(_found_without("content"), id="content-missing"),
+        pytest.param(_found(content=None), id="content-null"),
+        pytest.param(_found(content=["x"]), id="content-not-a-string"),
+        pytest.param(_found_without("tags"), id="tags-missing"),
+        pytest.param(_found(tags=None), id="tags-null"),
+        pytest.param(_found(tags="fold"), id="tags-not-a-list"),
+        pytest.param(_found(tags=["fold", 3]), id="tag-not-a-string"),
+        pytest.param(_found_without("source"), id="source-missing"),
+        pytest.param(_found(source=None), id="source-null"),
+        pytest.param(_found_without("category"), id="category-missing"),
+        pytest.param(_found_without("project"), id="project-missing"),
+        pytest.param(_found_without("type"), id="type-missing"),
+        pytest.param(_found_without("knowledge_id"), id="id-missing"),
+        pytest.param(_found(knowledge_id="knowledge:2"), id="another-entry"),
+    ],
+)
+async def test_unrestorable_read_stops_before_the_archive(tmp_path, found):
+    store = deletions.KnowledgeDeletionStore(str(tmp_path / "m.db"))
+    fake = FakePrismind({"get_knowledge": found, "delete_knowledge": DELETED})
+
+    out = await knowledge.delete_impl(
+        _settings(tmp_path), adapter=fake, store=store, **_delete_args()
+    )
+
+    assert out["ok"] is False and out["error_type"] == "KnowledgeUnavailable", out
+    assert "nothing was deleted" in out["message"]
+    assert fake.names() == ["get_knowledge"]
+    assert await _rows(store) == []
+
+
+@pytest.mark.asyncio
+async def test_empty_content_and_tags_are_archived_as_they_are(tmp_path):
+    # "" and [] that Prismind actually returned are the stored values, not gaps.
+    store = deletions.KnowledgeDeletionStore(str(tmp_path / "m.db"))
+    fake = FakePrismind(
+        {"get_knowledge": _found(content="", tags=[], source=""), "delete_knowledge": DELETED}
+    )
+    out = await knowledge.delete_impl(
+        _settings(tmp_path), adapter=fake, store=store, **_delete_args()
+    )
+    assert out["ok"] is True
+    [row] = await _rows(store)
+    assert (row["content"], row["tags"], row["source"]) == ("", [], "")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "overrides, error_type",

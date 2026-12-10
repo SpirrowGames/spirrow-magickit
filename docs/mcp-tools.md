@@ -169,7 +169,7 @@ knowledge_delete(knowledge_id="knowledge:...", category="voxel-mesh-inspection",
 `knowledge_delete` の順序 (本体と退避先が同じトランザクションに入らないので、順序で守る):
 
 1. `get_knowledge` で ID の行を読む。読めなければ (`KnowledgeUnavailable`)・無ければ (`NotFound`) 何もしない
-2. 行の category / project が引数と一致し、type が knowledge であること (`EntryMismatch`)
+2. 戻すのに要る値 (本文・category・project・tags・source・type、同じ ID) が応答に揃っていること。欠けた値を既定値で埋めない — 空の本文を退避して消すと本文が失われる (`KnowledgeUnavailable`)。そのうえで category / project が引数と一致し、type が knowledge であること (`EntryMismatch`)
 3. `knowledge_deletions` に `pending` で書いて commit。書けなければ消さない (`ArchiveUnavailable`)
 4. Prismind の `delete_knowledge` (Prismind も category を照合する)
 5. 結果を書く: `deleted` / `not_deleted` (Prismind が断った。本体は残る) / `unknown` (答えが無い。

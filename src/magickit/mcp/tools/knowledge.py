@@ -109,6 +109,39 @@ def _writable(settings: Settings, category: str) -> str | None:
     return None
 
 
+def _entry_from_reply(knowledge_id: str, raw: dict[str, Any]) -> deletions.DeletedEntry | str:
+    """The entry to archive, or why the reply cannot be archived as it is.
+
+    The archive row is the only copy once the entry is deleted, so every field
+    ``knowledge_add`` needs to put it back must be in the reply as it was
+    stored. A missing or mistyped field is not filled in with a default: an
+    empty ``content`` or ``tags`` in the archive would look like a faithful
+    copy and the text would be gone (PR #171 gate round 1).
+    """
+    if raw.get("knowledge_id") != knowledge_id:
+        return f"the reply is for {raw.get('knowledge_id')!r}"
+    content = raw.get("content")
+    if not isinstance(content, str):
+        return "no content"
+    for key in ("category", "project", "source", "type"):
+        if not isinstance(raw.get(key), str):
+            return f"no {key}"
+    tags = raw.get("tags")
+    if not isinstance(tags, list) or not all(isinstance(t, str) for t in tags):
+        return "no tag list"
+    created_at = raw.get("created_at")
+    return deletions.DeletedEntry(
+        knowledge_id=knowledge_id,
+        content=content,
+        category=raw["category"],
+        project=raw["project"],
+        tags=list(tags),
+        source=raw["source"],
+        created_at=created_at if isinstance(created_at, str) else "",
+        doc_type=raw["type"],
+    )
+
+
 async def search_impl(
     settings: Settings,
     *,
@@ -321,17 +354,14 @@ async def delete_impl(
             "KnowledgeUnavailable", "Prismind said found but returned no entry; nothing was deleted"
         )
 
-    # 2. Check it is the entry the caller means.
-    entry = deletions.DeletedEntry(
-        knowledge_id=knowledge_id,
-        content=raw.get("content") or "",
-        category=raw.get("category") or "",
-        project=raw.get("project") or "",
-        tags=raw.get("tags") if isinstance(raw.get("tags"), list) else [],
-        source=raw.get("source") or "",
-        created_at=str(raw.get("created_at") or ""),
-        doc_type=raw.get("type") or "",
-    )
+    # 2. Check the reply holds everything needed to restore the entry, then
+    #    that it is the entry the caller means.
+    entry = _entry_from_reply(knowledge_id, raw)
+    if isinstance(entry, str):
+        return _error(
+            "KnowledgeUnavailable",
+            f"Prismind's entry cannot be archived as it is ({entry}); nothing was deleted",
+        )
     if entry.category != category:
         return _error(
             "EntryMismatch",
