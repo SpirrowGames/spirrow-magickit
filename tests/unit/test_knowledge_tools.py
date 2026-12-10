@@ -81,6 +81,12 @@ def _found(**overrides: Any) -> dict[str, Any]:
     return {"success": True, "found": True, "knowledge": _entry(**overrides), "message": ""}
 
 
+def _found_without(key: str) -> dict[str, Any]:
+    reply = _found()
+    del reply["knowledge"][key]
+    return reply
+
+
 DELETED = {"success": True, "knowledge_id": "knowledge:1", "rag_deleted": True, "category": VOXEL}
 
 
@@ -384,6 +390,9 @@ async def test_delete_archives_then_deletes(tmp_path):
         ({"success": False, "message": "RAG down"}, "KnowledgeUnavailable"),
         (PrismindCallError("down"), "KnowledgeUnavailable"),
         ({"success": True, "found": True, "knowledge": None}, "KnowledgeUnavailable"),
+        (_found_without("content"), "KnowledgeUnavailable"),
+        (_found(content=None), "KnowledgeUnavailable"),
+        (_found(content=123), "KnowledgeUnavailable"),
         (_found(category="decision"), "EntryMismatch"),
         (_found(category=""), "EntryMismatch"),
         (_found(project="spirrow-mindwire"), "EntryMismatch"),

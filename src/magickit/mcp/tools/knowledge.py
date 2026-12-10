@@ -320,11 +320,21 @@ async def delete_impl(
         return _error(
             "KnowledgeUnavailable", "Prismind said found but returned no entry; nothing was deleted"
         )
+    # The archive row is the only copy once the entry is gone, so it must hold
+    # the entry's text as read. A missing, null or non-string content means the
+    # read did not give us that text: archiving "" would lose it. Pinned by
+    # tests/unit/test_knowledge_tools.py::test_delete_stops_before_the_archive
+    # (the missing / null / non-string content cases).
+    if not isinstance(raw.get("content"), str):
+        return _error(
+            "KnowledgeUnavailable",
+            "Prismind returned the entry without its content; nothing was deleted",
+        )
 
     # 2. Check it is the entry the caller means.
     entry = deletions.DeletedEntry(
         knowledge_id=knowledge_id,
-        content=raw.get("content") or "",
+        content=raw["content"],
         category=raw.get("category") or "",
         project=raw.get("project") or "",
         tags=raw.get("tags") if isinstance(raw.get("tags"), list) else [],
