@@ -101,4 +101,7 @@
   <label class="esc-label-note-label" for="esc-note">メモ (1 行, 任意)</label>
   <input type="text" id="esc-note" name="_esc_note" class="esc-label-note"
          maxlength="{{ esc.note_max }}" value="{{ esc.note }}">
+  <label class="esc-label-note-label" for="esc-fix-ref">根本対応 (任意, &lt;project&gt;/&lt;thread_id&gt;)</label>
+  <input type="text" id="esc-fix-ref" name="_esc_fix_ref" class="esc-label-note"
+         maxlength="301" value="{{ esc.fix_ref }}">
 </fieldset>

@@ -431,6 +431,7 @@ async def post_message(
     esc_target: Annotated[str | None, Form(alias="_esc_target")] = None,
     esc_anchor: Annotated[str | None, Form(alias="_esc_anchor")] = None,
     esc_cause: Annotated[str | None, Form(alias="_esc_cause")] = None,
+    esc_fix_ref: Annotated[str | None, Form(alias="_esc_fix_ref")] = None,
     # 成功後の着地先。やること (受信箱) の詳細ペインから送ったときだけ付く。
     # 受け付けるのは受信箱の URL だけ (:func:`_safe_return_to`)。それ以外は
     # 黙って従来どおり /ui のスレッドページへ着地する。
@@ -500,7 +501,8 @@ async def post_message(
         # ラベル入力。D-31 の再描画で保持するためにだけここで組み立てる
         # (状態の主張には使わない — R-5)。書くのは回答が成立した後。
         label_input = label_input_from_form(
-            esc_label, esc_tags, esc_note, esc_target, esc_anchor, esc_cause
+            esc_label, esc_tags, esc_note, esc_target, esc_anchor, esc_cause,
+            esc_fix_ref,
         )
         # sentinel は user 視点で「選択肢なし」を意味する ∴ 復元時は sentinel の
         # まま渡し、template 側で「自由記述のみ」radio に checked が付く。
