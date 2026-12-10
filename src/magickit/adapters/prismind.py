@@ -15,6 +15,107 @@ class PrismindCallError(RuntimeError):
     """Prismind did not give a usable answer (call failed or malformed reply)."""
 
 
+class PrismindThreadUnsupportedError(RuntimeError):
+    """The Prismind server does not declare ``thread`` on its session tools.
+
+    Raised by the thread pre-check before any session tool is called, so a
+    ``thread``-carrying call against an old server writes nothing (chatroom
+    T-checkpoint-partition-has-no-thread-dimension msg-1871 §B2).  Pinned by
+    ``tests/unit/test_session_thread_partition.py::TestM5ServerWithoutThread``.
+    """
+
+
+# Prismind session tools that must all declare ``thread`` before a
+# ``thread``-carrying call is sent: the read side (``start_session``) and every
+# save side Magickit reaches (msg-1871 §B2).  Checking all of them on every
+# thread call means a server that supports only one side is refused whichever
+# side the call itself uses.
+THREAD_SESSION_TOOLS: tuple[str, ...] = (
+    "start_session",
+    "save_session",
+    "end_session",
+    "update_session_progress",
+)
+
+# ``thread_state`` values Prismind answers a thread-carrying start_session with
+# (Prismind b1fe454 ``models/session.py`` THREAD_STATE_*).
+THREAD_STATE_FOUND = "found"
+THREAD_STATE_NONE = "none"
+THREAD_STATE_UNREAD = "unread"
+
+
+def validate_thread_partition(author: str, thread: str) -> str | None:
+    """Return why ``(author, thread)`` cannot be sent, or ``None`` if it can.
+
+    The same three shapes Prismind refuses (msg-1871 §B1): a whitespace-only
+    thread, a thread containing ``:`` (the key separator), and a thread with
+    no author.  An empty thread is always valid: it is the author-level call.
+    """
+    if not thread:
+        return None
+    if not thread.strip():
+        return "thread is whitespace only"
+    if ":" in thread:
+        return f"thread must not contain ':' ({thread!r})"
+    if not author:
+        return "thread requires author"
+    return None
+
+
+def downstream_failure(response: Any) -> dict[str, Any] | None:
+    """Return the diagnostic fields of a Prismind ``success: False`` answer.
+
+    ``None`` when the response is not an explicit refusal.  The fields are
+    carried per field and unchanged: ``error``, ``error_kind``,
+    ``candidates`` and ``collisions`` (spirrow-prismind msg-213 (ii);
+    chatroom msg-2449 B-Δ2 / msg-2451 M15).  ``Unknown tool`` arrives as
+    ``{"success": False, "error": "Unknown tool: <name>"}`` (Prismind
+    b1fe454 ``server.py``) and is caught here too.  Pinned by
+    ``tests/unit/test_session_thread_partition.py::TestM15FailurePassThrough``.
+    """
+    if not isinstance(response, dict) or response.get("success") is not False:
+        return None
+    out: dict[str, Any] = {"error": response.get("error", "")}
+    for key in ("error_kind", "candidates", "collisions"):
+        if key in response:
+            out[key] = response[key]
+    return out
+
+
+def check_partition(
+    echo: Any,
+    *,
+    user: str,
+    author: str,
+    thread: str,
+    user_explicit: bool = True,
+) -> str | None:
+    """Compare a Prismind ``partition`` echo with what the caller asked for.
+
+    Returns ``None`` when the echo matches, else a message naming both sides.
+    ``author`` and ``thread`` are always compared, verbatim: an echo whose
+    author is Prismind's canonical form of what was sent is still a mismatch,
+    because the adapter cannot tell a canonicalisation from a mix-up
+    (msg-2449 B-Δ3).  ``user`` is compared only when the caller gave it
+    explicitly; ``user_explicit`` defaults to ``True`` so a caller that
+    forgets to say is compared (fail-closed, msg-1871 §B3).  Pinned by
+    ``tests/unit/test_session_thread_partition.py::TestM9UserExplicit`` and
+    ``::TestM16AuthorCanonicalisation``.
+    """
+    if not isinstance(echo, dict):
+        return "Prismind response has no partition echo"
+    mismatches = []
+    if echo.get("author") != author:
+        mismatches.append(f"author requested {author!r}, echoed {echo.get('author')!r}")
+    if echo.get("thread") != thread:
+        mismatches.append(f"thread requested {thread!r}, echoed {echo.get('thread')!r}")
+    if user_explicit and echo.get("user") != user:
+        mismatches.append(f"user requested {user!r}, echoed {echo.get('user')!r}")
+    if mismatches:
+        return "partition mismatch: " + "; ".join(mismatches)
+    return None
+
+
 # === Type Definitions ===
 
 
@@ -54,6 +155,42 @@ class PrismindAdapter(MCPBaseAdapter):
     Provides methods for knowledge management, document operations,
     and project management via MCP tool calls.
     """
+
+    # Thread pre-check result, cached per adapter instance (msg-1871 §B2).
+    # ``None`` = not checked yet.  The cache is never invalidated: after the
+    # Prismind server is upgraded, the adapter must be recreated for the new
+    # schema to be seen.  The session tools build one adapter per call, so in
+    # practice the check runs once per tool call.
+    _thread_supported: bool | None = None
+    _thread_missing: tuple[str, ...] = ()
+
+    async def ensure_thread_supported(self) -> None:
+        """Refuse a ``thread``-carrying call unless Prismind declares ``thread``.
+
+        Reads the ``inputSchema`` of every tool in :data:`THREAD_SESSION_TOOLS`
+        (read side and save side) and raises
+        :class:`PrismindThreadUnsupportedError` if any of them lacks a
+        ``thread`` property.  It runs before the session tool is called, so a
+        refused call writes nothing.  The answer is cached on this instance;
+        recreate the adapter after a server upgrade.
+        """
+        if self._thread_supported is None:
+            schemas = await self.get_tool_schemas()
+            by_name = {s.get("name"): s for s in schemas if isinstance(s, dict)}
+            missing = []
+            for tool in THREAD_SESSION_TOOLS:
+                schema = (by_name.get(tool) or {}).get("inputSchema") or {}
+                props = schema.get("properties") if isinstance(schema, dict) else None
+                if not isinstance(props, dict) or "thread" not in props:
+                    missing.append(tool)
+            self._thread_missing = tuple(missing)
+            self._thread_supported = not missing
+        if not self._thread_supported:
+            raise PrismindThreadUnsupportedError(
+                "Prismind does not support thread partitions: "
+                f"no 'thread' in the inputSchema of {', '.join(self._thread_missing)}. "
+                "Nothing was sent."
+            )
 
     async def health_check(self) -> bool:
         """Check if Prismind service is healthy.
@@ -716,6 +853,7 @@ class PrismindAdapter(MCPBaseAdapter):
         user: str = "",
         author: str = "",
         embodiment: str | None = None,
+        thread: str = "",
     ) -> dict[str, Any]:
         """Start a session and load saved state.
 
@@ -725,6 +863,9 @@ class PrismindAdapter(MCPBaseAdapter):
             author: Context author/role partition (empty for default context)
             embodiment: ADR-2026-05-29-12 self-declared runtime form,
                 forwarded to SessionState. ``None`` skips the declaration.
+            thread: Thread partition under ``author`` (empty for the
+                author-level context).  Non-empty triggers
+                :meth:`ensure_thread_supported` first.
 
         Returns:
             Dict with session context (project, current_phase, current_task, etc.)
@@ -738,6 +879,11 @@ class PrismindAdapter(MCPBaseAdapter):
             arguments["author"] = author
         if embodiment is not None:
             arguments["embodiment"] = embodiment
+        if thread:
+            # Sent only when non-empty, and only after the server proved it
+            # declares ``thread`` (msg-1871 §B1/§B2).
+            await self.ensure_thread_supported()
+            arguments["thread"] = thread
 
         logger.info("Starting session via MCP", project=project, user=user)
 
@@ -757,6 +903,7 @@ class PrismindAdapter(MCPBaseAdapter):
         user: str = "",
         author: str = "",
         embodiment: str | None = None,
+        thread: str = "",
     ) -> dict[str, Any]:
         """End the session and save state.
 
@@ -772,6 +919,9 @@ class PrismindAdapter(MCPBaseAdapter):
             user: User identifier for multi-user support
             author: Context author/role partition (empty for default context)
             embodiment: ADR-2026-05-29-12 self-declared runtime form.
+            thread: Thread partition under ``author`` (empty for the
+                author-level context).  Non-empty triggers
+                :meth:`ensure_thread_supported` first.
 
         Returns:
             Dict with success status and session duration
@@ -793,6 +943,11 @@ class PrismindAdapter(MCPBaseAdapter):
             arguments["author"] = author
         if embodiment is not None:
             arguments["embodiment"] = embodiment
+        if thread:
+            # Sent only when non-empty, and only after the server proved it
+            # declares ``thread`` (msg-1871 §B1/§B2).
+            await self.ensure_thread_supported()
+            arguments["thread"] = thread
 
         logger.info("Ending session via MCP", project=project, user=user)
 
@@ -816,6 +971,7 @@ class PrismindAdapter(MCPBaseAdapter):
         embodiment: str | None = None,
         *,
         clear_next_action: bool = False,
+        thread: str = "",
     ) -> dict[str, Any]:
         """Save session state without ending.
 
@@ -843,6 +999,9 @@ class PrismindAdapter(MCPBaseAdapter):
                 ``ValueError`` is raised.  A separate flag rather than a
                 ``None`` value, so an omitted argument and a clear can
                 never be confused.
+            thread: Thread partition under ``author`` (empty for the
+                author-level context).  Non-empty triggers
+                :meth:`ensure_thread_supported` first.
 
         Returns:
             Dict with success status
@@ -886,6 +1045,11 @@ class PrismindAdapter(MCPBaseAdapter):
             arguments["author"] = author
         if embodiment is not None:
             arguments["embodiment"] = embodiment
+        if thread:
+            # Sent only when non-empty, and only after the server proved it
+            # declares ``thread`` (msg-1871 §B1/§B2).
+            await self.ensure_thread_supported()
+            arguments["thread"] = thread
 
         logger.info("Saving session via MCP", project=project, user=user)
 
@@ -905,6 +1069,7 @@ class PrismindAdapter(MCPBaseAdapter):
         user: str = "",
         author: str = "",
         embodiment: str | None = None,
+        thread: str = "",
     ) -> dict[str, Any]:
         """Update progress in the session.
 
@@ -917,6 +1082,9 @@ class PrismindAdapter(MCPBaseAdapter):
             user: User identifier for multi-user support
             author: Context author/role partition (empty for default context)
             embodiment: ADR-2026-05-29-12 self-declared runtime form.
+            thread: Thread partition under ``author`` (empty for the
+                author-level context).  Non-empty triggers
+                :meth:`ensure_thread_supported` first.
 
         Returns:
             Dict with success status
@@ -938,6 +1106,11 @@ class PrismindAdapter(MCPBaseAdapter):
             arguments["author"] = author
         if embodiment is not None:
             arguments["embodiment"] = embodiment
+        if thread:
+            # Sent only when non-empty, and only after the server proved it
+            # declares ``thread`` (msg-1871 §B1/§B2).
+            await self.ensure_thread_supported()
+            arguments["thread"] = thread
 
         logger.info(
             "Updating progress via MCP",
@@ -946,9 +1119,14 @@ class PrismindAdapter(MCPBaseAdapter):
             current_task=current_task,
         )
 
-        success, result = await self._call_tool_safe("update_progress", arguments)
+        # Prismind's tool is ``update_session_progress``; it has no
+        # ``update_progress`` alias, and calling that name answered
+        # ``Unknown tool`` (spirrow-prismind msg-213 (i), D-2).
+        success, result = await self._call_tool_safe(
+            "update_session_progress", arguments
+        )
         if not success:
-            raise RuntimeError(f"update_progress failed: {result}")
+            raise RuntimeError(f"update_session_progress failed: {result}")
 
         return self._parse_json_result(result)
 
