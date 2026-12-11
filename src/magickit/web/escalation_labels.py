@@ -272,6 +272,13 @@ ERR_CAUSE_INVALID = "cause_invalid"
 ERR_CAUSE_NOTE_REQUIRED = "cause_note_required"
 #: ``fix_ref`` が ``<project>/<thread_id>`` の形でない (設計 v1 A-4)。
 ERR_FIX_REF_INVALID = "fix_ref_invalid"
+#: B-3 の画面側 (設計 v1 msg-2312)。印を付けたのに原則が無い / 原則が長すぎる。
+ERR_PRECEDENT_PRINCIPLE = "precedent_principle_invalid"
+#: すでにあった判例の ID が、判例の表に無い (設計 v1 B-3: 存在しない ID は 400)。
+ERR_EXISTING_PRECEDENT_UNKNOWN = "existing_precedent_unknown"
+
+#: 判例の候補にする原則の長さの上限 (字数、設計 v1 B-3)。
+PRECEDENT_PRINCIPLE_MAX = 200
 
 #: 根本対応の参照 ``<project>/<thread_id>`` の形 (設計 v1 A-4)。台帳
 #: (:mod:`magickit.web.label_stats`) も同じ式で確かめる。
@@ -349,6 +356,11 @@ ERROR_MESSAGES: dict[str, str] = {
     ERR_FIX_REF_INVALID: (
         "根本対応は「<project>/<thread_id>」の形で書いてください。保存していません。"
     ),
+    ERR_PRECEDENT_PRINCIPLE: (
+        f"判例の候補にするときは、原則を 1〜{PRECEDENT_PRINCIPLE_MAX} 字で書いてください。"
+        "保存していません。"
+    ),
+    ERR_EXISTING_PRECEDENT_UNKNOWN: "その判例 ID はありません。保存していません。",
 }
 
 
@@ -654,6 +666,14 @@ class LabelInput:
     cause: str = ""
     #: ``_esc_fix_ref`` (設計 v1 A-4)。空 = 記録しない。``<project>/<thread_id>``。
     fix_ref: str = ""
+    #: B-3 の画面側 (設計 v1 msg-2312)。``_esc_propose_precedent`` の印。
+    #: ラベルに記録するだけで、判例の候補の行はここでは作らない (候補は当たる
+    #: 条件・当たらない条件が要るので、Fermi が ``precedent_propose`` で起こす)。
+    propose_precedent: bool = False
+    #: ``_esc_precedent_principle``。印を付けたときは必須、200 字まで。
+    precedent_principle: str = ""
+    #: ``_esc_existing_precedent_id``。すでに判例があったのに聞かれた件の ID。
+    existing_precedent_id: str = ""
 
 
 def label_input_from_form(
@@ -664,6 +684,9 @@ def label_input_from_form(
     anchor: str | None = None,
     cause: str | None = None,
     fix_ref: str | None = None,
+    propose_precedent: str | None = None,
+    precedent_principle: str | None = None,
+    existing_precedent_id: str | None = None,
 ) -> LabelInput | None:
     """フォームの生値から :class:`LabelInput` を作る。ラベル欄が無ければ ``None``。"""
     if label is None:
@@ -676,7 +699,41 @@ def label_input_from_form(
         anchor=anchor or "",
         cause=cause or "",
         fix_ref=(fix_ref or "").strip(),
+        propose_precedent=bool((propose_precedent or "").strip()),
+        precedent_principle=(precedent_principle or "").strip(),
+        existing_precedent_id=(existing_precedent_id or "").strip(),
     )
+
+
+def _precedent_fields_error(submitted: LabelInput) -> str | None:
+    """B-3 の画面側の入力の形 (設計 v1 msg-2312)。存在の確認は別 (store を読む)。
+
+    Pinned by ``tests/unit/test_precedents_b2.py::test_label_precedent_fields_validation``.
+    """
+    principle = submitted.precedent_principle
+    if len(principle) > PRECEDENT_PRINCIPLE_MAX:
+        return ERR_PRECEDENT_PRINCIPLE
+    if submitted.propose_precedent and not principle:
+        return ERR_PRECEDENT_PRINCIPLE
+    return None
+
+
+async def _existing_precedent_error(precedent_id: str) -> str | None:
+    """すでにあった判例の ID が表に無ければ拒否する (設計 v1 B-3)。読めなければ store。
+
+    Pinned by ``tests/unit/test_precedents_b2.py::test_label_existing_precedent_id_must_exist``.
+    """
+    if not precedent_id:
+        return None
+    # web.precedents は escalation_labels を import する ∴ ここで遅延 import。
+    from magickit.web import precedents as precedents_module
+
+    try:
+        row = await precedents_module._get_store().current(precedent_id)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("escalation label: precedent lookup raised", error=str(e))
+        return ERR_STORE
+    return None if row is not None else ERR_EXISTING_PRECEDENT_UNKNOWN
 
 
 def _cause_required(route: str, operator_work: bool = False) -> bool:
@@ -996,6 +1053,9 @@ def _label_write_plan(
         and (current.get("cause") or None)
         == (cause if cause is not None else (submitted.cause or None))
         and (current.get("fix_ref") or None) == (submitted.fix_ref or None)
+        and bool(current.get("propose_precedent")) == submitted.propose_precedent
+        and (current.get("precedent_principle") or "") == submitted.precedent_principle
+        and (current.get("existing_precedent_id") or "") == submitted.existing_precedent_id
     ):
         return False
     return True
@@ -1253,8 +1313,15 @@ async def _write_label(
         return LabelOutcome(ok=False, error=ERR_NOTE_TOO_LONG)
     if submitted.fix_ref and not FIX_REF_RE.fullmatch(submitted.fix_ref):
         return LabelOutcome(ok=False, error=ERR_FIX_REF_INVALID)
+    precedent_error = _precedent_fields_error(submitted)
+    if precedent_error is not None:
+        return LabelOutcome(ok=False, error=precedent_error)
     if submitted.label == LABEL_NONE:
         return LabelOutcome(ok=True)
+    if submitted.label != LABEL_CLEARED:
+        existing_error = await _existing_precedent_error(submitted.existing_precedent_id)
+        if existing_error is not None:
+            return LabelOutcome(ok=False, error=existing_error)
     target = submitted.target
     authors = _label_authors()
     candidates = await _anchor_candidates(project, thread_id, material)
@@ -1355,6 +1422,11 @@ async def _write_label(
         "heads_revision": (head_row or {}).get("revision"),
         "cause": cause,
         "fix_ref": None if cleared else (submitted.fix_ref or None),
+        "propose_precedent": False if cleared else submitted.propose_precedent,
+        "precedent_principle": None if cleared else (submitted.precedent_principle or None),
+        "existing_precedent_id": (
+            None if cleared else (submitted.existing_precedent_id or None)
+        ),
         **(provenance or {}),
     }
     try:
@@ -1751,14 +1823,21 @@ def _field_context(
         note = submitted.note
         cause = submitted.cause
         fix_ref = submitted.fix_ref
+        propose = submitted.propose_precedent
+        principle = submitted.precedent_principle
+        existing_id = submitted.existing_precedent_id
     elif current is not None:
         selected = str(current.get("label") or LABEL_NONE)
         tags = list(current.get("reason_tags") or [])
         note = str(current.get("note") or "")
         cause = str(current.get("cause") or "")
         fix_ref = str(current.get("fix_ref") or "")
+        propose = bool(current.get("propose_precedent"))
+        principle = str(current.get("precedent_principle") or "")
+        existing_id = str(current.get("existing_precedent_id") or "")
     else:
         selected, tags, note, cause, fix_ref = LABEL_NONE, [], "", "", ""
+        propose, principle, existing_id = False, "", ""
     display = LABEL_DISPLAY_OPERATOR_WORK if operator_work else LABEL_DISPLAY
     required = _cause_required(route, operator_work)
     show_cleared = current is not None
@@ -1802,6 +1881,10 @@ def _field_context(
         "note": note,
         "note_max": NOTE_MAX,
         "fix_ref": fix_ref,
+        "propose_precedent": propose,
+        "precedent_principle": principle,
+        "precedent_principle_max": PRECEDENT_PRINCIPLE_MAX,
+        "existing_precedent_id": existing_id,
         "current": current,
     }
 
@@ -2066,6 +2149,13 @@ async def label_page_post(
     esc_anchor: Annotated[str | None, Form(alias="_esc_anchor")] = None,
     esc_cause: Annotated[str | None, Form(alias="_esc_cause")] = None,
     esc_fix_ref: Annotated[str | None, Form(alias="_esc_fix_ref")] = None,
+    esc_propose_precedent: Annotated[str | None, Form(alias="_esc_propose_precedent")] = None,
+    esc_precedent_principle: Annotated[
+        str | None, Form(alias="_esc_precedent_principle")
+    ] = None,
+    esc_existing_precedent_id: Annotated[
+        str | None, Form(alias="_esc_existing_precedent_id")
+    ] = None,
 ) -> Response:
     """ラベル画面 (POST)。書けた / no-op なら自画面へ 303、書けなければ 400 で再描画。"""
     submitted = LabelInput(
@@ -2076,6 +2166,9 @@ async def label_page_post(
         anchor=esc_anchor or "",
         cause=esc_cause or "",
         fix_ref=(esc_fix_ref or "").strip(),
+        propose_precedent=bool((esc_propose_precedent or "").strip()),
+        precedent_principle=(esc_precedent_principle or "").strip(),
+        existing_precedent_id=(esc_existing_precedent_id or "").strip(),
     )
     messages, thread_meta = await _fetch_thread(project, thread_id)
     material, _ok = await decisions_module._load_material(project, thread_id)

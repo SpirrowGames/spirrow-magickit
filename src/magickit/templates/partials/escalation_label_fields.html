@@ -104,4 +104,18 @@
   <label class="esc-label-note-label" for="esc-fix-ref">根本対応 (任意, &lt;project&gt;/&lt;thread_id&gt;)</label>
   <input type="text" id="esc-fix-ref" name="_esc_fix_ref" class="esc-label-note"
          maxlength="301" value="{{ esc.fix_ref }}">
+  {# B-3 の画面側 (T-human-work-labels-and-discretion-precedents msg-2312)。
+     印はラベルに記録するだけ。候補は Fermi が当たる条件を付けて起こす。 #}
+  <label class="esc-label-note-label">
+    <input type="checkbox" name="_esc_propose_precedent" value="1"
+           {% if esc.propose_precedent %}checked{% endif %}>
+    この件の原則を判例の候補にする
+  </label>
+  <label class="esc-label-note-label" for="esc-precedent-principle">原則 (候補にするとき必須, {{ esc.precedent_principle_max }} 字まで)</label>
+  <input type="text" id="esc-precedent-principle" name="_esc_precedent_principle"
+         class="esc-label-note" maxlength="{{ esc.precedent_principle_max }}"
+         value="{{ esc.precedent_principle }}">
+  <label class="esc-label-note-label" for="esc-existing-precedent-id">すでに判例があったのに聞かれた場合の判例 ID (任意, 例: PRC-0001)</label>
+  <input type="text" id="esc-existing-precedent-id" name="_esc_existing_precedent_id"
+         class="esc-label-note" maxlength="40" value="{{ esc.existing_precedent_id }}">
 </fieldset>

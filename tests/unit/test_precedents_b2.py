@@ -1,4 +1,4 @@
-"""裁量の判例 B2 — B-6 (判断材料の PUT の ``precedents_hash``)。
+"""裁量の判例 B2 — B-6 (判断材料の PUT の ``precedents_hash``) と B-3 の画面側。
 
 thread: spirrow-magickit ``T-human-work-labels-and-discretion-precedents``。
 正本: Bohr 設計 v1 (msg-2312) B-6、B2 の指示 (msg-2554)。go は Einstein msg-2555。
@@ -6,8 +6,11 @@ thread: spirrow-magickit ``T-human-work-labels-and-discretion-precedents``。
 
 from __future__ import annotations
 
+from unittest.mock import patch
+
 import pytest
 
+from magickit.mcp.tools import chatroom as chatroom_tools
 from magickit.web import escalation_labels as el
 from tests.unit.test_escalation_labels import (
     PROJECT,
@@ -113,3 +116,102 @@ async def test_heads_table_gains_the_column_on_an_old_database(tmp_path):
     )
     head = await store.get_head(project=PROJECT, thread_id=THREAD, head_msg_id="msg-1")
     assert head["precedents_hash"] == HASH
+
+
+# ===========================================================================
+# B-3 の画面側 (ラベル欄の判例の印と判例 ID)
+# ===========================================================================
+
+
+def _human_task_msgs():
+    return [m("msg-1", "Bohr", "x\n\nNEXT: Einstein"), esc("msg-2")]
+
+
+async def _label(isolated_label_store):
+    return await isolated_label_store().history(
+        project=PROJECT, thread_id=THREAD, target_msg_id="msg-2", anchor_msg_id=None
+    )
+
+
+@pytest.mark.asyncio
+async def test_label_records_propose_mark_and_principle(isolated_material_store, isolated_label_store):
+    await put_material(isolated_material_store, "msg-2")
+    r = await decision_post(fake_adapter(_human_task_msgs()), {
+        "_esc_label": el.LABEL_SHOULD_NOT_ASK, "_esc_target": "msg-2",
+        "_esc_cause": el.CAUSE_READONLY_CHECK,
+        "_esc_propose_precedent": "1",
+        "_esc_precedent_principle": "読み取りだけの確認は自分で実行する",
+    })
+    assert r.status_code == 303, r.text
+    [row] = await _label(isolated_label_store)
+    assert row["propose_precedent"] is True
+    assert row["precedent_principle"] == "読み取りだけの確認は自分で実行する"
+    assert row["existing_precedent_id"] is None
+    # 印はラベルに記録するだけ: 判例の候補の行は作らない。
+    from magickit.web import precedents as pw
+
+    assert await pw._get_store().list_rows() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "form",
+    [
+        {"_esc_propose_precedent": "1"},  # 印だけで原則が無い
+        {"_esc_precedent_principle": "あ" * (el.PRECEDENT_PRINCIPLE_MAX + 1)},
+    ],
+)
+async def test_label_precedent_fields_validation(isolated_material_store, isolated_label_store, form):
+    await put_material(isolated_material_store, "msg-2")
+    submitted = el.label_input_from_form(
+        el.LABEL_SHOULD_ASK, [], "", "msg-2", None, None, None,
+        form.get("_esc_propose_precedent"), form.get("_esc_precedent_principle"), None,
+    )
+    assert el._precedent_fields_error(submitted) == el.ERR_PRECEDENT_PRINCIPLE
+    with patch.object(chatroom_tools, "_adapter", return_value=fake_adapter(_human_task_msgs())):
+        r = await _request(
+            "POST", f"/dashboard/decisions/{PROJECT}/{THREAD}/label",
+            data={"_esc_label": el.LABEL_SHOULD_ASK, "_esc_target": "msg-2", **form},
+        )
+    assert r.status_code == 400
+    assert await _label(isolated_label_store) == []
+
+
+@pytest.mark.asyncio
+async def test_label_existing_precedent_id_must_exist(
+    isolated_material_store, isolated_label_store, isolated_precedent_stores
+):
+    from magickit.core import discretion_precedents as dp
+
+    precedents, _usages = isolated_precedent_stores
+    content, _ = dp.validate_content(
+        kind=dp.KIND_NO_ASK, narrows=dp.NARROWS_RULE_2, principle="原則。",
+        applies_when=["a"], does_not_apply_when=["b"], projects=[PROJECT],
+    )
+    row = await precedents.append(
+        precedent_id=None, expected_rev=None, status=dp.STATUS_CANDIDATE,
+        content=content, fields={}, max_active=30,
+    )
+    await put_material(isolated_material_store, "msg-2")
+    base = {"_esc_label": el.LABEL_SHOULD_ASK, "_esc_target": "msg-2"}
+    url = f"/dashboard/decisions/{PROJECT}/{THREAD}/label"
+    with patch.object(chatroom_tools, "_adapter", return_value=fake_adapter(_human_task_msgs())):
+        bad = await _request("POST", url, data={**base, "_esc_existing_precedent_id": "PRC-9999"})
+        assert bad.status_code == 400
+        assert await _label(isolated_label_store) == []
+        ok = await _request(
+            "POST", url, data={**base, "_esc_existing_precedent_id": row["precedent_id"]}
+        )
+        assert ok.status_code == 303, ok.text
+    [stored] = await _label(isolated_label_store)
+    assert stored["existing_precedent_id"] == row["precedent_id"]
+
+
+@pytest.mark.asyncio
+async def test_label_form_shows_precedent_fields(isolated_material_store, isolated_label_store):
+    await put_material(isolated_material_store, "msg-2")
+    with patch.object(chatroom_tools, "_adapter", return_value=fake_adapter(_human_task_msgs())):
+        r = await _request("GET", f"/dashboard/decisions/{PROJECT}/{THREAD}/label?msg=msg-2")
+    assert r.status_code == 200, r.text
+    assert 'name="_esc_propose_precedent"' in r.text
+    assert 'name="_esc_existing_precedent_id"' in r.text

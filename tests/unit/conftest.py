@@ -217,6 +217,27 @@ def isolated_label_store(monkeypatch):
             pass
 
 
+@pytest.fixture(autouse=True)
+def isolated_precedent_stores(monkeypatch, tmp_path):
+    """Redirect the discretion-precedent and precedent-usage stores to a temp file.
+
+    T-human-work-labels-and-discretion-precedents B2: the label-stats page now
+    reads both (B-7), so an unpatched test would read the repo's ``data/``.
+    Tests that want their own store still monkeypatch over this one.
+    """
+    from magickit.core.discretion_precedents import DiscretionPrecedentStore
+    from magickit.core.precedent_usages import PrecedentUsageStore
+    from magickit.web import precedent_usages as usages_module
+    from magickit.web import precedents as precedents_module
+
+    db_path = str(tmp_path / "precedents-isolated.db")
+    precedents = DiscretionPrecedentStore(db_path=db_path)
+    usages = PrecedentUsageStore(db_path=db_path)
+    monkeypatch.setattr(precedents_module, "_get_store", lambda: precedents)
+    monkeypatch.setattr(usages_module, "_get_store", lambda: usages)
+    return precedents, usages
+
+
 #: The production ``decision_next.schedule_for_material`` captured at import
 #: time (same reason as ``_REAL_GET_MATERIAL_STORE``). Tests of the scheduler
 #: itself call this.
