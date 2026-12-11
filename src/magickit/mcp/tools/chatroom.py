@@ -703,8 +703,12 @@ def _ledger_carve_out_applies(author: str, thread: dict[str, Any]) -> bool:
     )
 
 
-#: The ``close_sanction.kind`` values Conclair stores (``None`` on the wire is
-#: recorded as ``unspecified``).
+#: The ``close_sanction.kind`` values Conclair stores. Conclair records a
+#: sanction only for a close whose author is not the owner, and then ``None``
+#: on the wire is recorded as ``unspecified``; an owner's close and a post
+#: that does not close carry no sanction, which replay-check returns as
+#: ``close_sanction_kind: null`` (spirrow-conclair ``api/messages.py`` at
+#: ``5cc7534``).
 SANCTION_UNSPECIFIED = "unspecified"
 SANCTION_HUMAN_OVERRIDE = "human_override"
 SANCTION_NAYSAYER_APPROVED = "naysayer_approved"
@@ -743,15 +747,26 @@ async def _close_authority(
     current owner and tags (Einstein msg-2293: a changed owner refuses the
     former owner's replay). Returns an error envelope, or ``None`` to allow.
 
-    The table is Bohr msg-2292 §1; each row runs the same predicates the first
-    post ran for that kind (pinned per row by
+    ``kind`` and ``owner_override`` are the values Conclair's replay-check
+    returns, which are the values it *recorded*, not the ones Magickit sent:
+    Conclair stores ``owner_override`` as ``bool(sent) and author != owner``
+    (spirrow-conclair ``api/messages.py`` lines 247 and 363 at ``5cc7534``,
+    older than the idempotency work). So a human closing a thread they own,
+    sent with ``owner_override=True`` and no sanction, comes back as
+    ``owner_override=False`` with kind ``None``.
+
+    The table is Bohr msg-2292 §1 as amended by msg-2326 §2 and msg-2541 §2;
+    each row runs the same predicates the first post ran for that kind (pinned
+    per row by
     tests/unit/test_close_authority.py::test_each_kind_allows_and_refuses):
 
     ================================  =========================================
     stored close                      permission checked now
     ================================  =========================================
-    ``owner_override=False``,         ``author`` is the current owner
-    kind unspecified / None
+    ``owner_override=False``,         ``author`` is the current owner, or
+    kind ``None`` / unspecified       ``_author_is_human(author)``
+    ``owner_override=True``,          ``_author_is_human(author)``, or
+    kind unspecified                  ``_ledger_carve_out_applies``
     ``human_override``,               ``author`` is the human
     ``naysayer_approved``
     ``pr_gate_ledger``                ``_ledger_carve_out_applies``
@@ -760,9 +775,20 @@ async def _close_authority(
     anything else                     refused, ``ReplayAuthorityUnprovable``
     ================================  =========================================
 
-    "Anything else" includes ``owner_override=True`` with kind unspecified,
-    an unknown or non-string kind, a non-bool ``owner_override`` and a thread
-    that could not be read: fail-closed (pinned by
+    The two unspecified rows are the closes the first post makes without a
+    sanction: a human closing their own thread or an ownerless one (first
+    post: ``owner_override = is_human``), and a ledger close whose GitHub
+    evidence was short (first post: the ledger carve-out). Each row checks
+    the predicate that first post checked, so a replay is never allowed more
+    than the first post was. A non-human former owner is still refused once
+    the owner changes (Einstein msg-2293). Every close the first post can
+    store passes on Conclair's recorded values, pinned by
+    tests/unit/test_close_authority.py::test_it_agrees_with_the_close_policies_on_every_allowed_close.
+
+    "Anything else" includes ``owner_override=True`` with kind ``None``, a
+    claimed kind with ``owner_override=False``, an unknown or non-string
+    kind, a non-bool ``owner_override`` and a thread that could not be read:
+    fail-closed (pinned by
     tests/unit/test_close_authority.py::test_unprovable_stored_closes_are_refused).
 
     A post that does not close the thread has no close authority to check;
@@ -786,12 +812,21 @@ async def _close_authority(
                 f"a close without owner_override records kind {kind!r}.",
                 author=author, kind=kind,
             )
-        if not isinstance(owner, str) or owner != author:
-            return _authority_refused(
-                f"{author!r} is not the thread's owner ({owner!r}).",
-                author=author, owner=owner, kind=kind,
-            )
-        return None
+        if (isinstance(owner, str) and owner == author) or _author_is_human(author):
+            return None
+        return _authority_refused(
+            f"{author!r} is not the thread's owner ({owner!r}) and not the human.",
+            author=author, owner=owner, kind=kind,
+        )
+
+    if kind == SANCTION_UNSPECIFIED:
+        if _author_is_human(author) or _ledger_carve_out_applies(author, thread):
+            return None
+        return _authority_refused(
+            "a close with no recorded sanction is the human's, or a PR-gate "
+            f"ledger close; {author!r} is neither here.",
+            author=author, owner=owner, kind=kind,
+        )
 
     if kind in (SANCTION_HUMAN_OVERRIDE, SANCTION_NAYSAYER_APPROVED):
         if not _author_is_human(author):
