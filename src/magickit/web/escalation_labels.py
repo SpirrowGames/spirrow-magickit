@@ -1351,12 +1351,16 @@ async def _write_label(
         return LabelOutcome(ok=False, error=ERR_NOTE_TOO_LONG)
     if submitted.fix_ref and not FIX_REF_RE.fullmatch(submitted.fix_ref):
         return LabelOutcome(ok=False, error=ERR_FIX_REF_INVALID)
-    precedent_error = _precedent_fields_error(submitted)
-    if precedent_error is not None:
-        return LabelOutcome(ok=False, error=precedent_error)
     if submitted.label == LABEL_NONE:
         return LabelOutcome(ok=True)
+    # B-3 の欄は、それを保存するラベル (``cleared`` / ``none`` 以外) のときだけ
+    # 検査する。``cleared`` は欄を捨てて書き、``none`` は何も書かない ∴ 残った
+    # 欄で取り消し・no-op を止めない (PR #176 gate round 1)。Pinned by
+    # tests/unit/test_precedents_b2.py::test_clear_and_noop_ignore_leftover_precedent_fields.
     if submitted.label != LABEL_CLEARED:
+        precedent_error = _precedent_fields_error(submitted)
+        if precedent_error is not None:
+            return LabelOutcome(ok=False, error=precedent_error)
         existing_error = await _existing_precedent_error(submitted.existing_precedent_id)
         if existing_error is not None:
             return LabelOutcome(ok=False, error=existing_error)

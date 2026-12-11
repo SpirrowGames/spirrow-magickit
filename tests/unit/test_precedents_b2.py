@@ -215,3 +215,50 @@ async def test_label_form_shows_precedent_fields(isolated_material_store, isolat
     assert r.status_code == 200, r.text
     assert 'name="_esc_propose_precedent"' in r.text
     assert 'name="_esc_existing_precedent_id"' in r.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "leftover",
+    [
+        {"_esc_propose_precedent": "1"},  # 印だけで原則が無い
+        {"_esc_precedent_principle": "あ" * (el.PRECEDENT_PRINCIPLE_MAX + 1)},
+        {"_esc_existing_precedent_id": "PRC-9999"},  # 表に無い ID
+    ],
+)
+async def test_clear_and_noop_ignore_leftover_precedent_fields(
+    isolated_material_store, isolated_label_store, leftover
+):
+    """取り消し・no-op は B-3 の欄を保存しない ∴ 残った不正な欄で止めない (PR #176 gate round 1)。"""
+    await put_material(isolated_material_store, "msg-2")
+    url = f"/dashboard/decisions/{PROJECT}/{THREAD}/label"
+    with patch.object(chatroom_tools, "_adapter", return_value=fake_adapter(_human_task_msgs())):
+        first = await _request(
+            "POST", url, data={"_esc_label": el.LABEL_SHOULD_ASK, "_esc_target": "msg-2"}
+        )
+        assert first.status_code == 303, first.text
+        # no-op (``none``) に不正な欄が残っていても成功し、何も書かない。
+        noop = await _request(
+            "POST", url, data={"_esc_label": el.LABEL_NONE, "_esc_target": "msg-2", **leftover}
+        )
+        assert noop.status_code == 303, noop.text
+        assert len(await _label(isolated_label_store)) == 1
+        # 取り消し (``cleared``) も通り、欄は捨てて書く。
+        cleared = await _request(
+            "POST", url, data={"_esc_label": el.LABEL_CLEARED, "_esc_target": "msg-2", **leftover}
+        )
+        assert cleared.status_code == 303, cleared.text
+    rows = await _label(isolated_label_store)
+    assert len(rows) == 2
+    last = rows[-1]
+    assert last["label"] == el.LABEL_CLEARED
+    assert not last["propose_precedent"]
+    assert last["precedent_principle"] is None
+    assert last["existing_precedent_id"] is None
+    # 保存するラベルでは同じ欄を引き続き拒否する。
+    with patch.object(chatroom_tools, "_adapter", return_value=fake_adapter(_human_task_msgs())):
+        bad = await _request(
+            "POST", url, data={"_esc_label": el.LABEL_SHOULD_ASK, "_esc_target": "msg-2", **leftover}
+        )
+    assert bad.status_code == 400
+    assert len(await _label(isolated_label_store)) == 2
