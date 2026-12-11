@@ -92,13 +92,21 @@ def _lines(text: str) -> list[str]:
 def diff_against_previous_version(
     row: dict[str, Any], history: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
-    """current の行と、一つ前の版 (version - 1) の最後の行との差分。
+    """current の行と、比較の基準にした行との差分。
 
-    前の版が無い (version 1) なら空。差分は項目ごとに ``{field, before, after}``。
-    ``projects`` は version を増やさない (設計 v2 B-1/B-2 改) ので、同じ版の
-    中での projects の変更は、その版の最初の行と比べて出す。
+    差分は項目ごとに ``{field, before, after}``。基準は次の順に決める:
 
-    Pinned by ``tests/unit/test_precedents_view.py::test_diff_against_previous_version``.
+    1. 一つ前の版 (version - 1) があれば、その最後の行。``projects`` を含む
+       すべての項目をこの行と比べる (同じ版の中での projects の変更も、
+       前の版との差分の中に出る)。
+    2. 前の版が無く (version 1)、同じ版に current より前の行があれば、その版の
+       最初の行。``projects`` は version を増やさない (設計 v2 B-1/B-2 改) ので、
+       version 1 のままの projects の変更はここで出る。
+    3. どちらも無ければ空。
+
+    Pinned by ``tests/unit/test_precedents_view.py::test_diff_against_previous_version``
+    (1 と 3) and
+    ``tests/unit/test_precedents_view.py::test_diff_version_one_projects_change`` (2).
     """
     same = [h for h in history if h["precedent_id"] == row["precedent_id"]]
     prev = [h for h in same if h["version"] == row["version"] - 1]

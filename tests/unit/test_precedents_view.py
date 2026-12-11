@@ -320,3 +320,17 @@ async def test_diff_against_previous_version(store):
     diff = pv.diff_against_previous_version(widened, await store.list_rows(history=True))
     fields = {d["field"] for d in diff}
     assert "projects" in fields and "principle" in fields
+
+
+async def test_diff_version_one_projects_change(store):
+    row = await _candidate(store)
+    widened = await store.append(
+        precedent_id=row["precedent_id"], expected_rev=1, status=dp.STATUS_CANDIDATE,
+        content=_content(projects=["spirrow-mindwire", "x"]),
+        fields={}, max_active=dp.DEFAULT_MAX_ACTIVE,
+    )
+    assert widened["version"] == 1
+    diff = pv.diff_against_previous_version(widened, await store.list_rows(history=True))
+    assert diff == [
+        {"field": "projects", "before": row["projects"], "after": widened["projects"]}
+    ]
