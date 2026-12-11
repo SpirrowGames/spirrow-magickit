@@ -25,13 +25,18 @@ deploy / backup の対象を増やさない)。並行制御コードは持たな
 
 from __future__ import annotations
 
+import asyncio
 import json
+import sqlite3
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 import aiosqlite
 
+from magickit.core.decision_materials import sqlite_read_uri
 from magickit.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -137,11 +142,40 @@ class EscalationLabelStore:
     """
 
     def __init__(self, db_path: str) -> None:
+        """Touches nothing on disk: ``mkdir`` and DDL live in :meth:`ensure_schema`
+        (T-decision-material-readonly-tool §5)."""
         self.db_path = db_path
-        Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+        self._schema_ready = False
 
-    async def _create_tables(self, conn: aiosqlite.Connection) -> None:
-        await conn.execute("""
+    @asynccontextmanager
+    async def _connect(self, *, create: bool = False) -> AsyncIterator[aiosqlite.Connection]:
+        """Every connection this store opens. Reads (``create=False``) open
+        with ``mode=rw`` and run SELECT only
+        (``tests/unit/test_decision_material_read.py::test_label_page_store_reads_make_no_logical_writes``);
+        tests wrap this to install a ``set_authorizer`` hook."""
+        if create:
+            conn_cm = aiosqlite.connect(self.db_path)
+        else:
+            conn_cm = aiosqlite.connect(sqlite_read_uri(self.db_path), uri=True)
+        async with conn_cm as conn:
+            yield conn
+
+    def ensure_schema(self) -> None:
+        """Directory, DB file and current schema. The only DDL of this store.
+
+        Called once at startup; :meth:`append` (the write path) also makes
+        sure it has run once per instance. Idempotent.
+        """
+        Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(self.db_path)
+        try:
+            self._create_tables(conn)
+        finally:
+            conn.close()
+        self._schema_ready = True
+
+    def _create_tables(self, conn: sqlite3.Connection) -> None:
+        conn.execute("""
             CREATE TABLE IF NOT EXISTS escalation_labels (
                 id                 INTEGER PRIMARY KEY AUTOINCREMENT,
                 project            TEXT NOT NULL,
@@ -161,18 +195,18 @@ class EscalationLabelStore:
                 labeled_at         TEXT NOT NULL
             )
         """)
-        cursor = await conn.execute("PRAGMA table_info(escalation_labels)")
-        columns = {row[1] for row in await cursor.fetchall()}
+        cursor = conn.execute("PRAGMA table_info(escalation_labels)")
+        columns = {row[1] for row in cursor.fetchall()}
         for name, sql_type in _LATE_COLUMNS:
             if name not in columns:
-                await conn.execute(
+                conn.execute(
                     f"ALTER TABLE escalation_labels ADD COLUMN {name} {sql_type}"
                 )
-        await conn.execute(
+        conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_escalation_labels_target "
             "ON escalation_labels (project, thread_id, target_msg_id, id)"
         )
-        await conn.commit()
+        conn.commit()
 
     async def append(self, row: dict[str, Any]) -> dict[str, Any]:
         """1 行を追記し、保存した行 (``id`` / ``labeled_at`` 付き) を返す。
@@ -196,9 +230,10 @@ class EscalationLabelStore:
         )
         params = tuple(values.get(name) for name in _INSERT_COLUMNS)
         placeholders = ", ".join("?" for _ in _INSERT_COLUMNS)
-        async with aiosqlite.connect(self.db_path) as conn:
+        if not self._schema_ready:
+            await asyncio.to_thread(self.ensure_schema)
+        async with self._connect(create=True) as conn:
             conn.row_factory = aiosqlite.Row
-            await self._create_tables(conn)
             cursor = await conn.execute(
                 f"INSERT INTO escalation_labels ({', '.join(_INSERT_COLUMNS)}) "
                 f"VALUES ({placeholders})",
@@ -234,9 +269,8 @@ class EscalationLabelStore:
         違えば別のイベント (設計 v2 Obj-1-1)。
         """
         anchor = anchor_msg_id or target_msg_id
-        async with aiosqlite.connect(self.db_path) as conn:
+        async with self._connect() as conn:
             conn.row_factory = aiosqlite.Row
-            await self._create_tables(conn)
             cursor = await conn.execute(
                 f"SELECT {_SELECT} FROM escalation_labels "
                 "WHERE project = ? AND thread_id = ? AND target_msg_id = ? "
@@ -250,8 +284,7 @@ class EscalationLabelStore:
         self, *, project: str, thread_id: str
     ) -> tuple[str, str] | None:
         """そのスレッドで最後にラベル行が書かれた ``(target, anchor)``。無ければ ``None``。"""
-        async with aiosqlite.connect(self.db_path) as conn:
-            await self._create_tables(conn)
+        async with self._connect() as conn:
             cursor = await conn.execute(
                 f"SELECT target_msg_id, {_EVENT_ANCHOR_SQL} FROM escalation_labels "
                 "WHERE project = ? AND thread_id = ? ORDER BY id DESC LIMIT 1",
@@ -298,9 +331,8 @@ class EscalationLabelStore:
         if where:
             sql += " WHERE " + " AND ".join(where)
         sql += " ORDER BY id ASC"
-        async with aiosqlite.connect(self.db_path) as conn:
+        async with self._connect() as conn:
             conn.row_factory = aiosqlite.Row
-            await self._create_tables(conn)
             cursor = await conn.execute(sql, tuple(params))
             rows = await cursor.fetchall()
         return [_row_to_dict(r) for r in rows]

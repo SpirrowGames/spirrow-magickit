@@ -24,10 +24,14 @@ spec: ``spec/slices/S5-decision-materials.md``.
 
 from __future__ import annotations
 
+import asyncio
 import json
+import sqlite3
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import aiosqlite
 
@@ -91,6 +95,48 @@ def canonical_rules_json(rules: list[dict[str, str]]) -> str:
     )
 
 
+#: 欄の種類 (:func:`derive_rule_choices` の ``kind``)。
+RULES_CATALOG = "catalog"
+RULES_LEGACY = "legacy"
+
+#: 条文一覧が無いときの互換の欄 (``rule_1``〜``rule_5``)。増やさない・変えない
+#: (T-decision-label-form-missing-article-6 rev.3 §A-4)。判断ページ
+#: (:mod:`magickit.web.escalation_labels`) と読み取りツール
+#: (:mod:`magickit.core.decision_material_read`) が同じ値を使うよう、ここに置く。
+LEGACY_RULE_TAGS: tuple[tuple[str, str], ...] = (
+    ("rule_1", "第 1 条"),
+    ("rule_2", "第 2 条"),
+    ("rule_3", "第 3 条"),
+    ("rule_4", "第 4 条"),
+    ("rule_5", "第 5 条"),
+)
+
+
+class RuleChoices(NamedTuple):
+    """:func:`derive_rule_choices` の結果。"""
+
+    kind: str
+    rules: list[dict[str, str]] | None
+    ids: tuple[str, ...]
+
+
+def derive_rule_choices(rules: list[dict[str, str]] | None) -> RuleChoices:
+    """条文一覧 (または ``None``) → 当たる条の欄。I/O をしない純粋関数。
+
+    T-decision-material-readonly-tool §3: ``_rule_catalog_for`` の store の
+    引き当てと切り離した導出の半分。判断ページ (``_rule_catalog_for``) と
+    読み取りツールの両方がこれを呼ぶ。
+
+    - 一覧がある (空でない) → ``catalog``、id は一覧の順。
+    - ``None`` / 空 → ``legacy``、id は :data:`LEGACY_RULE_TAGS`。
+
+    Pinned by ``tests/unit/test_decision_material_read.py::test_derive_rule_choices``.
+    """
+    if not rules:
+        return RuleChoices(RULES_LEGACY, None, tuple(v for v, _ in LEGACY_RULE_TAGS))
+    return RuleChoices(RULES_CATALOG, rules, tuple(str(r["id"]) for r in rules))
+
+
 def _bool_or_none(value: Any) -> bool | None:
     """SQLite INTEGER 0/1/NULL → ``False`` / ``True`` / ``None``."""
     return None if value is None else bool(value)
@@ -139,6 +185,30 @@ def _head_values(
     }
 
 
+def sqlite_read_uri(db_path: str) -> str:
+    """``file:`` URI that opens an existing DB and never creates one (``mode=rw``).
+
+    Shared by the stores' read connections (T-decision-material-readonly-tool
+    §4: "a read path never creates a missing DB file").
+    """
+    return Path(db_path).resolve().as_uri() + "?mode=rw"
+
+
+#: Tables and columns the read paths select (``get_material`` /
+#: ``get_rule_catalog``). :meth:`DecisionMaterialStore.schema_missing` checks
+#: them; a missing one is ``schema_unsupported`` for the read tool.
+_READ_SCHEMA: dict[str, frozenset[str]] = {
+    "decision_materials": frozenset({
+        "project", "thread_id", "head_msg_id", "signature", "stop_reason",
+        "parked_lane", "operator_task", "protocol_violation", "jev_json",
+        "rules_hash", "spawn_blocked_json", "question", "options_json",
+        "recommendation", "recommendation_reason", "unknowns_json",
+        "stored_at", "rules_commit", "rules_verified",
+    }),
+    "tierc_rule_catalogs": frozenset({"rules_hash", "rules_json", "first_seen_at"}),
+}
+
+
 class DecisionMaterialStore:
     """判断材料の SQLite storage (UPSERT).
 
@@ -149,17 +219,78 @@ class DecisionMaterialStore:
     """
 
     def __init__(self, db_path: str) -> None:
-        """Initialize the store.
+        """Initialize the store. Touches nothing on disk.
+
+        T-decision-material-readonly-tool §4: the ``mkdir`` that used to run
+        here moved into :meth:`ensure_schema`, which startup calls once
+        (``main.py`` lifespan / ``mcp_server.create_mcp_server``).
 
         Args:
             db_path: Path to the SQLite database file. Shared with StateManager.
         """
         self.db_path = db_path
-        # Ensure directory exists (mirroring StateManager.initialize)
-        db_dir = Path(self.db_path).parent
-        db_dir.mkdir(parents=True, exist_ok=True)
+        self._schema_ready = False
 
-    async def _create_tables(self, conn: aiosqlite.Connection) -> None:
+    @asynccontextmanager
+    async def _connect(self, *, create: bool = False) -> AsyncIterator[aiosqlite.Connection]:
+        """Every connection this store opens goes through here.
+
+        ``create=False`` (every read) opens the file with ``mode=rw``: a
+        missing DB file is an error, never created
+        (``tests/unit/test_decision_material_read.py::test_missing_db_file_is_read_failed_and_not_created``).
+        ``create=True`` is for the write path only. Tests wrap this method to
+        install a ``set_authorizer`` hook on every connection.
+        """
+        if create:
+            conn_cm = aiosqlite.connect(self.db_path)
+        else:
+            conn_cm = aiosqlite.connect(sqlite_read_uri(self.db_path), uri=True)
+        async with conn_cm as conn:
+            yield conn
+
+    def ensure_schema(self) -> None:
+        """Create the directory, the DB file and the current schema.
+
+        The only place this store runs DDL. Called once at startup
+        (T-decision-material-readonly-tool §4); the write path
+        (:meth:`put_material`) also makes sure it has run once per instance.
+        Idempotent: a second run changes nothing
+        (``tests/unit/test_decision_material_read.py::test_ensure_schema_brings_old_db_current_and_is_idempotent``).
+        Synchronous (stdlib ``sqlite3``) so the MCP process, which has no
+        async startup hook, can call it while building the server.
+        """
+        Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(self.db_path)
+        try:
+            self._create_tables(conn)
+        finally:
+            conn.close()
+        self._schema_ready = True
+
+    async def _ensure_schema_for_write(self) -> None:
+        if not self._schema_ready:
+            await asyncio.to_thread(self.ensure_schema)
+
+    async def schema_missing(self) -> bool:
+        """Whether a table or column the read paths select is missing.
+
+        A ``SELECT <every column> ... LIMIT 0`` per table: SQLite resolves the
+        names and reads no row. No PRAGMA, never repairs. Any error other
+        than a missing table / column propagates to the caller.
+        """
+        async with self._connect() as conn:
+            for table, columns in _READ_SCHEMA.items():
+                try:
+                    await conn.execute(
+                        f"SELECT {', '.join(sorted(columns))} FROM {table} LIMIT 0"
+                    )
+                except sqlite3.OperationalError as e:
+                    if str(e).startswith(("no such table", "no such column")):
+                        return True
+                    raise
+        return False
+
+    def _create_tables(self, conn: sqlite3.Connection) -> None:
         """Create the decision_materials table if missing.
 
         Idempotent -- ``CREATE TABLE IF NOT EXISTS`` + a ``UNIQUE`` constraint
@@ -183,7 +314,7 @@ class DecisionMaterialStore:
         ``None``, and the board treats ``None`` as "判断" -- which is what
         every card showed before the classification was sent at all.
         """
-        await conn.execute("""
+        conn.execute("""
             CREATE TABLE IF NOT EXISTS decision_materials (
                 project        TEXT NOT NULL,
                 thread_id      TEXT NOT NULL,
@@ -209,18 +340,18 @@ class DecisionMaterialStore:
         # were created without stop_reason. PRAGMA rather than catching the
         # duplicate-column error: a swallowed OperationalError here would
         # also swallow a genuinely broken table.
-        cursor = await conn.execute("PRAGMA table_info(decision_materials)")
-        columns = {row[1] for row in await cursor.fetchall()}
+        cursor = conn.execute("PRAGMA table_info(decision_materials)")
+        columns = {row[1] for row in cursor.fetchall()}
         for name, sql_type in _LATE_COLUMNS:
             if name not in columns:
-                await conn.execute(
+                conn.execute(
                     f"ALTER TABLE decision_materials ADD COLUMN {name} {sql_type}"
                 )
         # Tier-C の条文一覧 (T-decision-label-form-missing-article-6 rev.3)。
         # rules_hash ごとに 1 行、書き換えない。旧版の一覧も残す: 判断材料の
         # hash に一致する一覧だけを表示に使うので、最新 1 件では過去の材料
         # の条文を再現できない (msg-2061 (c))。
-        await conn.execute("""
+        conn.execute("""
             CREATE TABLE IF NOT EXISTS tierc_rule_catalogs (
                 rules_hash    TEXT PRIMARY KEY,
                 rules_json    TEXT NOT NULL,
@@ -234,7 +365,7 @@ class DecisionMaterialStore:
         # 根拠をここに残す。行は head ごとに 1 つ。同じ head への再 PUT は
         # 値を最新で上書きし、値が変わったら ``revision`` を +1 して
         # ``changed=1`` にする (Obj-1-3: 初回の欠けた値で確定させない)。
-        await conn.execute("""
+        conn.execute("""
             CREATE TABLE IF NOT EXISTS decision_material_heads (
                 project            TEXT NOT NULL,
                 thread_id          TEXT NOT NULL,
@@ -255,7 +386,7 @@ class DecisionMaterialStore:
         """)
         # No index on (project, thread_id) beyond UNIQUE -- SQLite creates an
         # implicit index for UNIQUE, and that is the only lookup pattern.
-        await conn.commit()
+        conn.commit()
 
     async def put_material(
         self,
@@ -317,8 +448,8 @@ class DecisionMaterialStore:
             json.dumps(spawn_blocked) if spawn_blocked is not None else None
         )
 
-        async with aiosqlite.connect(self.db_path) as conn:
-            await self._create_tables(conn)
+        await self._ensure_schema_for_write()
+        async with self._connect(create=True) as conn:
             # Was there a prior row? Used to report `replaced` truthfully.
             cursor = await conn.execute(
                 "SELECT 1 FROM decision_materials WHERE project = ? AND thread_id = ?",
@@ -478,9 +609,8 @@ class DecisionMaterialStore:
         return await self._select_heads("1 = 1", ())
 
     async def _select_heads(self, where: str, params: tuple[Any, ...]) -> list[dict[str, Any]]:
-        async with aiosqlite.connect(self.db_path) as conn:
+        async with self._connect() as conn:
             conn.row_factory = aiosqlite.Row
-            await self._create_tables(conn)
             cursor = await conn.execute(
                 "SELECT project, thread_id, head_msg_id, "
                 f"{', '.join(HEAD_TRACKED_COLUMNS)}, first_seen_at, last_put_at, "
@@ -507,9 +637,8 @@ class DecisionMaterialStore:
         turns that into a 404 (spec §1.2), and the judgement page renderer
         turns it into **J-absent** (spec §3).
         """
-        async with aiosqlite.connect(self.db_path) as conn:
+        async with self._connect() as conn:
             conn.row_factory = aiosqlite.Row
-            await self._create_tables(conn)
             cursor = await conn.execute(
                 """
                 SELECT project, thread_id, head_msg_id, signature, stop_reason,
@@ -564,8 +693,7 @@ class DecisionMaterialStore:
 
         他の hash への切り替えはしない (msg-2061 Obj-1-2)。
         """
-        async with aiosqlite.connect(self.db_path) as conn:
-            await self._create_tables(conn)
+        async with self._connect() as conn:
             cursor = await conn.execute(
                 "SELECT rules_json FROM tierc_rule_catalogs WHERE rules_hash = ?",
                 (rules_hash,),
@@ -593,9 +721,8 @@ class DecisionMaterialStore:
         deliberately not decoded here -- the board shows the question, and
         parsing JSON for every row to throw it away is work for nothing.
         """
-        async with aiosqlite.connect(self.db_path) as conn:
+        async with self._connect() as conn:
             conn.row_factory = aiosqlite.Row
-            await self._create_tables(conn)
             cursor = await conn.execute(
                 """
                 SELECT project, thread_id, head_msg_id, signature, stop_reason,
@@ -616,7 +743,13 @@ class DecisionMaterialStore:
 
 __all__ = [
     "HEAD_TRACKED_COLUMNS",
+    "LEGACY_RULE_TAGS",
+    "RULES_CATALOG",
+    "RULES_LEGACY",
     "DecisionMaterialStore",
     "RuleCatalogConflict",
+    "RuleChoices",
     "canonical_rules_json",
+    "derive_rule_choices",
+    "sqlite_read_uri",
 ]

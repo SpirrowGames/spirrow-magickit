@@ -11,6 +11,7 @@ import os
 from fastmcp import FastMCP
 
 from magickit.config import get_settings
+from magickit.core.escalation_labels import EscalationLabelStore
 from magickit.identity_claim import tools as identity_claim_tools
 
 # Import tool modules (will be registered via decorators)
@@ -18,6 +19,7 @@ from magickit.mcp.tools import (
     agent_session,
     chatroom,
     chatroom_relay,
+    decision_material,
     deploy,
     document,
     document_maintenance,
@@ -205,6 +207,12 @@ rather than calling individual services separately.""",
     # Tier-C rules (T-tierc-rules-served-by-magickit rev.2): read-only git
     # plumbing on the spirrow-docs checkout. Both instances, like host.
     tierc_rules.register_tools(mcp, settings)
+
+    # T-decision-material-readonly-tool: the decision-material and label
+    # stores' schema is created here, once, at startup; their read paths run
+    # SELECT only. The read tool is on both instances (it writes nothing).
+    decision_material.register_tools(mcp, settings)
+    EscalationLabelStore(db_path=settings.db_path).ensure_schema()
 
     # ADR-2026-10-09-23 unit 4 (Magickit side). INV-0: registers nothing
     # unless settings.executor_pool_enabled is true.

@@ -20,8 +20,10 @@ from magickit.api.websocket import router as ws_router, broadcast_to_project
 from magickit.auth.jwt import JWTHandler
 from magickit.auth.middleware import AuthMiddleware
 from magickit.config import get_settings
+from magickit.core.decision_materials import DecisionMaterialStore
 from magickit.core.digest_producer import DigestProducer, sweep_forever
 from magickit.core.gpu_gate import GpuGateBounds, GpuIdleGate
+from magickit.core.escalation_labels import EscalationLabelStore
 from magickit.core.event_publisher import EventPublisher
 from magickit.core.lock_manager import LockManager
 from magickit.core.migrations import MigrationManager
@@ -100,6 +102,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # Initialize state manager
     state_manager = StateManager(db_path=settings.db_path)
     await state_manager.initialize()
+
+    # T-decision-material-readonly-tool §4/§5: the decision-material and
+    # label stores create their schema here, once; their read paths run
+    # SELECT only and never create the DB file.
+    DecisionMaterialStore(db_path=settings.db_path).ensure_schema()
+    EscalationLabelStore(db_path=settings.db_path).ensure_schema()
 
     # Run migrations
     logger.info("Running database migrations...")

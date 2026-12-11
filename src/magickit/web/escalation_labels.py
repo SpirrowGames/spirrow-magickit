@@ -115,6 +115,10 @@ from fastapi import APIRouter, Form, Query, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse
 
 from magickit.config import get_settings
+from magickit.core.decision_materials import LEGACY_RULE_TAGS as _LEGACY_RULE_TAGS
+from magickit.core.decision_materials import RULES_CATALOG as _RULES_CATALOG
+from magickit.core.decision_materials import RULES_LEGACY as _RULES_LEGACY
+from magickit.core.decision_materials import derive_rule_choices
 from magickit.core.escalation_labels import EscalationLabelStore
 from magickit.mcp.tools import chatroom as chatroom_tools
 from magickit.utils.logging import get_logger
@@ -188,13 +192,9 @@ TAGS_SHOULD_NOT_ASK: tuple[tuple[str, str], ...] = (
 #: 条文一覧を取得できないとき (材料が無い / hash が無い / その hash の一覧が
 #: 届いていない) に、それまで選べた ``rule_1``〜``rule_5`` を選べなくしない
 #: ためだけに残す。
-LEGACY_RULE_TAGS: tuple[tuple[str, str], ...] = (
-    ("rule_1", "第 1 条"),
-    ("rule_2", "第 2 条"),
-    ("rule_3", "第 3 条"),
-    ("rule_4", "第 4 条"),
-    ("rule_5", "第 5 条"),
-)
+#: 定義は :data:`magickit.core.decision_materials.LEGACY_RULE_TAGS` (読み取り
+#: ツールと共有するため core に移した、T-decision-material-readonly-tool §3)。
+LEGACY_RULE_TAGS = _LEGACY_RULE_TAGS
 _TAGS_SHOULD_NOT_ASK_SET: frozenset[str] = frozenset(v for v, _ in TAGS_SHOULD_NOT_ASK)
 
 #: A-2: 「何があれば人が要らなかったか」の閉じた値 (設計 v1 A-2/A-3、msg-2312)。
@@ -221,8 +221,8 @@ CAUSES: tuple[tuple[str, str], ...] = (
 CAUSE_VALUES: frozenset[str] = frozenset(v for v, _ in CAUSES)
 
 #: 欄の種類 (:func:`_rule_catalog_for` の 1 つ目の値)。
-RULES_CATALOG = "catalog"
-RULES_LEGACY = "legacy"
+RULES_CATALOG = _RULES_CATALOG
+RULES_LEGACY = _RULES_LEGACY
 
 #: legacy の欄に添える 1 行 (msg-2065 Obj-3-1)。材料が無い / hash が無い /
 #: hash はあるが一覧が届いていない、のどれにも当てはまる文。
@@ -906,19 +906,23 @@ async def _rule_catalog_for(
       一致する一覧が無い / store が読めない)。現在の版を推測して当てはめない。
     """
     rules_hash = material.get("rules_hash") if isinstance(material, dict) else None
-    if not isinstance(rules_hash, str) or not rules_hash:
-        return RULES_LEGACY, None
-    try:
-        rules = await decisions_module._get_material_store().get_rule_catalog(rules_hash)
-    except Exception as e:  # noqa: BLE001 - 読めなければ legacy (欄は出す)
-        logger.warning(
-            "escalation label: rule catalog read raised",
-            rules_hash=rules_hash, error=str(e),
-        )
-        return RULES_LEGACY, None
-    if not rules:
-        return RULES_LEGACY, None
-    return RULES_CATALOG, rules
+    rules: list[dict[str, str]] | None = None
+    if isinstance(rules_hash, str) and rules_hash:
+        # store の引き当て (SELECT だけ)。導出は純粋関数 derive_rule_choices
+        # に任せ、読み取りツールと同じ関数を通す (T-decision-material-
+        # readonly-tool §3)。
+        try:
+            rules = await decisions_module._get_material_store().get_rule_catalog(
+                rules_hash
+            )
+        except Exception as e:  # noqa: BLE001 - 読めなければ legacy (欄は出す)
+            logger.warning(
+                "escalation label: rule catalog read raised",
+                rules_hash=rules_hash, error=str(e),
+            )
+            rules = None
+    choices = derive_rule_choices(rules)
+    return choices.kind, choices.rules
 
 
 #: 照合が ``mismatch`` のときに見出しの代わりに出す警告 (msg-2476 Obj-1-3)。

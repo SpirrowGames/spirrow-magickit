@@ -186,6 +186,8 @@ async def test_jev_column_is_added_to_a_pre_existing_table(tmp_path):
         await conn.commit()
 
     store = DecisionMaterialStore(db_path=db)
+    # Startup migrates (T-decision-material-readonly-tool §4); reads do not.
+    store.ensure_schema()
     old = await store.get_material(project="p", thread_id="T-old")
     assert old is not None and old["jev"] is None  # NULL never hits json.loads
 

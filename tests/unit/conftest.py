@@ -147,6 +147,8 @@ def isolated_material_store(monkeypatch) -> Callable[[], DecisionMaterialStore]:
     fd, db_path = tempfile.mkstemp(suffix=".db")
     os.close(fd)
     store = DecisionMaterialStore(db_path=db_path)
+    # Startup does this in production (T-decision-material-readonly-tool §4).
+    store.ensure_schema()
 
     monkeypatch.setattr(decisions_module, "_get_material_store", lambda: store)
 
@@ -206,6 +208,7 @@ def isolated_label_store(monkeypatch):
     fd, db_path = tempfile.mkstemp(suffix=".db")
     os.close(fd)
     store = EscalationLabelStore(db_path=db_path)
+    store.ensure_schema()
     monkeypatch.setattr(labels_module, "_get_label_store", lambda: store)
 
     yield lambda: store
