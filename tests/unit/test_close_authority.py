@@ -9,7 +9,9 @@ it into the replay path -- so this file is what pins its contract:
   that kind names, judged against the thread as it is *now*;
 - anything it cannot place is refused (fail-closed);
 - it agrees with ``_enforce_close_policies`` on every close the golden matrix
-  lets through, except the one row the table refuses on purpose.
+  lets through, read through the values Conclair *records* for that close
+  (PR-C, Bohr msg-2541 §2: Conclair stores ``owner_override`` as
+  ``sent and author != owner``, and a sanction only when author != owner).
 """
 
 from __future__ import annotations
@@ -67,7 +69,8 @@ ROWS: list[tuple[str, str, dict[str, Any], Any, bool, str | None]] = [
     ("owner-close/owner", FERMI, _thread(), "unspecified", False, None),
     ("owner-close/owner-none-kind", FERMI, _thread(), None, False, None),
     ("owner-close/other", "Heisenberg", _thread(), "unspecified", False, REFUSED),
-    ("owner-close/human-not-owner", "human", _thread(), "unspecified", False, REFUSED),
+    ("owner-close/human-not-owner", "human", _thread(), "unspecified", False, None),
+    ("owner-close/human-none-kind", "human", _thread(), None, False, None),
     ("owner-close/no-owner", FERMI, _thread(None), "unspecified", False, REFUSED),
     # human_override / naysayer_approved: the human only.
     ("human_override/human", "human", _thread(), "human_override", True, None),
@@ -75,6 +78,15 @@ ROWS: list[tuple[str, str, dict[str, Any], Any, bool, str | None]] = [
     ("naysayer_approved/human", "human", _thread(), "naysayer_approved", True, None),
     ("naysayer_approved/agent", FERMI, _thread(), "naysayer_approved", True, REFUSED),
     # pr_gate_ledger: non-human, non-owner, driver-opened ledger thread.
+    # owner_override=True, no sanction (msg-2326 §2): the human, or the ledger
+    # carve-out's caller.
+    ("unclaimed/human", "human", _thread(), "unspecified", True, None),
+    ("unclaimed/human-no-owner", "human", _thread(None), "unspecified", True, None),
+    ("unclaimed/ledger", "Heisenberg", _thread(ledger=True), "unspecified", True, None),
+    ("unclaimed/agent", "Heisenberg", _thread(), "unspecified", True, REFUSED),
+    ("unclaimed/owner", FERMI, _thread(), "unspecified", True, REFUSED),
+    ("unclaimed/ledger-owner", "orchestrator", _thread(ledger=True), "unspecified", True,
+     REFUSED),
     ("ledger/agent", "Heisenberg", _thread(ledger=True), "pr_gate_ledger", True, None),
     ("ledger/human", "human", _thread(ledger=True), "pr_gate_ledger", True, REFUSED),
     ("ledger/owner", "orchestrator", _thread(ledger=True), "pr_gate_ledger", True, REFUSED),
@@ -136,8 +148,7 @@ async def test_the_current_owner_decides_not_the_one_at_first_post() -> None:
     ("thread", "kind", "owner_override"),
     [
         (None, "unspecified", False),                       # thread unreadable
-        (_thread(), "unspecified", True),                   # override, no claim
-        (_thread(), None, True),
+        (_thread(), None, True),                            # override, no kind
         (_thread(), "mystery_kind", True),                  # unknown kind
         (_thread(), 7, True),                               # not a string
         (_thread(), "human_override", None),                # override missing
@@ -167,20 +178,41 @@ async def test_settled_with_no_owner_is_unprovable_for_a_configured_closer() -> 
     assert _outcome(result) == UNPROVABLE
 
 
+def _conclair_records(
+    author: str, thread: dict[str, Any], owner_override: bool, sanction: dict[str, Any] | None
+) -> tuple[bool, str | None] | None:
+    """What Conclair stores for a close Magickit sent, as replay-check returns it.
+
+    Mirrors spirrow-conclair ``api/messages.py`` at ``5cc7534``:
+    ``owner_override`` is recorded only when it took effect (``author !=
+    owner``, line 247), and a sanction only for a close whose author is not
+    the owner (``unspecified`` when none was sent, line 374). ``None`` means
+    Conclair refuses the close (not the owner and no override), so nothing is
+    stored and there is nothing to replay.
+    """
+    owner = thread.get("owner")
+    not_owner = author != owner
+    if not_owner and not owner_override:
+        return None
+    recorded_override = owner_override and not_owner
+    if not not_owner:
+        return recorded_override, None
+    kind = chatroom_tools.SANCTION_UNSPECIFIED if sanction is None else sanction["kind"]
+    return recorded_override, kind
+
+
 async def test_it_agrees_with_the_close_policies_on_every_allowed_close() -> None:
     """Walk the golden matrix. Wherever ``_enforce_close_policies`` lets a
-    close through *with a claim*, ``_close_authority`` given that stored claim
-    and the same thread allows the same author; so a replay of any close the
-    first post permitted passes its permission check.
+    close through, ``_close_authority`` given the values Conclair records for
+    that close, and the same thread, allows the same author; so a replay of
+    any close the first post permitted passes its permission check
+    (Einstein msg-2327: the whole table, on the values Conclair returns).
 
-    Two rows are excluded and pinned separately below:
-
-    - ``owner_override=False``: the first post leaves the owner check to
-      Conclair, so only author == owner is a close that was ever stored.
-    - ``owner_override=True`` with no claim: the table (msg-2292 §1) refuses
-      it, and the first post produces it in two places -- see the next test.
+    No row is excluded: the only skipped rows are the ones Conclair itself
+    refuses (a non-owner with no override), which store nothing.
     """
     checked = 0
+    unclaimed = 0
     for mode, author, kind in golden.GROUPS:
         if kind == "unreadable":
             continue
@@ -188,41 +220,87 @@ async def test_it_agrees_with_the_close_policies_on_every_allowed_close() -> Non
             result = row["result"]
             if result["action"] != "proceed":
                 continue
-            gated, history, _reasons, _head = row["case"]
+            gated, _history, _reasons, _head = row["case"]
             thread = golden._thread(kind, author, gated)
-            sanction = result["close_sanction"]
-            stored_kind = None if sanction is None else sanction["kind"]
-            if result["owner_override"] is False:
-                if thread.get("owner") != author:
-                    continue
-            elif stored_kind is None:
+            recorded = _conclair_records(
+                author, thread, result["owner_override"], result["close_sanction"]
+            )
+            if recorded is None:
                 continue
+            stored_override, stored_kind = recorded
+            if stored_kind in (None, chatroom_tools.SANCTION_UNSPECIFIED):
+                unclaimed += 1
             with patch.object(chatroom_tools, "_settings", golden._settings(mode)):
                 verdict = await _authority(
                     author=author, thread=thread, kind=stored_kind,
-                    owner_override=result["owner_override"], settings_mode=mode,
+                    owner_override=stored_override, settings_mode=mode,
                 )
             assert verdict is None, (mode, author, kind, row["case"], verdict)
             checked += 1
     assert checked > 0
+    assert unclaimed > 0
 
 
-async def test_the_unclaimed_overrides_the_first_post_produces_are_refused() -> None:
-    """Recorded for PR-C, not decided here. The first post sets
-    ``owner_override=True`` with no ``close_sanction`` in two cases the matrix
-    reaches: the human closing a thread they own (or one with no owner), and
-    a ledger close whose GitHub evidence is short. The table refuses a stored
-    close like that as unprovable, so its replay is refused too (fail-closed,
-    not a widening). This test pins that the case exists and how it ends."""
-    seen_human = False
+async def test_the_human_replay_passes_even_after_the_owner_changes() -> None:
+    """msg-2328 / msg-2541: a human closing a thread they own is recorded by
+    Conclair as ``owner_override=False`` with no sanction. Its replay passes
+    against the current owner, and still passes once the owner has changed.
+    The first post produces exactly this close (the golden matrix reaches
+    it)."""
+    seen = False
     for mode in ("gate_on", "gate_off"):
         for row in await golden.observe_group(mode, "human", "self"):
             result = row["result"]
             if result["action"] == "proceed" and result["close_sanction"] is None:
                 assert result["owner_override"] is True
-                seen_human = True
-    assert seen_human
-    refused = await _authority(
-        author="human", thread=_thread("human"), kind="unspecified", owner_override=True
+                seen = True
+    assert seen
+    for owner in ("human", FERMI, "Bohr"):
+        assert await _authority(
+            author="human", thread=_thread(owner), kind=None, owner_override=False
+        ) is None, owner
+    # The ownerless thread: recorded as override with ``unspecified``.
+    assert await _authority(
+        author="human", thread=_thread(None), kind="unspecified", owner_override=True
+    ) is None
+
+
+async def test_a_non_human_former_owner_is_refused_after_the_owner_changes() -> None:
+    """msg-2541 §3 / Einstein msg-2293: the human predicate does not cover an
+    agent, so the agent's own close replays only while it still owns."""
+    assert await _authority(
+        author=FERMI, thread=_thread(FERMI), kind=None, owner_override=False
+    ) is None
+    moved = await _authority(
+        author=FERMI, thread=_thread("Bohr"), kind=None, owner_override=False
     )
-    assert _outcome(refused) == UNPROVABLE
+    assert _outcome(moved) == REFUSED
+
+
+async def test_an_unclaimed_ledger_close_replays_when_the_carve_out_applies() -> None:
+    """A ledger close whose GitHub evidence was short is stored with override
+    and ``unspecified``. Its replay passes for the carve-out's caller, and is
+    refused once the thread no longer qualifies; the evidence is a state
+    proof and is not asked for again."""
+    assert await _authority(
+        author="Heisenberg", thread=_thread(ledger=True), kind="unspecified",
+        owner_override=True,
+    ) is None
+    gone = await _authority(
+        author="Heisenberg", thread=_thread(), kind="unspecified", owner_override=True
+    )
+    assert _outcome(gone) == REFUSED
+
+
+async def test_an_unclaimed_close_by_anyone_else_is_refused() -> None:
+    """msg-2326 §2: neither the human nor the ledger carve-out's caller."""
+    for author, thread in (
+        ("Heisenberg", _thread()),
+        (FERMI, _thread()),
+        ("orchestrator", _thread(ledger=True)),
+        (CLOSER, _thread()),
+    ):
+        result = await _authority(
+            author=author, thread=thread, kind="unspecified", owner_override=True
+        )
+        assert _outcome(result) == REFUSED, (author, result)
