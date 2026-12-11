@@ -2771,6 +2771,212 @@ async def _audit_thread_owners(adapter: ChatroomAdapter, project: str) -> dict[s
     }
 
 
+# --- idempotent posts (T-unit4-turn-request-idempotency PR-C) ----------
+#
+# Design: Bohr msg-2290 §3, msg-2292 §1-§2, msg-2294 §2, msg-2326 §2,
+# msg-2541 §2; Einstein's go on each; human ruling msg-2224 A (permission
+# checks run on every replay, state checks only are skipped). Conclair owns
+# the key: it stores the msg, the key row and both hashes in one transaction
+# (spirrow-conclair PR #41, ``5cc7534``). Magickit never hashes; it sends the
+# caller's request as ``idempotency_request`` and asks the read-only
+# replay-check whether that request was already written.
+#
+# Every success answered from a stored post -- the replay-check before the
+# state gates, the one after a state gate refused, the one after the post
+# route's 409, and a post the route itself answered with ``replayed: true``
+# -- passes ``_authorize_replay`` first. Pinned by
+# tests/unit/test_chatroom_idempotency.py::test_every_stored_answer_runs_the_authority_check.
+
+IDEMPOTENCY_KEY_REUSED = "IdempotencyKeyReused"
+REPLAY_CHECK_UNEXPECTED = "ReplayCheckUnexpectedResponse"
+
+
+def _idempotency_request(
+    *,
+    msg_type: str,
+    author: str,
+    content: str,
+    reply_to: str,
+    references_threads: list[str] | None,
+    related_tasks: list[str] | None,
+    closes_thread_norm: str | None,
+    tags: list[str] | None,
+    commit_ref: str,
+    embodiment: str,
+    role: str,
+    naysayer_override_reason: str,
+    owner_override_reason: str,
+    next_participant: str,
+    disposition: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """The request a key stands for: ``chatroom_post_message``'s arguments.
+
+    Everything but ``project`` / ``thread_id`` (the path) and
+    ``idempotency_key`` itself; never ``timestamp`` or
+    ``settled_head_msg_id`` (msg-2292 §2, msg-2326 §3), which Conclair refuses
+    with 422 ``IdempotencyRequestMismatch``. The values are the caller's,
+    before any gate rewrites the content or the disposition, so a retry of the
+    same call hashes the same whatever the state was.
+
+    Two values are the ones forwarded on the wire, not the raw strings:
+    ``closes_thread`` and ``next_participant``. Conclair's first-write check
+    compares them for equality with the stored post (spirrow-conclair
+    ``services/idempotency.py`` ``FIXED_FIELDS`` at ``5cc7534``), and Magickit
+    forwards ``""`` as ``None`` for both. The mapping is a pure function of
+    the arguments, so the hash is still stable across retries. Pinned by
+    tests/unit/test_chatroom_idempotency.py::test_the_request_is_the_callers_arguments.
+    """
+    return {
+        "msg_type": msg_type,
+        "author": author,
+        "content": content,
+        "reply_to": reply_to,
+        "references_threads": references_threads,
+        "related_tasks": related_tasks,
+        "closes_thread": closes_thread_norm,
+        "tags": tags,
+        "commit_ref": commit_ref,
+        "embodiment": embodiment,
+        "role": role,
+        "naysayer_override_reason": naysayer_override_reason,
+        "owner_override_reason": owner_override_reason,
+        "next_participant": next_participant or None,
+        "disposition": disposition,
+    }
+
+
+class _StoredPost(NamedTuple):
+    """One replay-check answer: exactly one of the three is set."""
+
+    match: dict[str, Any] | None
+    envelope: dict[str, Any] | None
+    absent: bool
+
+
+async def _look_up_stored_post(
+    adapter: ChatroomAdapter,
+    *,
+    project: str,
+    thread_id: str,
+    key: str,
+    request: dict[str, Any],
+) -> _StoredPost:
+    """Call Conclair's replay-check and sort the answer.
+
+    Conclair's own envelopes (409 ``IdempotencyKeyReused``, 404, 422) come
+    back unchanged; an answer that is neither ``match`` nor ``absent`` is an
+    error, never a guess (fail-closed). Pinned by
+    tests/unit/test_chatroom_idempotency.py::test_a_conclair_error_from_replay_check_is_returned
+    and ::test_an_unexpected_replay_check_answer_is_an_error.
+    """
+    answer = await adapter.replay_check(
+        project=project, thread_id=thread_id,
+        idempotency_key=key, idempotency_request=request,
+    )
+    if "error_type" in answer:
+        return _StoredPost(None, answer, False)
+    if answer.get("absent") is True:
+        return _StoredPost(None, None, True)
+    match = answer.get("match")
+    if isinstance(match, dict) and isinstance(match.get("msg_id"), str):
+        return _StoredPost(match, None, False)
+    return _StoredPost(
+        None,
+        _gate_error(
+            REPLAY_CHECK_UNEXPECTED,
+            "Conclair's replay-check answered with neither a match nor absent.",
+            idempotency_key=key,
+        ),
+        False,
+    )
+
+
+async def _authorize_replay(
+    adapter: ChatroomAdapter,
+    *,
+    project: str,
+    thread_id: str,
+    author: str,
+    match: dict[str, Any],
+) -> dict[str, Any] | None:
+    """The permission check every answer from a stored post runs (msg-2292 §1).
+
+    The always-run gates (role, embodiment, next_participant, disposition)
+    have already passed for this call. What is left is the stored close's
+    authority, judged against the thread as read *now* by
+    ``_close_authority``. A stored post that does not close needs nothing
+    more. The stored author must be this call's author: the request hash
+    already says so, and a disagreement is refused rather than trusted.
+    Returns an error envelope, or ``None`` to allow. Pinned by
+    tests/unit/test_chatroom_idempotency.py::test_a_replay_without_the_authority_is_refused.
+    """
+    if match.get("author") != author:
+        return _unprovable(
+            "the stored post's author is not this caller.",
+            author=author, stored_author=match.get("author"),
+        )
+    if "closes_thread" not in match:
+        return _unprovable("the stored post does not say whether it closed.", author=author)
+    if match["closes_thread"] is None:
+        return None
+    view = await adapter.get_thread(project=project, thread_id=thread_id, mode="summary")
+    thread = None if "error_type" in view else view.get("thread")
+    return await _close_authority(
+        author=author,
+        thread=thread,
+        kind=match.get("close_sanction_kind"),
+        owner_override=match.get("owner_override"),
+    )
+
+
+def _replay_response(thread_id: str, match: dict[str, Any]) -> dict[str, Any]:
+    """The answer to a call that was already written: its msg-id, no write.
+
+    replay-check returns no content, so ``msg`` carries the stored post's id
+    and the values the check returned, not the full stored message.
+    """
+    return {
+        "msg": {
+            "msg_id": match["msg_id"],
+            "thread_id": thread_id,
+            "author": match.get("author"),
+            "closes_thread": match.get("closes_thread"),
+        },
+        "thread_status_changed_to": None,
+        "replayed": True,
+    }
+
+
+async def _answer_from_stored_post(
+    adapter: ChatroomAdapter,
+    *,
+    project: str,
+    thread_id: str,
+    author: str,
+    key: str,
+    request: dict[str, Any],
+    otherwise: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Answer from the stored post if there is one; else ``otherwise``.
+
+    ``match`` -> ``_authorize_replay``, then the stored msg-id (no post is
+    made). A Conclair error (409 included) is returned as is. ``absent``
+    returns ``otherwise``: ``None`` before the state gates (go on and post),
+    the gate's refusal after it refused, the 409 after the post route's.
+    """
+    stored = await _look_up_stored_post(
+        adapter, project=project, thread_id=thread_id, key=key, request=request
+    )
+    if stored.envelope is not None:
+        return stored.envelope
+    if stored.match is None:
+        return otherwise
+    refusal = await _authorize_replay(
+        adapter, project=project, thread_id=thread_id, author=author, match=stored.match
+    )
+    return refusal if refusal is not None else _replay_response(thread_id, stored.match)
+
+
 def configure(settings: Settings) -> None:
     """Bind the settings every gate helper in this module reads.
 
@@ -2925,6 +3131,7 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
         owner_override_reason: str = "",
         next_participant: str = "",
         disposition: dict[str, Any] | None = None,
+        idempotency_key: str = "",
     ) -> dict[str, Any]:
         """Post a message to an existing thread.
 
@@ -3020,9 +3227,24 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
         done adds ``{"status": "unverified", "sent", "reason"}``. Neither
         turns the post into an error.
 
+        idempotency_key (T-unit4-turn-request-idempotency): optional. Empty ->
+        exactly the post it always was. Supplied -> the first post with this
+        key in this thread is written; a retry of the same call gets that
+        post's msg-id back with ``replayed: true`` and nothing is written,
+        even after the post closed the thread. The role, embodiment,
+        next_participant and disposition gates run on every retry, and so
+        does the close permission of the stored post (the current owner, the
+        human, or the carve-out it used); only the state checks (fresh
+        APPROVE, reason required, ledger evidence, settled head) are not made
+        again. The same key with different arguments is refused with
+        ``IdempotencyKeyReused``. A replayed answer's ``msg`` carries
+        ``msg_id``, ``thread_id``, ``author`` and ``closes_thread`` only,
+        unless Conclair answered the post itself.
+
         Returns:
             On success: {"msg": {...}, "thread_status_changed_to":
-            null|"awaiting_reply"|"active"|"resolved"}.
+            null|"awaiting_reply"|"active"|"resolved"}, plus
+            ``"replayed": true`` when the call was answered from a stored post.
             On failure (embodiment missing, role not allowed, not allowed to
             close, naysayer gate, next_participant unknown / unavailable,
             disposition invalid / human not allowed / unavailable,
@@ -3083,8 +3305,34 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
         if disposition_decision.error is not None:
             return disposition_decision.error
 
+        # Keyed post (msg-2294 §2): the gates above always run; from here a
+        # stored post with this key and request answers the call instead of
+        # the state gates, after its close permission is checked again.
+        key = idempotency_key or None
+        idem_request = (
+            None
+            if key is None
+            else _idempotency_request(
+                msg_type=msg_type, author=author, content=content, reply_to=reply_to,
+                references_threads=references_threads, related_tasks=related_tasks,
+                closes_thread_norm=closes.closes_thread_norm, tags=tags,
+                commit_ref=commit_ref, embodiment=embodiment, role=role,
+                naysayer_override_reason=naysayer_override_reason,
+                owner_override_reason=owner_override_reason,
+                next_participant=next_participant, disposition=disposition,
+            )
+        )
+
         adapter = _adapter()
         try:
+            if key is not None and idem_request is not None:
+                answered = await _answer_from_stored_post(
+                    adapter, project=project, thread_id=thread_id, author=author,
+                    key=key, request=idem_request, otherwise=None,
+                )
+                if answered is not None:
+                    return answered
+
             # A decide that closes the thread is a close path; apply the same
             # naysayer gate + owner-override policies as chatroom_close_thread
             # so it can't be a bypass.
@@ -3102,7 +3350,15 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
                     owner_override_reason=owner_override_reason,
                 )
                 if policy["action"] == "block":
-                    return policy["envelope"]
+                    if key is None or idem_request is None:
+                        return policy["envelope"]
+                    # msg-2213 C-3: before refusing, look again -- the first
+                    # post may have committed (and closed the thread) since
+                    # the look above.
+                    return await _answer_from_stored_post(
+                        adapter, project=project, thread_id=thread_id, author=author,
+                        key=key, request=idem_request, otherwise=policy["envelope"],
+                    )
                 content = policy["content"]
                 owner_override = policy["owner_override"]
                 owner_override_reason_out = policy["owner_override_reason"]
@@ -3139,7 +3395,40 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
                 next_participant=next_participant or None,
                 disposition=fallback.wire,
                 authenticated_principal=current_principal(),
+                idempotency_key=key,
+                idempotency_request=idem_request,
             )
+            if key is not None and idem_request is not None:
+                if result.get("error_type") == IDEMPOTENCY_KEY_REUSED:
+                    # msg-2294 §2 step 4: a first post that committed in
+                    # between may differ in body (another note, another
+                    # fallback) while the request is the same.
+                    answered = await _answer_from_stored_post(
+                        adapter, project=project, thread_id=thread_id, author=author,
+                        key=key, request=idem_request, otherwise=result,
+                    )
+                    return answered if answered is not None else result
+                if result.get("replayed") is True:
+                    # Conclair answered from the stored post itself; its
+                    # permission is checked like every other stored answer.
+                    stored = await _look_up_stored_post(
+                        adapter, project=project, thread_id=thread_id,
+                        key=key, request=idem_request,
+                    )
+                    if stored.envelope is not None:
+                        return stored.envelope
+                    if stored.match is None:
+                        return _gate_error(
+                            REPLAY_CHECK_UNEXPECTED,
+                            "Conclair replayed the post but its replay-check "
+                            "finds no stored post for the key.",
+                            idempotency_key=key,
+                        )
+                    refusal = await _authorize_replay(
+                        adapter, project=project, thread_id=thread_id,
+                        author=author, match=stored.match,
+                    )
+                    return refusal if refusal is not None else result
             if "error_type" in result or fallback.wire is None:
                 return result
             if fallback.report is not None:

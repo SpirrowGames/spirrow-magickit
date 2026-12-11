@@ -227,6 +227,8 @@ class ChatroomAdapter(BaseAdapter):
         next_participant: str | None = None,
         disposition: dict[str, Any] | None = None,
         authenticated_principal: str | None = None,
+        idempotency_key: str | None = None,
+        idempotency_request: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {
             "type": type,
@@ -270,10 +272,42 @@ class ChatroomAdapter(BaseAdapter):
         # predates the field ignores it).
         if disposition is not None:
             body["disposition"] = disposition
+        # T-unit4-turn-request-idempotency PR-C. Sent only with a key, so an
+        # un-keyed post is byte-identical to what it was (pinned by
+        # tests/unit/test_chatroom_idempotency.py::test_unkeyed_post_sends_no_idempotency_fields).
+        if idempotency_key is not None:
+            body["idempotency_key"] = idempotency_key
+            if idempotency_request is not None:
+                body["idempotency_request"] = idempotency_request
         return await self._write_json(
             f"/v1/projects/{project}/threads/{thread_id}/messages",
             body,
             authenticated_principal,
+        )
+
+    async def replay_check(
+        self,
+        *,
+        project: str,
+        thread_id: str,
+        idempotency_key: str,
+        idempotency_request: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Ask Conclair whether a post with this key and request was written.
+
+        Read-only on Conclair's side (spirrow-conclair ``replay_check`` at
+        ``5cc7534``): ``{"match": {msg_id, author, closes_thread,
+        owner_override, close_sanction_kind}}``, ``{"absent": true}``, or an
+        error envelope (409 ``IdempotencyKeyReused``, 404, 422). It carries no
+        principal, so it goes over the TCP API like every other read.
+        """
+        return await self._request_json(
+            "POST",
+            f"/v1/projects/{project}/threads/{thread_id}/messages/replay-check",
+            json={
+                "idempotency_key": idempotency_key,
+                "idempotency_request": idempotency_request,
+            },
         )
 
     async def close_thread(
