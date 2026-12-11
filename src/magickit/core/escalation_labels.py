@@ -73,6 +73,9 @@ _COLUMNS = (
     "basis_declared",
     # A-4 (設計 v1 msg-2312): この件を受け持つ根本対応 ``<project>/<thread_id>``。
     "fix_ref",
+    # B-6 (設計 v1 msg-2312): 判断材料の PUT で届いた有効な判例の集合の hash
+    # のスナップショット。rules_hash と同じ引き継ぎ方。
+    "precedents_hash",
 )
 #: 後から足した列 (guarded ADD COLUMN、``decision_materials`` と同じ作法)。
 #: 名前は literal なので f-string の ALTER は安全。既存の行は NULL で読まれる:
@@ -99,6 +102,8 @@ _LATE_COLUMNS = (
     ("basis_declared", "INTEGER"),
     # A-4 の根本対応への参照 (任意)。NULL = 記録なし。
     ("fix_ref", "TEXT"),
+    # B-6 の判例の集合の hash。NULL = 材料に無かった (送信側が送る前の行を含む)。
+    ("precedents_hash", "TEXT"),
 )
 #: ラベルのイベントの key。``anchor_msg_id`` が NULL の行 (この列より前の行) は
 #: anchor = target として読む (設計 v3 Obj-2-1: 明示的な ``NEXT: human`` の

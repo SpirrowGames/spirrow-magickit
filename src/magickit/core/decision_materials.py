@@ -54,6 +54,15 @@ _LATE_COLUMNS = (
     # magickit は判定しない (T-decision-page-warns-unspawnable-next-participant
     # msg-2076 D1 v0.3)。届かなければ NULL = 「確認できなかった」。
     ("spawn_blocked_json", "TEXT"),
+    # 有効な判例の集合の hash ``pv1:<64 hex>`` (T-human-work-labels-and-
+    # discretion-precedents B-6、設計 v1 msg-2312)。mindwire が送るまで NULL。
+    # 形だけを HTTP 層で確かめ、magickit は値を解釈しない。
+    ("precedents_hash", "TEXT"),
+)
+
+#: ``decision_material_heads`` に後から足した列 (同じ guarded ADD COLUMN)。
+_HEAD_LATE_COLUMNS = (
+    ("precedents_hash", "TEXT"),
 )
 
 
@@ -97,6 +106,7 @@ HEAD_TRACKED_COLUMNS = (
     "jev_rule",
     "jev_model_version",
     "rules_hash",
+    "precedents_hash",
 )
 
 
@@ -107,6 +117,7 @@ def _head_values(
     protocol_violation: bool | None,
     jev: dict[str, Any] | None,
     rules_hash: str | None,
+    precedents_hash: str | None = None,
 ) -> dict[str, Any]:
     """PUT の値 → heads 行の値。Jev は ``should_ask_human`` / ``rule`` /
     ``model_version`` を型が合うときだけ取る (ラベルのスナップショットと同じ読み方)。
@@ -128,6 +139,7 @@ def _head_values(
         "jev_rule": jev_rule,
         "jev_model_version": jev_model_version,
         "rules_hash": rules_hash,
+        "precedents_hash": precedents_hash,
     }
 
 
@@ -188,6 +200,7 @@ class DecisionMaterialStore:
                 jev_json       TEXT,
                 rules_hash     TEXT,
                 spawn_blocked_json TEXT,
+                precedents_hash TEXT,
                 question       TEXT,
                 options_json   TEXT,
                 recommendation TEXT,
@@ -238,6 +251,7 @@ class DecisionMaterialStore:
                 jev_rule           TEXT,
                 jev_model_version  TEXT,
                 rules_hash         TEXT,
+                precedents_hash    TEXT,
                 first_seen_at      TEXT NOT NULL,
                 last_put_at        TEXT NOT NULL,
                 revision           INTEGER NOT NULL DEFAULT 1,
@@ -245,6 +259,13 @@ class DecisionMaterialStore:
                 PRIMARY KEY (project, thread_id, head_msg_id)
             )
         """)
+        cursor = await conn.execute("PRAGMA table_info(decision_material_heads)")
+        head_columns = {row[1] for row in await cursor.fetchall()}
+        for name, sql_type in _HEAD_LATE_COLUMNS:
+            if name not in head_columns:
+                await conn.execute(
+                    f"ALTER TABLE decision_material_heads ADD COLUMN {name} {sql_type}"
+                )
         # No index on (project, thread_id) beyond UNIQUE -- SQLite creates an
         # implicit index for UNIQUE, and that is the only lookup pattern.
         await conn.commit()
@@ -265,6 +286,7 @@ class DecisionMaterialStore:
         rules_hash: str | None = None,
         rules: list[dict[str, str]] | None = None,
         spawn_blocked: dict[str, str] | None = None,
+        precedents_hash: str | None = None,
         options: list[dict[str, Any]] | None,
         recommendation: str | None,
         recommendation_reason: str | None,
@@ -344,6 +366,7 @@ class DecisionMaterialStore:
                     protocol_violation=protocol_violation,
                     jev=jev,
                     rules_hash=rules_hash,
+                    precedents_hash=precedents_hash,
                 ),
                 now=stored_at,
             )
@@ -353,10 +376,10 @@ class DecisionMaterialStore:
                 INSERT OR REPLACE INTO decision_materials (
                     project, thread_id, head_msg_id, signature, stop_reason,
                     parked_lane, operator_task, protocol_violation, jev_json,
-                    rules_hash, spawn_blocked_json, question, options_json,
-                    recommendation, recommendation_reason, unknowns_json,
-                    stored_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    rules_hash, spawn_blocked_json, precedents_hash, question,
+                    options_json, recommendation, recommendation_reason,
+                    unknowns_json, stored_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     project,
@@ -370,6 +393,7 @@ class DecisionMaterialStore:
                     jev_json,
                     rules_hash,
                     spawn_blocked_json,
+                    precedents_hash,
                     question,
                     options_json,
                     recommendation,
@@ -502,9 +526,9 @@ class DecisionMaterialStore:
                 """
                 SELECT project, thread_id, head_msg_id, signature, stop_reason,
                        parked_lane, operator_task, protocol_violation, jev_json,
-                       rules_hash, spawn_blocked_json, question, options_json,
-                       recommendation, recommendation_reason, unknowns_json,
-                       stored_at
+                       rules_hash, spawn_blocked_json, precedents_hash, question,
+                       options_json, recommendation, recommendation_reason,
+                       unknowns_json, stored_at
                 FROM decision_materials
                 WHERE project = ? AND thread_id = ?
                 """,
@@ -528,6 +552,7 @@ class DecisionMaterialStore:
             # must not reach json.loads -- it would raise TypeError.
             "jev": json.loads(row["jev_json"]) if row["jev_json"] else None,
             "rules_hash": row["rules_hash"],
+            "precedents_hash": row["precedents_hash"],
             "spawn_blocked": (
                 json.loads(row["spawn_blocked_json"])
                 if row["spawn_blocked_json"]

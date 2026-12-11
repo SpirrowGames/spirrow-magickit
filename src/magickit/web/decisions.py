@@ -107,6 +107,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 
 from magickit.config import get_settings
 from magickit.core.decision_materials import DecisionMaterialStore, RuleCatalogConflict
+from magickit.core.discretion_precedents import PRECEDENTS_HASH_RE
 from magickit.core.identity_normalize import normalize_identity_key
 from magickit.core.parked_index import ParkedIndexStore
 from magickit.mcp.tools import chatroom as chatroom_tools
@@ -2244,6 +2245,20 @@ async def put_decision_material(
             "spawn_blocked must be an object of string to string when present",
         )
 
+    # 有効な判例の集合の hash (T-human-work-labels-and-discretion-precedents
+    # B-6、設計 v1 msg-2312)。任意。来たら形 ``^pv1:[0-9a-f]{64}$`` だけを
+    # 確かめ、違えば 400 で判断材料も書かない。値は解釈しない。Pinned by
+    # tests/unit/test_precedents_b2.py::test_put_precedents_hash_shape_is_checked.
+    precedents_hash = body.get("precedents_hash")
+    if precedents_hash is not None and (
+        not isinstance(precedents_hash, str)
+        or not PRECEDENTS_HASH_RE.fullmatch(precedents_hash)
+    ):
+        return _bad_request(
+            "InvalidMaterialPayload",
+            "precedents_hash must match ^pv1:[0-9a-f]{64}$ when present",
+        )
+
     store = _get_material_store()
     try:
         result = await store.put_material(
@@ -2259,6 +2274,7 @@ async def put_decision_material(
             rules_hash=rules_hash,
             rules=rules,
             spawn_blocked=spawn_blocked,
+            precedents_hash=precedents_hash,
             question=question,
             options=options,
             recommendation=recommendation,

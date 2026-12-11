@@ -1,0 +1,117 @@
+{% extends "base.html" %}
+
+{#
+  裁量の判例の承認画面 — B-4 (人の扉).
+  T-human-work-labels-and-discretion-precedents (msg-2312 / msg-2314 / msg-2554).
+  値は web/precedents_view.py が保存値だけから作る. `|safe` は使わない.
+  操作のフォームは can_approve のときだけ出す (許可リストが空なら出さない).
+#}
+
+{% block title %}判例 - Magickit{% endblock %}
+
+{% block head %}
+<style>
+  .prc-container { max-width: 1100px; margin: 0 auto; padding: 1rem; }
+  .prc-card { border: 1px solid #d0d7de; border-radius: 6px; padding: 0.75rem 1rem; margin: 0.75rem 0; }
+  .prc-card h3 { margin: 0 0 0.25rem; font-size: 1rem; }
+  .prc-meta { color: #57606a; font-size: 0.8125rem; }
+  .prc-diff td, .prc-diff th { border: 1px solid #d0d7de; padding: 0.2rem 0.4rem; font-size: 0.8125rem; vertical-align: top; }
+  .prc-quote { border-left: 3px solid #d0d7de; padding-left: 0.5rem; color: #24292f; }
+  .prc-error { color: #cf222e; }
+  .prc-ok { color: #1a7f37; }
+  .prc-forms form { display: inline-block; margin-right: 0.5rem; }
+  .prc-edit textarea, .prc-edit input { width: 100%; }
+</style>
+{% endblock %}
+
+{% macro card(row) %}
+<div class="prc-card" id="{{ row.precedent_id }}">
+  <h3><code>{{ row.precedent_id }}</code> @v{{ row.version }} — {{ row.status_label }}
+    <span class="prc-meta">（kind: {{ row.kind }}・narrows: {{ row.narrows }}・rev {{ row.rev }}）</span></h3>
+  <p><strong>原則:</strong> {{ row.principle }}</p>
+  <p><strong>当たる条件:</strong></p>
+  <ul>{% for c in row.applies_when %}<li>{{ c }}</li>{% endfor %}</ul>
+  <p><strong>当たらない条件:</strong></p>
+  <ul>{% for c in row.does_not_apply_when %}<li>{{ c }}</li>{% endfor %}</ul>
+  <p><strong>範囲 (projects):</strong> {% for p in row.projects %}<code>{{ p }}</code>{% if not loop.last %}, {% endif %}{% endfor %}</p>
+  <p class="prc-meta"><strong>出どころ:</strong>
+    {% if row.source_label_id %}ラベル #{{ row.source_label_id }}{% endif %}
+    {% if row.source_msg_id %}{{ row.source_project }}/{{ row.source_thread_id }} {{ row.source_msg_id }}{% endif %}
+    {% if not row.source_label_id and not row.source_msg_id %}なし{% endif %}
+    ・起案: {{ row.drafted_by or "—" }}（{{ row.drafted_via or "—" }}）
+    {% if row.approved_by %}・承認: {{ row.approved_by }}（{{ row.approved_via }}、{{ row.approved_at }}）{% endif %}
+  </p>
+  <p><strong>根拠:</strong>
+    {% if row.basis_url %}
+      <a href="{{ row.basis_url }}">{{ row.basis_project }}/{{ row.basis_thread_id }} {{ row.basis_msg_id }}</a>
+      {% if row.basis_declared %}<span class="prc-meta">（引用が Takahito の言葉であることは投稿者の申告）</span>{% endif %}
+    {% else %}
+      <span class="prc-meta">根拠の msg はありません（ダッシュボードから候補にした件）。</span>
+    {% endif %}
+  </p>
+  {% if row.basis_quote %}<p class="prc-quote">{{ row.basis_quote }}</p>{% endif %}
+  {% if row.diff %}
+  <p><strong>前の版との差分:</strong></p>
+  <table class="prc-diff">
+    <tr><th>項目</th><th>前</th><th>今</th></tr>
+    {% for d in row.diff %}
+    <tr><td>{{ d.field }}</td><td>{{ d.before }}</td><td>{{ d.after }}</td></tr>
+    {% endfor %}
+  </table>
+  {% endif %}
+  {% if can_approve and row.actions %}
+  <div class="prc-forms">
+    {% for action in row.actions if action != "edit_approve" %}
+    <form method="post" action="/dashboard/precedents/{{ row.precedent_id }}/{{ action }}">
+      <input type="hidden" name="expected_rev" value="{{ row.rev }}">
+      <button type="submit" class="btn btn-sm">{{ {"approve": "承認", "reject": "却下", "withdraw": "撤回", "promote": "条文の note に昇格"}[action] }}</button>
+    </form>
+    {% endfor %}
+  </div>
+  {% if "edit_approve" in row.actions %}
+  <details class="prc-edit">
+    <summary>修正して承認</summary>
+    <form method="post" action="/dashboard/precedents/{{ row.precedent_id }}/edit_approve">
+      <input type="hidden" name="expected_rev" value="{{ row.rev }}">
+      <label>kind <select name="kind">{% for k in kinds %}<option value="{{ k }}" {% if k == row.kind %}selected{% endif %}>{{ k }}</option>{% endfor %}</select></label>
+      <label>narrows <input type="text" name="narrows" value="{{ row.narrows }}"></label>
+      <label>原則 <textarea name="principle" rows="2">{{ row.principle }}</textarea></label>
+      <label>当たる条件（1 行に 1 つ） <textarea name="applies_when" rows="3">{{ row.applies_when | join("\n") }}</textarea></label>
+      <label>当たらない条件（1 行に 1 つ） <textarea name="does_not_apply_when" rows="3">{{ row.does_not_apply_when | join("\n") }}</textarea></label>
+      <label>projects（1 行に 1 つ） <textarea name="projects" rows="2">{{ row.projects | join("\n") }}</textarea></label>
+      <button type="submit" class="btn btn-sm">修正して承認</button>
+    </form>
+  </details>
+  {% endif %}
+  {% endif %}
+</div>
+{% endmacro %}
+
+{% block content %}
+<div class="prc-container">
+  <h1>裁量の判例</h1>
+  <p class="prc-meta">第 1・3・6 条に当たる件は、判例があっても人に聞く。有効な判例 {{ active_count or 0 }} / 上限 {{ max_active }}。</p>
+  {% if not can_approve %}
+  <p class="prc-meta">
+    {% if not approvers_configured %}
+    読み取り専用 — 判例の承認者リスト（<code>precedents.approver_logins</code>）が空です。
+    {% elif viewer_login %}
+    読み取り専用 — <code>{{ viewer_login }}</code> は判例の承認者リストにありません。
+    {% else %}
+    読み取り専用 — tailnet identity が付いていません。操作するには <code>:8443</code>（tailscale serve 経由）で開いてください。
+    {% endif %}
+  </p>
+  {% endif %}
+  {% if flash %}<p class="{{ 'prc-ok' if flash_ok else 'prc-error' }}" role="status">{{ flash }}</p>{% endif %}
+  {% if unavailable %}
+    <p class="prc-error">判例の表を読めませんでした。</p>
+  {% else %}
+  <h2>候補 ({{ candidates | length }})</h2>
+  {% for row in candidates %}{{ card(row) }}{% else %}<p class="prc-meta">候補はありません。</p>{% endfor %}
+  <h2>有効 ({{ active | length }})</h2>
+  {% for row in active %}{{ card(row) }}{% else %}<p class="prc-meta">有効な判例はありません。</p>{% endfor %}
+  <h2>終わった判例 ({{ closed | length }})</h2>
+  {% for row in closed %}{{ card(row) }}{% else %}<p class="prc-meta">ありません。</p>{% endfor %}
+  {% endif %}
+</div>
+{% endblock %}

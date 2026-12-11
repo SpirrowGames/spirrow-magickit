@@ -1005,6 +1005,7 @@ def _empty_snapshot(source: str) -> dict[str, Any]:
     return {
         "snapshot_source": source,
         "rules_hash": None,
+        "precedents_hash": None,
         "jev_p": None,
         "jev_rule": None,
         "jev_model_version": None,
@@ -1028,6 +1029,9 @@ def _snapshot_from_material(material: dict[str, Any] | None, target: str) -> dic
     rules_hash = material.get("rules_hash")
     if isinstance(rules_hash, str):
         snap["rules_hash"] = rules_hash
+    precedents_hash = material.get("precedents_hash")
+    if isinstance(precedents_hash, str):
+        snap["precedents_hash"] = precedents_hash
     jev = material.get("jev")
     if isinstance(jev, dict):
         p = jev.get("should_ask_human")
@@ -1098,6 +1102,7 @@ def _head_row_from_material(material: dict[str, Any] | None) -> dict[str, Any] |
         "jev_rule": snap["jev_rule"],
         "jev_model_version": snap["jev_model_version"],
         "rules_hash": snap["rules_hash"],
+        "precedents_hash": snap["precedents_hash"],
         "revision": None,
     }
 
@@ -1152,7 +1157,7 @@ def _operator_task_for(
 def _snapshot_from_head_row(head_row: dict[str, Any]) -> dict[str, Any]:
     """heads 行のスナップショット (``material_head``)。過去の anchor 用 (Obj-1-4)。"""
     snap = _empty_snapshot(SNAPSHOT_HEAD)
-    for key in ("rules_hash", "jev_p", "jev_rule", "jev_model_version"):
+    for key in ("rules_hash", "precedents_hash", "jev_p", "jev_rule", "jev_model_version"):
         snap[key] = head_row.get(key)
     return snap
 
@@ -1175,6 +1180,7 @@ def _resolve_snapshot(
             return {
                 "snapshot_source": row.get("snapshot_source"),
                 "rules_hash": row.get("rules_hash"),
+                "precedents_hash": row.get("precedents_hash"),
                 "jev_p": row.get("jev_p"),
                 "jev_rule": row.get("jev_rule"),
                 "jev_model_version": row.get("jev_model_version"),
