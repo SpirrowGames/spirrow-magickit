@@ -317,11 +317,20 @@ _INSERT_COLUMNS = _COLUMNS[1:]
 _SELECT = ", ".join(_COLUMNS)
 
 #: 版をまたいで前の行から引き継ぐ列 (書いた本人の情報は引き継がない)。
+#: 根拠 (basis_*) も引き継ぐ。承認・撤回の行が根拠を渡さなくても、今の行から
+#: 確かめ済みの根拠が消えない
+#: (``tests/unit/test_discretion_precedents.py::test_basis_survives_approval_and_withdrawal``)。
+#: 新しい根拠を渡した版 (候補の修正) では、渡した値が上書きする。
 _CARRY = (
     "source_label_id",
     "source_project",
     "source_thread_id",
     "source_msg_id",
+    "basis_project",
+    "basis_thread_id",
+    "basis_msg_id",
+    "basis_quote",
+    "basis_declared",
     "drafted_by",
     "drafted_via",
     "approved_by",

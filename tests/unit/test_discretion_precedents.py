@@ -270,6 +270,24 @@ async def test_transitions(store):
 
 
 @pytest.mark.asyncio
+async def test_basis_survives_approval_and_withdrawal(store):
+    """承認・修正して承認・撤回の行は根拠を渡さないが、今の行に確かめ済みの根拠が残る。"""
+    basis = ("basis_project", "basis_thread_id", "basis_msg_id", "basis_quote", "basis_declared")
+    expected = (BASIS_PROJECT, BASIS_THREAD, "msg-b", QUOTE, True)
+    row = await _candidate()
+    active = (await _approve(row))["row"]
+    withdrawn = (await _approve(active, to_status=dp.STATUS_WITHDRAWN))["row"]
+    for r in (active, withdrawn, await store.current(row["precedent_id"])):
+        assert tuple(r[name] for name in basis) == expected
+    # 修正して承認 (content あり) でも根拠は残る
+    other = await _candidate()
+    edited = dp.Content(**{**_content(), "principle": "直した原則"})
+    approved = (await _approve(other, content=edited))["row"]
+    assert approved["principle"] == "直した原則"
+    assert tuple(approved[name] for name in basis) == expected
+
+
+@pytest.mark.asyncio
 async def test_stale_expected_rev_conflicts(store):
     """古い rev で承認すると 409 相当で、最新の行を出し直す (設計 v2 B-1/B-2 改)。"""
     row = await _candidate()
