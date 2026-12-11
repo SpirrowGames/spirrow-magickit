@@ -93,6 +93,37 @@
   <h2>retired の根本対応</h2>
   <ul>{% for e in retired %}<li><code>{{ e.fix_ref }}</code> (rev {{ e.rev }})</li>{% endfor %}</ul>
   {% endif %}
+
+  {# B-7 (msg-2312 / msg-2314): 判例の使用と「判例があったのに聞かれた」件数。 #}
+  {% set ps = precedent_stats %}
+  <h2>判例の使用</h2>
+  {% if not ps.per_precedent %}<p>判例の使用の記録はまだありません。</p>{% else %}
+  <table>
+    <tr><th>判例</th><th>今の状態</th><th>使用回数</th><th>有効な引用</th><th>それ以外（受信時の事実の組ごと）</th></tr>
+    {% for e in ps.per_precedent %}
+      <tr><td><code>{{ e.precedent_id }}</code></td><td>{{ e.status_now or "表に無い ID" }}</td><td>{{ e.total }}</td><td>{{ e.valid }}</td>
+        <td>{% for k, c in e.other | dictsort %}{{ k }}: {{ c }}<br>{% endfor %}</td></tr>
+    {% endfor %}
+  </table>
+  {% endif %}
+  <h2>週ごとの cause=discretion と「判例があったのに聞かれた」件数</h2>
+  <table>
+    <tr><th>週 (カードが届いた時刻)</th><th>cause=discretion</th><th>判例があったのに聞かれた</th></tr>
+    {% for w in ps.weekly %}
+      <tr><td>{{ w.week }}</td><td>{{ w.discretion }}</td><td>{{ w.asked_despite_precedent }}</td></tr>
+    {% endfor %}
+  </table>
+  <h2>直近 7 日の PRECEDENT: 付きの判断（確認用、最大 10 件）</h2>
+  {% if not ps.recent %}<p>ありません。</p>{% else %}
+  <table>
+    <tr><th>受信</th><th>スレッド</th><th>msg</th><th>書いた役</th><th>引用</th><th>受信時の状態</th><th>今の状態</th><th>有効な引用</th></tr>
+    {% for u in ps.recent %}
+      <tr><td>{{ u.received_at }}</td><td>{{ u.project }}/{{ u.thread_id }}</td><td>{{ u.msg_id }}</td><td>{{ u.author }}</td>
+        <td><code>{{ u.precedent_id }}@v{{ u.version }}</code></td><td>{{ u.status_at_receipt or "未知の ID" }}</td>
+        <td>{{ u.status_now or "表に無い ID" }}</td><td>{{ "はい" if u.valid else "いいえ" }}</td></tr>
+    {% endfor %}
+  </table>
+  {% endif %}
   {% endif %}
 
   <h2>台帳に足す</h2>

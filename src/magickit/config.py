@@ -464,6 +464,14 @@ class Settings(BaseSettings):
     # the active count (candidate -> active) is refused at this limit.
     precedents_max_active: int = Field(default=30, ge=0)
 
+    # T-human-work-labels-and-discretion-precedents B-4: tailnet logins
+    # allowed to approve / reject / withdraw / promote a discretion precedent
+    # from `/dashboard/precedents`. A key of its own, not shared with
+    # `deploy_approver_logins`, so adding a deploy approver does not widen who
+    # may approve precedents (design v1 B-4, msg-2312). Empty by default, and
+    # empty means the page is read-only.
+    precedents_approver_logins: list[str] = Field(default_factory=list)
+
     # ADR-2026-10-09-23 unit 4, Magickit side (D10 tag path, D12 switch
     # reports, D13 reservations). One switch for all of it. OFF by default,
     # and OFF means INV-0: the executor tools are *not registered* (not
@@ -916,6 +924,12 @@ class Settings(BaseSettings):
         if (precedents := yaml_config.get("precedents")) is not None:
             if "max_active" in precedents:
                 flat_config["precedents_max_active"] = int(precedents.get("max_active"))
+            # B-4: read the key rather than truth-testing it; an explicit
+            # empty list (nobody) is meaningful, as for deploy.approver_logins.
+            if "approver_logins" in precedents:
+                flat_config["precedents_approver_logins"] = list(
+                    precedents.get("approver_logins") or []
+                )
 
         # Stall-ledger stale notice. Each key only when present, so an env
         # var still wins when the YAML leaves it out.
