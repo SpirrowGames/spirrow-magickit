@@ -261,20 +261,32 @@ def test_ancestry_is_judged_against_the_fixed_base(docs: Docs, monkeypatch) -> N
     c2 = docs.commit(V2)
     real = src._git
     seen: list[tuple[str, ...]] = []
+    synced: list[str] = []
 
     def spy(source, *args):
         seen.append(args)
-        if args[0] == "rev-parse" and "--verify" in args and len(seen) == 1:
+        # Trigger on the base resolution itself, not on a call count: other
+        # git calls (the partial-clone config probe) run before it.
+        if args[0] == "rev-parse" and "--verify" in args and not synced:
             result = real(source, *args)
             docs.sync()  # c2 is now on origin/main, but base is the old head
+            synced.append(result.stdout.decode("ascii").strip())
             return result
         return real(source, *args)
 
     monkeypatch.setattr(src, "_git", spy)
-    with pytest.raises(TierCRulesCommitRejected):
+    with pytest.raises(TierCRulesCommitRejected) as e:
         read_rules(docs.source(), commit=c2)
+    # the sync really ran mid-call, after base was resolved
+    assert synced and synced[0] != c2
+    assert _git(docs.checkout, "rev-parse", "origin/main") == c2
+    assert e.value.reason == src.REASON_COMMIT_NOT_ON_REF
     anc = next(a for a in seen if a[0] == "merge-base")
     assert "origin/main" not in anc
+    assert anc[-1] == synced[0]
+    # rejected by ancestry (merge-base exit 1 on a known commit), not as an
+    # unknown object: the existence probe never ran
+    assert not any(a[0] == "cat-file" and a[1] == "-e" for a in seen)
 
 
 # T9 ---------------------------------------------------------------------
@@ -388,17 +400,37 @@ def _object_files(repo: Path) -> set[str]:
     return {str(p.relative_to(objects)) for p in objects.rglob("*") if p.is_file()}
 
 
+def _present_object_ids(repo: Path) -> set[str]:
+    """Object ids stored in ``repo`` (packs + loose), read from files only.
+
+    ``git show-index`` parses an ``.idx`` from stdin and never touches the
+    object store, so it cannot trigger a promisor fetch.
+    """
+    objects = repo / ".git" / "objects"
+    ids: set[str] = set()
+    for idx in (objects / "pack").glob("*.idx"):
+        out = subprocess.run(
+            ["git", "show-index"], input=idx.read_bytes(), env=_GIT_ENV,
+            capture_output=True, check=True,
+        ).stdout.decode("ascii")
+        ids.update(line.split()[1] for line in out.splitlines() if line.strip())
+    for d in objects.glob("[0-9a-f][0-9a-f]"):
+        ids.update(d.name + f.name for f in d.iterdir() if f.is_file())
+    return ids
+
+
 def test_partial_clone_is_refused_without_fetching(docs: Docs, tmp_path: Path) -> None:
     _git(docs.bare, "config", "uploadpack.allowFilter", "true")
     partial = tmp_path / "partial"
     _git(tmp_path, "clone", "--no-checkout", "--filter=blob:none", docs.bare.as_uri(), str(partial))
-    c1 = _git(partial, "rev-parse", "origin/main")
-    # the rules blob is promised, not present
-    missing = subprocess.run(
-        ["git", "cat-file", "-e", f"{c1}:{RULES_PATH}"], cwd=partial,
-        env={**_GIT_ENV, "GIT_NO_LAZY_FETCH": "1"}, capture_output=True,
-    )
-    assert missing.returncode != 0
+    # The rules blob is promised, not present. Established from the bare
+    # upstream's blob id and the partial clone's pack indexes + loose objects,
+    # without any object-reading command in the partial clone (on git < 2.44,
+    # which ignores GIT_NO_LAZY_FETCH, such a command would fetch the blob).
+    blob_id = _git(docs.bare, "rev-parse", f"main:{RULES_PATH}")
+    present = _present_object_ids(partial)
+    assert _git(docs.bare, "rev-parse", "main") in present  # the probe sees objects
+    assert blob_id not in present
     before = _object_files(partial)
     with pytest.raises(TierCRulesUnavailable) as e:
         read_rules(TierCRulesSource(docs_dir=str(partial)))
