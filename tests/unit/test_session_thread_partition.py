@@ -535,3 +535,45 @@ class TestM16AuthorCanonicalisation:
         fake.echo_author = "Bohr"
         result = await _checkpoint(tools, author="Bohr", thread="A")
         assert result["success"] is True
+
+
+# --- M17: echo judged even when saved_to is absent (PR #173 gate round 1) ----
+
+
+class TestM17EchoWithoutSavedTo:
+    """A thread save answer without ``saved_to`` still has its echo judged.
+
+    PR #173 gate round 1: ``persisted is None`` used to skip the echo check,
+    hiding a write Prismind addressed to another partition.
+    """
+
+    @pytest.mark.parametrize("call,tool", [
+        (_checkpoint, "save_session"), (_handoff, "end_session"),
+    ])
+    @pytest.mark.asyncio
+    async def test_mismatching_echo_without_saved_to_shows_actual_partition(
+        self, tools, fake, call, tool,
+    ):
+        echo = {"user": PRISMIND_USER, "author": AUTHOR, "thread": "B"}
+        fake.override[tool] = {"success": True, "partition": echo}
+        result = await call(tools, thread="A")
+        assert result["success"] is False
+        assert result["persisted"] is False
+        assert result["actual_partition"] == echo
+        assert "'A'" in result["message"] and "'B'" in result["message"]
+        assert len(fake.save_calls()) == 1
+
+    @pytest.mark.parametrize("call,tool", [
+        (_checkpoint, "save_session"), (_handoff, "end_session"),
+    ])
+    @pytest.mark.asyncio
+    async def test_matching_echo_without_saved_to_keeps_persistence_unknown(
+        self, tools, fake, call, tool,
+    ):
+        echo = {"user": PRISMIND_USER, "author": AUTHOR, "thread": "A"}
+        fake.override[tool] = {"success": True, "partition": echo}
+        result = await call(tools, thread="A")
+        assert result["success"] is False
+        assert result["persisted"] is None
+        assert "actual_partition" not in result
+        assert "saved_to missing" in result["message"]

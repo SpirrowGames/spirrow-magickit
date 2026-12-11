@@ -94,19 +94,26 @@ def _judge_save(
       (:func:`check_partition`).  A missing echo gives ``persisted=None``
       ("no answer about the partition").  A mismatching echo gives
       ``persisted=False`` and ``actual_partition``: the write may have
-      happened, in the partition shown, and that is not hidden.
+      happened, in the partition shown, and that is not hidden.  This holds
+      also when ``saved_to`` was absent (input ``persisted=None``); a
+      matching echo then leaves ``persisted=None``.
       ``thread_state`` plays no part here.
 
     Pinned by ``tests/unit/test_session_thread_partition.py`` (M6, M7, M8,
-    M9, M14, M15, M16).
+    M9, M14, M15, M16, M17).
     """
     extra: dict[str, Any] = {}
     refusal = downstream_failure(result)
     if refusal is not None:
         extra.update(refusal)
         return False, extra, f"Prismind refused the write ({refusal.get('error', '')})"
-    if not thread or persisted is None:
+    if not thread:
         return persisted, extra, None
+    # The echo is judged even when ``saved_to`` was absent (``persisted is
+    # None``): a mismatching echo is evidence that Prismind addressed another
+    # partition, and it must surface as ``actual_partition`` whether or not
+    # persistence was confirmed (PR #173 gate round 1).  A matching echo keeps
+    # ``persisted`` as it was, ``None`` included.
     echo = result.get("partition") if isinstance(result, dict) else None
     error = check_partition(
         echo, user=user, author=author, thread=thread, user_explicit=user_explicit
