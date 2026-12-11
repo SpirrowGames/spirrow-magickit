@@ -80,6 +80,15 @@ class Settings(BaseSettings):
     # is refused (fail-closed).
     chatroom_relay_principal: str = Field(default="")
 
+    # Tier-C rules (六ヶ条) source: the spirrow-docs checkout Prismind syncs
+    # (T-tierc-rules-served-by-magickit rev.2 msg-2476 §1). Empty dir = not
+    # configured: every read answers TierCRulesUnavailable(not_configured).
+    # Read only with rev-parse / merge-base / cat-file; see
+    # core/tierc_rules_source.py.
+    tierc_docs_dir: str = Field(default="")
+    tierc_docs_ref: str = Field(default="origin/main")
+    tierc_docs_path: str = Field(default="spirrow-mindwire/spec/tierc_rules.toml")
+
     # Database
     db_path: str = Field(default="data/magickit.db")
 
