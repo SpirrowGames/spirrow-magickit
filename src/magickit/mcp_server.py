@@ -43,6 +43,7 @@ from magickit.mcp.tools import (
     specification,
     summon,
     task,
+    tierc_rules,
 )
 from magickit.utils.logging import configure_logging, get_logger
 
@@ -200,6 +201,10 @@ rather than calling individual services separately.""",
     # read-only probes. Registered on both instances: nothing here changes
     # the host, and the cost is bounded by hosts.limits.
     host.register_tools(mcp, settings)
+
+    # Tier-C rules (T-tierc-rules-served-by-magickit rev.2): read-only git
+    # plumbing on the spirrow-docs checkout. Both instances, like host.
+    tierc_rules.register_tools(mcp, settings)
 
     # ADR-2026-10-09-23 unit 4 (Magickit side). INV-0: registers nothing
     # unless settings.executor_pool_enabled is true.

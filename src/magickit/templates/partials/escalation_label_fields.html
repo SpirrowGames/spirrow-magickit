@@ -75,6 +75,12 @@
     {% if esc.rules_notice %}
       <p class="esc-label-rules-notice">{{ esc.rules_notice }}</p>
     {% endif %}
+    {% if esc.rules_version %}
+      {% if esc.rules_version.warning %}
+        <p class="esc-label-rules-warning">{{ esc.rules_version.warning }}</p>
+      {% endif %}
+      <p class="esc-label-rules-version">{{ esc.rules_version.text }}</p>
+    {% endif %}
     {% for value, text, title in esc.tags_should_ask %}
       <label class="esc-label-tag"{% if title %} title="{{ title }}"{% endif %}>
         <input type="checkbox" name="_esc_tags" value="{{ value }}"

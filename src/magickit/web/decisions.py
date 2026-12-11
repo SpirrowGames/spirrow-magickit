@@ -110,6 +110,11 @@ from magickit.core.decision_materials import DecisionMaterialStore, RuleCatalogC
 from magickit.core.discretion_precedents import PRECEDENTS_HASH_RE
 from magickit.core.identity_normalize import normalize_identity_key
 from magickit.core.parked_index import ParkedIndexStore
+from magickit.core.tierc_rules_source import (
+    VERIFIED_MISMATCH,
+    TierCRulesSource,
+    verify_rules_commit,
+)
 from magickit.mcp.tools import chatroom as chatroom_tools
 from magickit.utils.logging import get_logger
 from magickit.web import decision_next
@@ -120,6 +125,9 @@ from magickit.web.json_body import bad_request as _bad_request
 logger = get_logger(__name__)
 
 router = APIRouter(tags=["decisions"])
+
+#: ``rules_commit`` の形 (msg-2476 §3): 40 桁の小文字 16 進数だけ。
+_RULES_COMMIT_RE = re.compile(r"[0-9a-f]{40}")
 
 #: S5'' の材料 store を作る factory. tests でここを patch すれば in-memory /
 #: temp file の store を注入できる (module-level defaults を触らずに済む形)。
@@ -2230,6 +2238,25 @@ async def put_decision_material(
             )
         rules = [{"id": r["id"], "text": r["text"]} for r in rules_raw]
 
+    # 六ヶ条の版のコミット (T-tierc-rules-served-by-magickit rev.2 §3)。任意。
+    # 来たら ``rules`` と同じく厳しく: 40 桁の小文字 16 進数で、``rules_hash``
+    # が要る。違反は 400 (判断材料も書かない)。Pinned by
+    # tests/unit/test_tierc_rules_material.py::test_rules_commit_shape_is_enforced.
+    rules_commit = body.get("rules_commit")
+    if rules_commit is not None:
+        if not isinstance(rules_commit, str) or not _RULES_COMMIT_RE.fullmatch(
+            rules_commit
+        ):
+            return _bad_request(
+                "InvalidMaterialPayload",
+                "rules_commit must be a 40-character lowercase hex commit sha",
+            )
+        if not isinstance(rules_hash, str) or not rules_hash:
+            return _bad_request(
+                "InvalidMaterialPayload",
+                "rules_commit requires a non-empty rules_hash",
+            )
+
     # Conductor が起動できない identity の判定 (msg-2076 D1 v0.3)。
     # ``{正規化キー: embodiment}``。受け取る側では形だけを確かめ、中身は
     # 判定しない: 判定は mindwire の ``_spawn_blocked()`` の 1 か所だけにある。
@@ -2258,6 +2285,22 @@ async def put_decision_material(
             "InvalidMaterialPayload",
             "precedents_hash must match ^pv1:[0-9a-f]{64}$ when present",
         )
+    # PUT のたびにこの PUT の値で照合し直す。``rules_commit`` が無ければ
+    # NULL (前の PUT の結果を持ち越さない、msg-2476 Obj-1-3)。照合は保存を
+    # 止めない (fail-open、mindwire D-34 に合わせる)。``verify_rules_commit``
+    # は例外を投げない。Pinned by
+    # tests/unit/test_tierc_rules_material.py::test_reput_recomputes_or_clears_verification.
+    rules_verified: str | None = None
+    if rules_commit is not None and isinstance(rules_hash, str):
+        rules_verified = await verify_rules_commit(
+            TierCRulesSource.from_settings(get_settings()), rules_commit, rules_hash
+        )
+        if rules_verified == VERIFIED_MISMATCH:
+            logger.error(
+                "decision material PUT: rules_hash does not match rules_commit",
+                project=project, thread_id=thread_id,
+                rules_commit=rules_commit, rules_hash=rules_hash,
+            )
 
     store = _get_material_store()
     try:
@@ -2275,6 +2318,8 @@ async def put_decision_material(
             rules=rules,
             spawn_blocked=spawn_blocked,
             precedents_hash=precedents_hash,
+            rules_commit=rules_commit,
+            rules_verified=rules_verified,
             question=question,
             options=options,
             recommendation=recommendation,

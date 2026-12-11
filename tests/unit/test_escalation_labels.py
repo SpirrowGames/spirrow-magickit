@@ -411,6 +411,8 @@ def test_snapshot_fresh_copies_jev_and_rules_hash():
     assert snap == {
         "snapshot_source": el.SNAPSHOT_FRESH,
         "rules_hash": "sha256:abc",
+        # T-tierc-rules-served-by-magickit §3: the material had no rules_commit.
+        "rules_commit": None,
         # B-6 (T-human-work-labels-and-discretion-precedents): 材料に無ければ None。
         "precedents_hash": None,
         "jev_p": 0.66,

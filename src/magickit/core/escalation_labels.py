@@ -73,6 +73,8 @@ _COLUMNS = (
     "basis_declared",
     # A-4 (設計 v1 msg-2312): この件を受け持つ根本対応 ``<project>/<thread_id>``。
     "fix_ref",
+    # 六ヶ条の版のコミット (T-tierc-rules-served-by-magickit rev.2 §3)。
+    "rules_commit",
     # B-6 (設計 v1 msg-2312): 判断材料の PUT で届いた有効な判例の集合の hash
     # のスナップショット。rules_hash と同じ引き継ぎ方。
     "precedents_hash",
@@ -107,6 +109,8 @@ _LATE_COLUMNS = (
     ("basis_declared", "INTEGER"),
     # A-4 の根本対応への参照 (任意)。NULL = 記録なし。
     ("fix_ref", "TEXT"),
+    # 判定時の材料の ``rules_commit`` (msg-2476 §3)。NULL = 記録なし。
+    ("rules_commit", "TEXT"),
     # B-6 の判例の集合の hash。NULL = 材料に無かった (送信側が送る前の行を含む)。
     ("precedents_hash", "TEXT"),
     # B-3。NULL = この列より前の行 (印なし・ID なしと同じに読む)。
