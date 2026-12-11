@@ -31,6 +31,7 @@ from magickit.mcp.tools import (
     lifecycle,
     loop_control,
     orchestration,
+    precedents,
     progress,
     project,
     quality,
@@ -179,6 +180,10 @@ rather than calling individual services separately.""",
     # A-4: the remediation ledger is written only from the dashboard and the
     # OAuth instance; the loop instance gets neither a write nor a read tool.
     remediation_ledger.register_tools(mcp, settings, allow_write=not auth_disabled())
+    # B-3 / B-5: precedents_active (read) is on both instances;
+    # precedent_propose (candidates only) only where the caller authenticated.
+    # No instance gets a tool that approves or withdraws a precedent (ruling 2).
+    precedents.register_tools(mcp, settings, allow_write=not auth_disabled())
 
     # T-knowledge-category-voxel-mesh-inspection (msg-2417): searching is on
     # both instances; adding and deleting only where the caller
