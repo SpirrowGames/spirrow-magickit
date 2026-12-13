@@ -107,6 +107,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 
 from magickit.config import get_settings
 from magickit.core.decision_materials import DecisionMaterialStore, RuleCatalogConflict
+from magickit.core.discretion_precedents import PRECEDENTS_HASH_RE
 from magickit.core.identity_normalize import normalize_identity_key
 from magickit.core.parked_index import ParkedIndexStore
 from magickit.core.tierc_rules_source import (
@@ -2271,6 +2272,19 @@ async def put_decision_material(
             "spawn_blocked must be an object of string to string when present",
         )
 
+    # 有効な判例の集合の hash (T-human-work-labels-and-discretion-precedents
+    # B-6、設計 v1 msg-2312)。任意。来たら形 ``^pv1:[0-9a-f]{64}$`` だけを
+    # 確かめ、違えば 400 で判断材料も書かない。値は解釈しない。Pinned by
+    # tests/unit/test_precedents_b2.py::test_put_precedents_hash_shape_is_checked.
+    precedents_hash = body.get("precedents_hash")
+    if precedents_hash is not None and (
+        not isinstance(precedents_hash, str)
+        or not PRECEDENTS_HASH_RE.fullmatch(precedents_hash)
+    ):
+        return _bad_request(
+            "InvalidMaterialPayload",
+            "precedents_hash must match ^pv1:[0-9a-f]{64}$ when present",
+        )
     # PUT のたびにこの PUT の値で照合し直す。``rules_commit`` が無ければ
     # NULL (前の PUT の結果を持ち越さない、msg-2476 Obj-1-3)。照合は保存を
     # 止めない (fail-open、mindwire D-34 に合わせる)。``verify_rules_commit``
@@ -2303,6 +2317,7 @@ async def put_decision_material(
             rules_hash=rules_hash,
             rules=rules,
             spawn_blocked=spawn_blocked,
+            precedents_hash=precedents_hash,
             rules_commit=rules_commit,
             rules_verified=rules_verified,
             question=question,

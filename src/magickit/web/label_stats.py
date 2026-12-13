@@ -622,7 +622,19 @@ async def build_stats(now: datetime | None = None) -> dict[str, Any]:
     ledger = await _get_ledger_store().list_rows()
     cards = build_cards(heads, labels)
     when = now or _now()
+    # B-7 (T-human-work-labels-and-discretion-precedents msg-2312 / msg-2314)。
+    from magickit.web import precedent_usages as usages_module
+    from magickit.web import precedents as precedents_module
+
+    precedent_stats = usages_module.build_precedent_stats(
+        usages=await usages_module._get_store().list_usages(),
+        precedents=await precedents_module._get_store().list_rows(),
+        cards=cards.cards,
+        now=when,
+        parse_ts=_parse_ts,
+    )
     return {
+        "precedent_stats": precedent_stats,
         "weeks": weekly_tables(cards),
         "headless": headless_table(cards),
         "first_week": cards.first_week,

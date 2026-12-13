@@ -57,6 +57,8 @@ from magickit.web import (
 from magickit.web import router as chatroom_ui_router
 from magickit.web.label_stats import router as label_stats_router
 from magickit.web.tierc_rules import router as tierc_rules_router
+from magickit.web.precedents_view import router as precedents_view_router
+from magickit.web.precedent_usages import router as precedent_usages_router
 from magickit.web import writes_router as chatroom_writes_router
 
 logger = get_logger(__name__)
@@ -353,6 +355,12 @@ def create_app() -> FastAPI:
     # 六ヶ条の配布口 (`GET /api/tierc-rules`、T-tierc-rules-served-by-magickit
     # rev.2 §2)。認証必須、PUBLIC_PATHS には入れない。
     app.include_router(tierc_rules_router)
+    # 裁量の判例の承認画面 (`/dashboard/precedents`、人の扉)。承認の操作は
+    # ここの POST だけが受け、どの MCP にも出さない (裁定 2)。
+    # T-human-work-labels-and-discretion-precedents B2 (B-4)。
+    app.include_router(precedents_view_router)
+    # 判例の使用の記録の受け口 (`POST /v1/precedents/usages`、B-7)。
+    app.include_router(precedent_usages_router)
 
     # The board: 「僕を待って止まっているもの」を 1 枚に。Claims
     # `/dashboard/decisions` itself, which used to be a 302 stub inside the

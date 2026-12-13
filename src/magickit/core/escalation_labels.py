@@ -75,6 +75,14 @@ _COLUMNS = (
     "fix_ref",
     # 六ヶ条の版のコミット (T-tierc-rules-served-by-magickit rev.2 §3)。
     "rules_commit",
+    # B-6 (設計 v1 msg-2312): 判断材料の PUT で届いた有効な判例の集合の hash
+    # のスナップショット。rules_hash と同じ引き継ぎ方。
+    "precedents_hash",
+    # B-3 の画面側 (設計 v1 msg-2312): 「この件の原則を判例の候補にする」の印、
+    # その原則 (200 字まで)、すでに判例があったのに聞かれた場合の判例 ID。
+    "propose_precedent",
+    "precedent_principle",
+    "existing_precedent_id",
 )
 #: 後から足した列 (guarded ADD COLUMN、``decision_materials`` と同じ作法)。
 #: 名前は literal なので f-string の ALTER は安全。既存の行は NULL で読まれる:
@@ -103,6 +111,12 @@ _LATE_COLUMNS = (
     ("fix_ref", "TEXT"),
     # 判定時の材料の ``rules_commit`` (msg-2476 §3)。NULL = 記録なし。
     ("rules_commit", "TEXT"),
+    # B-6 の判例の集合の hash。NULL = 材料に無かった (送信側が送る前の行を含む)。
+    ("precedents_hash", "TEXT"),
+    # B-3。NULL = この列より前の行 (印なし・ID なしと同じに読む)。
+    ("propose_precedent", "INTEGER"),
+    ("precedent_principle", "TEXT"),
+    ("existing_precedent_id", "TEXT"),
 )
 #: ラベルのイベントの key。``anchor_msg_id`` が NULL の行 (この列より前の行) は
 #: anchor = target として読む (設計 v3 Obj-2-1: 明示的な ``NEXT: human`` の
@@ -125,6 +139,7 @@ def _row_to_dict(row: aiosqlite.Row) -> dict[str, Any]:
     out["target_moved"] = bool(out["target_moved"])
     if out.get("basis_declared") is not None:
         out["basis_declared"] = bool(out["basis_declared"])
+    out["propose_precedent"] = bool(out.get("propose_precedent"))
     detail = out.get("route_detail")
     out["route_detail"] = json.loads(detail) if detail else None
     return out
@@ -187,6 +202,7 @@ class EscalationLabelStore:
         values["target_moved"] = int(bool(values.get("target_moved")))
         if values.get("basis_declared") is not None:
             values["basis_declared"] = int(bool(values["basis_declared"]))
+        values["propose_precedent"] = int(bool(values.get("propose_precedent")))
         values["labeled_at"] = _now_iso()
         detail = values.get("route_detail")
         values["route_detail"] = (

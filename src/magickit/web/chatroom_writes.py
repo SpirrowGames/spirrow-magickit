@@ -432,6 +432,14 @@ async def post_message(
     esc_anchor: Annotated[str | None, Form(alias="_esc_anchor")] = None,
     esc_cause: Annotated[str | None, Form(alias="_esc_cause")] = None,
     esc_fix_ref: Annotated[str | None, Form(alias="_esc_fix_ref")] = None,
+    # B-3 の画面側 (T-human-work-labels-and-discretion-precedents msg-2312)。
+    esc_propose_precedent: Annotated[str | None, Form(alias="_esc_propose_precedent")] = None,
+    esc_precedent_principle: Annotated[
+        str | None, Form(alias="_esc_precedent_principle")
+    ] = None,
+    esc_existing_precedent_id: Annotated[
+        str | None, Form(alias="_esc_existing_precedent_id")
+    ] = None,
     # 成功後の着地先。やること (受信箱) の詳細ペインから送ったときだけ付く。
     # 受け付けるのは受信箱の URL だけ (:func:`_safe_return_to`)。それ以外は
     # 黙って従来どおり /ui のスレッドページへ着地する。
@@ -502,7 +510,8 @@ async def post_message(
         # (状態の主張には使わない — R-5)。書くのは回答が成立した後。
         label_input = label_input_from_form(
             esc_label, esc_tags, esc_note, esc_target, esc_anchor, esc_cause,
-            esc_fix_ref,
+            esc_fix_ref, esc_propose_precedent, esc_precedent_principle,
+            esc_existing_precedent_id,
         )
         # sentinel は user 視点で「選択肢なし」を意味する ∴ 復元時は sentinel の
         # まま渡し、template 側で「自由記述のみ」radio に checked が付く。
