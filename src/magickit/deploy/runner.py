@@ -508,12 +508,15 @@ def _run_locked(
     # effect as well as the pin.
     deployed_sha = _safe_head(target.repo_path)
 
-    # A unit that is not `active` fails the deploy even when the HTTP health
-    # check passes: with more than one unit, health_url only speaks for the
-    # first one, and `succeeded` beside `service_state=down` would hide
-    # exactly the stopped side unit the multi-unit target exists to catch.
-    # Pinned by tests/unit/test_deploy_runner.py::
-    # test_a_second_unit_that_is_not_active_fails_the_deploy_even_when_health_passes
+    # A unit that could not be confirmed `active` at verify time fails the
+    # deploy, whatever HTTP health said (with several units, health_url
+    # speaks for one of them; with none, it never ran). `succeeded` beside
+    # `service_state=down` would hide exactly the stopped side unit the
+    # multi-unit target exists to catch. Single-unit targets follow the same
+    # rule, so a failed deploy also skips post_restart_script and gets the
+    # diagnosis. Pinned by tests/unit/test_deploy_runner.py::
+    # test_every_inactive_unit_is_named_and_every_unit_is_asked and
+    # test_a_single_unit_target_that_is_not_active_fails_skips_post_hook_and_is_diagnosed
     ok = (
         restart_ok
         and state != SERVICE_DOWN
@@ -807,9 +810,18 @@ def _observe_service(
     # with Restart=on-failure is `activating` for the first moments after
     # `systemctl restart` returns, so sampling first and polling second
     # produced results that said `down` and `ok: true` at once.
-    active = all(_is_active(unit) for unit in target.services)
+    #
+    # Every unit is asked once -- no `all()` short-circuit -- so the names
+    # of *all* the inactive units land in health_detail (and from there in
+    # the verify step, the result and the diagnosis brief). Recording only
+    # the first would let "main down" read as "principal up" when the
+    # principal was never asked. Pinned by tests/unit/test_deploy_runner.py::
+    # test_every_inactive_unit_is_named_and_every_unit_is_asked
+    inactive = [unit for unit in target.services if not _is_active(unit)]
+    if inactive:
+        health_detail += f"; inactive units: {', '.join(inactive)}"
 
-    if not active:
+    if inactive:
         state = SERVICE_DOWN
     elif not restarted:
         state = SERVICE_UP_PREVIOUS
@@ -901,15 +913,17 @@ def _terminal_error(
 ) -> str:
     if not restart_ok:
         return "the restart failed; see the restart step"
-    if service_state == SERVICE_DOWN and health_ok is not False:
-        return (
-            "the restart succeeded but not every unit of the target is active; "
-            "see the verify step"
-        )
     if deployed_sha != wanted_sha:
         return (
             f"the tree is on {deployed_sha} but {wanted_sha} was approved; "
             "something moved it during the deploy"
+        )
+    if service_state == SERVICE_DOWN:
+        # Observation only: no claim about HTTP health (it may not have run,
+        # health_ok=None) and no unit names (they are in health_detail).
+        return (
+            "at verify time, not every unit of the target could be confirmed "
+            "active; see health_detail for which"
         )
     return "the service restarted but did not become healthy within its grace period"
 

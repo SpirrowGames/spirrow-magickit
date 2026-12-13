@@ -498,23 +498,92 @@ def test_a_failed_second_restart_fails_the_deploy_and_names_both_units(
     assert "restart failed" in result.error
 
 
-def test_a_second_unit_that_is_not_active_fails_the_deploy_even_when_health_passes(
-    store, two_unit_target, monkeypatch
+def _inactive_units_part(detail: str) -> set[str]:
+    marker = "; inactive units: "
+    assert marker in detail, detail
+    return {u.strip() for u in detail.split(marker, 1)[1].split(",")}
+
+
+@pytest.mark.parametrize(
+    "down",
+    [
+        pytest.param({_PRINCIPAL_UNIT}, id="principal-only"),
+        pytest.param({_MAIN_UNIT}, id="main-only"),
+        pytest.param({_MAIN_UNIT, _PRINCIPAL_UNIT}, id="both"),
+    ],
+)
+def test_every_inactive_unit_is_named_and_every_unit_is_asked(
+    store, two_unit_target, wiring, monkeypatch, down
 ):
-    # Both restarts succeed and the main unit's HTTP health answers 200
-    # (the `wiring` defaults); only the principal is not active.
-    monkeypatch.setattr(runner, "_is_active", lambda unit: unit != _PRINCIPAL_UNIT)
+    # Restart succeeds and the main unit's HTTP health answers 200 (the
+    # `wiring` defaults); only the units in `down` are not active.
+    asked: list[str] = []
+
+    def is_active(unit):
+        asked.append(unit)
+        return unit not in down
+
+    monkeypatch.setattr(runner, "_is_active", is_active)
     request = _approved(store)
 
     result = runner.run(request.request_id, store=store)
 
+    # No short-circuit: both units are asked even when the first is down.
+    assert set(asked) >= {_MAIN_UNIT, _PRINCIPAL_UNIT}
     assert result.service_state == SERVICE_DOWN
     assert result.health_ok is True
-    verify = next(s for s in result.steps if s["name"] == "verify")
-    assert verify["ok"] is False
     assert result.ok is False
     assert result.status == records.STATUS_FAILED
+    verify = next(s for s in result.steps if s["name"] == "verify")
+    assert verify["ok"] is False
+    # Exactly the inactive units are named -- in the result and in what
+    # the diagnosis agent is told.
+    assert _inactive_units_part(result.health_detail) == down
+    wiring._diagnose.assert_called_once()
+    observed = wiring._diagnose.call_args.kwargs["observed"]
+    assert _inactive_units_part(observed.split("; tree is on")[0]) == down
     assert "not every unit" in result.error
+
+
+@pytest.mark.parametrize(
+    "health_url",
+    [
+        pytest.param("http://127.0.0.1:8113/health", id="health-ok"),
+        pytest.param(None, id="no-health-endpoint"),
+    ],
+)
+def test_a_single_unit_target_that_is_not_active_fails_skips_post_hook_and_is_diagnosed(
+    store, wiring, monkeypatch, target, health_url
+):
+    lexora_like = dataclasses.replace(
+        target,
+        name="spirrow-lexora",
+        services=("spirrow-lexora.service",),
+        health_url=health_url,
+        post_restart_script=Path("scripts/post_restart.sh"),
+    )
+    monkeypatch.setattr(runner, "resolve_target", lambda name: lexora_like)
+    run_hook = MagicMock(return_value=(True, "reopened"))
+    monkeypatch.setattr(runner, "_run_hook", run_hook)
+    monkeypatch.setattr(runner, "_is_active", lambda unit: False)
+    request = _approved(store)
+
+    result = runner.run(request.request_id, store=store)
+
+    assert result.ok is False
+    assert result.status == records.STATUS_FAILED
+    assert result.service_state == SERVICE_DOWN
+    assert result.health_ok is (True if health_url else None)
+    # The post-restart hook (codex reopen for lexora) presumes success.
+    run_hook.assert_not_called()
+    assert not any(s["name"] == "post-restart" for s in result.steps)
+    wiring._diagnose.assert_called_once()
+    assert "spirrow-lexora.service" in wiring._diagnose.call_args.kwargs["observed"]
+    # The message states the observation only: nothing about HTTP health
+    # succeeding (with no endpoint it never ran) and no unit names.
+    assert "not every unit" in result.error
+    assert "health" not in result.error.replace("health_detail", "")
+    assert "spirrow-lexora.service" not in result.error
 
 
 def test_a_tree_that_moved_under_the_deploy_is_caught_on_read_back(store, wiring, monkeypatch):
