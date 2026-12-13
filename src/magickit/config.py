@@ -437,6 +437,19 @@ class Settings(BaseSettings):
             "voxel-mesh-inspection",
         ]
     )
+    # Opt-in categories: a knowledge search returns rows of these only when
+    # the caller names that category. Every search that leaves the category
+    # empty (knowledge_search, research_and_summarize, generate_with_context,
+    # resume / begin_task, ...) leaves them out, so precedents filed here do
+    # not push other knowledge out of the results. The rule lives in
+    # PrismindAdapter (adapters/prismind.py). Separate from
+    # writable_categories: one says who may write, this says who is searched
+    # by default. Chatroom spirrow-magickit
+    # T-knowledge-category-voxel-mesh-inspection-opt-in. An explicit empty
+    # list (YAML ``knowledge.opt_in_categories: []``) turns it off.
+    knowledge_opt_in_categories: list[str] = Field(
+        default_factory=lambda: ["voxel-mesh-inspection"]
+    )
     # How long one GitHub read is reused. The page polls far more often
     # than this; each poll re-renders the cached result so the relative
     # ages keep moving without spending API calls.
@@ -909,6 +922,10 @@ class Settings(BaseSettings):
             if "writable_categories" in knowledge:
                 flat_config["knowledge_writable_categories"] = list(
                     knowledge.get("writable_categories") or []
+                )
+            if "opt_in_categories" in knowledge:
+                flat_config["knowledge_opt_in_categories"] = list(
+                    knowledge.get("opt_in_categories") or []
                 )
 
         # Who may approve a deploy from the dashboard. An explicit empty

@@ -140,6 +140,8 @@ async def _smart_delete_document_impl(
                 query=f"doc:{doc_id}",
                 limit=100,
                 user=effective_user,
+                # Knowledge tied to the document, whatever its category.
+                include_opt_in=True,
             )
 
             # Also search by source field
@@ -498,6 +500,8 @@ async def _detect_orphan_knowledge_impl(
             project=project,
             limit=limit,
             user=effective_user,
+            # Orphan detection must see the opt-in rows too.
+            include_opt_in=True,
         )
         knowledge_entries = _parse_list_result(search_result)
         result["total_checked"] = len(knowledge_entries)

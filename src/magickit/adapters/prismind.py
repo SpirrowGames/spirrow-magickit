@@ -1,7 +1,10 @@
 """Adapter for Prismind knowledge management MCP service."""
 
 import json
-from typing import Any, TypedDict
+import time
+from collections.abc import Iterable
+from dataclasses import dataclass
+from typing import Any, Literal, TypedDict
 
 from pydantic import BaseModel
 
@@ -13,6 +16,101 @@ logger = get_logger(__name__)
 
 class PrismindCallError(RuntimeError):
     """Prismind did not give a usable answer (call failed or malformed reply)."""
+
+
+# === Opt-in categories ===
+#
+# A knowledge row whose category is opt-in (settings
+# ``knowledge_opt_in_categories``, default ``voxel-mesh-inspection``) is
+# returned only to a search that names that category. Chatroom
+# spirrow-magickit T-knowledge-category-voxel-mesh-inspection-opt-in.
+#
+# Two layers, both decided here and nowhere else:
+#
+# - before ranking: when Prismind's ``search_knowledge`` takes
+#   ``exclude_categories`` (prismind work "A" of that thread), the adapter
+#   sends the opt-in categories other than the one asked for, so Prismind
+#   drops them before it cuts the result to ``limit``;
+# - after: every returned row is checked again with :func:`opt_in_drop`.
+#   With an older Prismind this is the only layer, and a result can come
+#   back with fewer than ``limit`` rows -- :class:`OptInPlan.status` says so
+#   (``post_filter``).
+#
+# What these two layers do NOT prove: that Prismind's RAG server really
+# applies the exclusion before its own cut. The unit tests stop at the
+# arguments sent and the rows handled; the ranking side is Prismind's
+# (and the RAG server's) to test.
+
+OptInStatus = Literal["server", "post_filter", "none_needed", "not_applied"]
+
+#: How long a "Prismind does not take exclude_categories" answer is reused
+#: before asking again. A "does take it" answer is kept for the process.
+_SCHEMA_NEGATIVE_TTL = 300.0
+#: sse_url -> (supports exclude_categories, monotonic time of the answer)
+_exclude_support_cache: dict[str, tuple[bool, float]] = {}
+
+
+def opt_in_drop(row_category: str, requested_category: str, opt_in: frozenset[str]) -> bool:
+    """Whether a row must be left out of a search for ``requested_category``.
+
+    True when the row's category is opt-in and is not the category asked
+    for. A search for another category drops opt-in rows too, because
+    Prismind before prismind#44 ignored the category whenever a project was
+    set. A row with no category (``""``) is never dropped. Pinned by
+    ``tests/unit/test_knowledge_opt_in.py::test_opt_in_drop`` and
+    ``::test_split_keeps_rows_without_a_category_key``.
+    """
+    return bool(row_category) and row_category in opt_in and row_category != requested_category
+
+
+def split_opt_in(
+    rows: list[dict[str, Any]], requested_category: str, opt_in: frozenset[str]
+) -> tuple[list[dict[str, Any]], int]:
+    """Rows kept, and how many were dropped by :func:`opt_in_drop`."""
+    kept: list[dict[str, Any]] = []
+    dropped = 0
+    for row in rows:
+        category = row.get("category") if isinstance(row, dict) else None
+        if isinstance(category, str) and opt_in_drop(category, requested_category, opt_in):
+            dropped += 1
+            continue
+        kept.append(row)
+    return kept, dropped
+
+
+@dataclass(frozen=True)
+class OptInPlan:
+    """How one knowledge search handles the opt-in categories.
+
+    ``status``:
+
+    - ``server`` -- a non-empty ``exclude_categories`` was sent;
+    - ``post_filter`` -- exclusion was needed but Prismind does not take
+      ``exclude_categories``; rows are dropped after the cut, so the
+      result may be short;
+    - ``none_needed`` -- the opt-in categories other than the one asked
+      for are none, so nothing was sent;
+    - ``not_applied`` -- an internal count / copy / export read
+      (``include_opt_in=True``); every row is returned.
+    """
+
+    status: OptInStatus
+    exclude: tuple[str, ...]
+    opt_in: frozenset[str]
+
+    def arguments(self) -> dict[str, Any]:
+        """Extra ``search_knowledge`` arguments. Never an empty list
+        (``tests/unit/test_knowledge_opt_in.py::test_plan_never_sends_an_empty_list``)."""
+        if self.status == "server" and self.exclude:
+            return {"exclude_categories": list(self.exclude)}
+        return {}
+
+    def split(
+        self, rows: list[dict[str, Any]], requested_category: str
+    ) -> tuple[list[dict[str, Any]], int]:
+        if self.status == "not_applied":
+            return list(rows), 0
+        return split_opt_in(rows, requested_category, self.opt_in)
 
 
 # === Type Definitions ===
@@ -55,6 +153,91 @@ class PrismindAdapter(MCPBaseAdapter):
     and project management via MCP tool calls.
     """
 
+    def __init__(
+        self,
+        sse_url: str,
+        timeout: float = 30.0,
+        opt_in_categories: Iterable[str] | None = None,
+    ) -> None:
+        """Initialize the adapter.
+
+        Args:
+            sse_url: SSE endpoint URL of Prismind.
+            timeout: Request timeout in seconds.
+            opt_in_categories: Opt-in knowledge categories. ``None`` reads
+                ``settings.knowledge_opt_in_categories`` on first use. The
+                value is frozen once, so a generator is consumed once.
+        """
+        super().__init__(sse_url, timeout)
+        self._opt_in: frozenset[str] | None = (
+            None
+            if opt_in_categories is None
+            else frozenset(c for c in opt_in_categories if c)
+        )
+
+    @property
+    def opt_in_categories(self) -> frozenset[str]:
+        """The opt-in categories this adapter applies."""
+        if self._opt_in is None:
+            from magickit.config import get_settings
+
+            self._opt_in = frozenset(
+                c for c in get_settings().knowledge_opt_in_categories if c
+            )
+        return self._opt_in
+
+    async def _supports_exclude_categories(self) -> bool:
+        """Whether Prismind's ``search_knowledge`` takes ``exclude_categories``.
+
+        Read from the tool's inputSchema. A failed read counts as "no" and
+        is not cached, so the search falls back to the after-cut filter
+        (``tests/unit/test_knowledge_opt_in.py::test_probe_failure_is_a_no_that_is_not_kept``;
+        the cache: ``::test_probe_reads_search_knowledge_schema_and_keeps_a_yes``,
+        ``::test_probe_no_is_kept_for_a_while_then_asked_again``).
+        """
+        now = time.monotonic()
+        cached = _exclude_support_cache.get(self.sse_url)
+        if cached is not None:
+            supported, at = cached
+            if supported or now - at < _SCHEMA_NEGATIVE_TTL:
+                return supported
+        try:
+            schemas = await self.get_tool_schemas()
+        except Exception as e:  # noqa: BLE001 - unknown = filter after the cut
+            logger.warning("Prismind tool schema unavailable", error=str(e))
+            return False
+        supported = False
+        for tool in schemas:
+            if tool.get("name") != "search_knowledge":
+                continue
+            schema = tool.get("inputSchema") or {}
+            properties = schema.get("properties") if isinstance(schema, dict) else None
+            supported = isinstance(properties, dict) and "exclude_categories" in properties
+            break
+        _exclude_support_cache[self.sse_url] = (supported, now)
+        return supported
+
+    async def opt_in_plan(
+        self, requested_category: str = "", include_opt_in: bool = False
+    ) -> OptInPlan:
+        """Decide how a knowledge search for ``requested_category`` handles opt-in rows.
+
+        ``include_opt_in`` is for Magickit's own count / copy / export /
+        orphan-detection reads only. It is a Python argument of this adapter
+        and is not an argument of any MCP tool
+        (``tests/unit/test_knowledge_opt_in.py::test_no_mcp_tool_takes_include_opt_in``;
+        its five callers: ``::test_only_the_count_copy_export_and_orphan_reads_include_opt_in``).
+        """
+        opt_in = self.opt_in_categories
+        if include_opt_in:
+            return OptInPlan("not_applied", (), opt_in)
+        exclude = tuple(sorted(opt_in - {requested_category}))
+        if not exclude:
+            return OptInPlan("none_needed", (), opt_in)
+        if await self._supports_exclude_categories():
+            return OptInPlan("server", exclude, opt_in)
+        return OptInPlan("post_filter", exclude, opt_in)
+
     async def health_check(self) -> bool:
         """Check if Prismind service is healthy.
 
@@ -78,6 +261,9 @@ class PrismindAdapter(MCPBaseAdapter):
     ) -> list[Document]:
         """Search for relevant knowledge.
 
+        Goes through :meth:`search_knowledge`, so the opt-in rule is applied
+        in one place.
+
         Args:
             query: Search query.
             n: Number of results to return.
@@ -86,25 +272,15 @@ class PrismindAdapter(MCPBaseAdapter):
         Returns:
             List of relevant documents.
         """
-        arguments: dict[str, Any] = {
-            "query": query,
-            "limit": n,
-        }
-        if filter_metadata:
-            if "category" in filter_metadata:
-                arguments["category"] = filter_metadata["category"]
-            if "tags" in filter_metadata:
-                arguments["tags"] = filter_metadata["tags"]
-            if "project" in filter_metadata:
-                arguments["project"] = filter_metadata["project"]
-
-        logger.info("Searching knowledge via MCP", query_length=len(query), n=n)
-
-        success, result = await self._call_tool_safe("search_knowledge", arguments)
-        if not success:
-            raise RuntimeError(f"Search failed: {result}")
-
-        return self._parse_documents(result)
+        filter_metadata = filter_metadata or {}
+        rows = await self.search_knowledge(
+            query,
+            category=filter_metadata.get("category") or "",
+            project=filter_metadata.get("project") or "",
+            tags=filter_metadata.get("tags") or None,
+            limit=n,
+        )
+        return self._parse_documents(rows)
 
     async def index(
         self,
@@ -631,8 +807,12 @@ class PrismindAdapter(MCPBaseAdapter):
         tags: list[str] | None = None,
         limit: int = 10,
         user: str = "",
+        include_opt_in: bool = False,
     ) -> list[dict[str, Any]]:
         """Search knowledge base.
+
+        Rows of an opt-in category (:meth:`opt_in_plan`) are left out unless
+        ``category`` names that category.
 
         Args:
             query: Search query
@@ -641,10 +821,14 @@ class PrismindAdapter(MCPBaseAdapter):
             tags: Filter by tags
             limit: Maximum results
             user: User identifier for multi-user support
+            include_opt_in: Return opt-in rows too. Only for Magickit's own
+                count / copy / export / orphan-detection reads; not exposed
+                by any MCP tool.
 
         Returns:
             List of matching knowledge entries
         """
+        plan = await self.opt_in_plan(category, include_opt_in=include_opt_in)
         arguments: dict[str, Any] = {
             "query": query,
             "limit": limit,
@@ -657,14 +841,27 @@ class PrismindAdapter(MCPBaseAdapter):
             arguments["tags"] = tags
         if user:
             arguments["user"] = user
+        arguments.update(plan.arguments())
 
-        logger.info("Searching knowledge via MCP", query=query[:50], user=user)
+        logger.info(
+            "Searching knowledge via MCP",
+            query=query[:50],
+            user=user,
+            opt_in_exclusion=plan.status,
+        )
 
         success, result = await self._call_tool_safe("search_knowledge", arguments)
         if not success:
             raise RuntimeError(f"search_knowledge failed: {result}")
 
-        return self._parse_list_result(result)
+        rows, dropped = plan.split(self._parse_list_result(result), category)
+        if dropped:
+            logger.info(
+                "Dropped opt-in knowledge rows",
+                dropped=dropped,
+                opt_in_exclusion=plan.status,
+            )
+        return rows
 
     async def add_knowledge(
         self,
