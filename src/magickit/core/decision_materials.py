@@ -25,6 +25,7 @@ spec: ``spec/slices/S5-decision-materials.md``.
 from __future__ import annotations
 
 import json
+import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -72,6 +73,101 @@ _LATE_COLUMNS = (
 _HEAD_LATE_COLUMNS = (
     ("precedents_hash", "TEXT"),
 )
+
+
+#: The tables this store owns, as ``CREATE TABLE IF NOT EXISTS`` statements.
+#: One definition, two drivers: :meth:`DecisionMaterialStore.ensure_schema`
+#: (sync, at startup) and :meth:`DecisionMaterialStore._create_tables` (async,
+#: on the write path).
+#:
+#: - ``decision_materials``: one row per thread, UPSERTed by the PUT.
+#: - ``tierc_rule_catalogs``: Tier-C の条文一覧 (T-decision-label-form-missing-
+#:   article-6 rev.3)。rules_hash ごとに 1 行、書き換えない。旧版の一覧も残す:
+#:   判断材料の hash に一致する一覧だけを表示に使う (msg-2061 (c))。
+#: - ``decision_material_heads``: 材料の head ごとの停止情報と Jev の
+#:   スナップショット (T-fallback-cards-get-label-form-and-route 設計 v3 §1)。
+#:   ``decision_materials`` は UPSERT で過去の head を失うので、ここに残す。
+_CREATE_STATEMENTS = (
+    """
+    CREATE TABLE IF NOT EXISTS decision_materials (
+        project        TEXT NOT NULL,
+        thread_id      TEXT NOT NULL,
+        head_msg_id    TEXT NOT NULL,
+        signature      TEXT,
+        stop_reason    TEXT,
+        parked_lane    TEXT,
+        operator_task  TEXT,
+        protocol_violation INTEGER,
+        jev_json       TEXT,
+        rules_hash     TEXT,
+        spawn_blocked_json TEXT,
+        precedents_hash TEXT,
+        question       TEXT,
+        options_json   TEXT,
+        recommendation TEXT,
+        recommendation_reason TEXT,
+        unknowns_json  TEXT,
+        stored_at      TEXT NOT NULL,
+        UNIQUE(project, thread_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS tierc_rule_catalogs (
+        rules_hash    TEXT PRIMARY KEY,
+        rules_json    TEXT NOT NULL,
+        first_seen_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS decision_material_heads (
+        project            TEXT NOT NULL,
+        thread_id          TEXT NOT NULL,
+        head_msg_id        TEXT NOT NULL,
+        stop_reason        TEXT,
+        parked_lane        TEXT,
+        protocol_violation INTEGER,
+        jev_p              REAL,
+        jev_rule           TEXT,
+        jev_model_version  TEXT,
+        rules_hash         TEXT,
+        precedents_hash    TEXT,
+        first_seen_at      TEXT NOT NULL,
+        last_put_at        TEXT NOT NULL,
+        revision           INTEGER NOT NULL DEFAULT 1,
+        changed            INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (project, thread_id, head_msg_id)
+    )
+    """,
+)
+
+#: ``(table, late columns)``: columns added after the table first shipped,
+#: added by a guarded ``ALTER TABLE ... ADD COLUMN`` when missing.
+_LATE_COLUMNS_BY_TABLE = (
+    ("decision_materials", _LATE_COLUMNS),
+    ("decision_material_heads", _HEAD_LATE_COLUMNS),
+)
+
+
+def _apply_schema_sync(conn: sqlite3.Connection) -> None:
+    """Bring ``conn`` to the current schema (sync driver). Does not commit."""
+    for statement in _CREATE_STATEMENTS:
+        conn.execute(statement)
+    for table, late in _LATE_COLUMNS_BY_TABLE:
+        columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        for name, sql_type in late:
+            if name not in columns:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {sql_type}")
+
+
+def _require_db_file(db_path: str) -> None:
+    """Read paths never create the DB file (T-decision-material-readonly-tool §4).
+
+    ``sqlite3.connect`` creates a missing file, so a read checks first and
+    raises :class:`FileNotFoundError` instead. Startup
+    (:meth:`DecisionMaterialStore.ensure_schema`) is what creates it.
+    """
+    if not Path(db_path).is_file():
+        raise FileNotFoundError("decision material database file is missing")
 
 
 class RuleCatalogConflict(Exception):
@@ -160,16 +256,55 @@ class DecisionMaterialStore:
     aiosqlite の default の方が制御可能性が高い)。
     """
 
-    def __init__(self, db_path: str) -> None:
-        """Initialize the store.
+    def __init__(
+        self,
+        db_path: str,
+        *,
+        connection_factory: type[sqlite3.Connection] | None = None,
+    ) -> None:
+        """Initialize the store. No I/O: no ``mkdir``, no DDL.
 
         Args:
             db_path: Path to the SQLite database file. Shared with StateManager.
+            connection_factory: ``sqlite3.Connection`` subclass every
+                connection this store opens is built with (passed to
+                ``sqlite3.connect(factory=...)``). Tests use it to install a
+                ``set_authorizer`` hook; production leaves it ``None``.
+
+        The schema is created by :meth:`ensure_schema`, called once at app
+        startup (T-decision-material-readonly-tool §4, msg-11697 point 3).
         """
         self.db_path = db_path
-        # Ensure directory exists (mirroring StateManager.initialize)
-        db_dir = Path(self.db_path).parent
-        db_dir.mkdir(parents=True, exist_ok=True)
+        self._connect_kwargs: dict[str, Any] = (
+            {"factory": connection_factory} if connection_factory is not None else {}
+        )
+
+    def ensure_schema(self) -> None:
+        """Create the directory, the file and the current schema. Idempotent.
+
+        Called once at startup (``main.py`` lifespan and the MCP server's
+        ``main()``), which is the only place a read-only deployment touches
+        the schema. The write path (:meth:`put_material`) still runs the same
+        DDL inside its own transaction, as rev.5 D-8 allows.
+        Pinned by ``tests/unit/test_decision_material_facts.py::
+        test_ensure_schema_upgrades_old_db_and_is_idempotent``.
+        """
+        Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(self.db_path, **self._connect_kwargs)
+        try:
+            _apply_schema_sync(conn)
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _connect(self) -> aiosqlite.Connection:
+        """Connection for the write path (and the read paths not yet moved)."""
+        return aiosqlite.connect(self.db_path, **self._connect_kwargs)
+
+    def _connect_read(self) -> aiosqlite.Connection:
+        """Connection for a SELECT-only read path. Never creates the file."""
+        _require_db_file(self.db_path)
+        return aiosqlite.connect(self.db_path, **self._connect_kwargs)
 
     async def _create_tables(self, conn: aiosqlite.Connection) -> None:
         """Create the decision_materials table if missing.
@@ -195,87 +330,20 @@ class DecisionMaterialStore:
         ``None``, and the board treats ``None`` as "判断" -- which is what
         every card showed before the classification was sent at all.
         """
-        await conn.execute("""
-            CREATE TABLE IF NOT EXISTS decision_materials (
-                project        TEXT NOT NULL,
-                thread_id      TEXT NOT NULL,
-                head_msg_id    TEXT NOT NULL,
-                signature      TEXT,
-                stop_reason    TEXT,
-                parked_lane    TEXT,
-                operator_task  TEXT,
-                protocol_violation INTEGER,
-                jev_json       TEXT,
-                rules_hash     TEXT,
-                spawn_blocked_json TEXT,
-                precedents_hash TEXT,
-                question       TEXT,
-                options_json   TEXT,
-                recommendation TEXT,
-                recommendation_reason TEXT,
-                unknowns_json  TEXT,
-                stored_at      TEXT NOT NULL,
-                UNIQUE(project, thread_id)
-            )
-        """)
+        for statement in _CREATE_STATEMENTS:
+            await conn.execute(statement)
         # Pre-existing databases (57 rows on production when this shipped)
         # were created without stop_reason. PRAGMA rather than catching the
         # duplicate-column error: a swallowed OperationalError here would
         # also swallow a genuinely broken table.
-        cursor = await conn.execute("PRAGMA table_info(decision_materials)")
-        columns = {row[1] for row in await cursor.fetchall()}
-        for name, sql_type in _LATE_COLUMNS:
-            if name not in columns:
-                await conn.execute(
-                    f"ALTER TABLE decision_materials ADD COLUMN {name} {sql_type}"
-                )
-        # Tier-C の条文一覧 (T-decision-label-form-missing-article-6 rev.3)。
-        # rules_hash ごとに 1 行、書き換えない。旧版の一覧も残す: 判断材料の
-        # hash に一致する一覧だけを表示に使うので、最新 1 件では過去の材料
-        # の条文を再現できない (msg-2061 (c))。
-        await conn.execute("""
-            CREATE TABLE IF NOT EXISTS tierc_rule_catalogs (
-                rules_hash    TEXT PRIMARY KEY,
-                rules_json    TEXT NOT NULL,
-                first_seen_at TEXT NOT NULL
-            )
-        """)
-        # 材料の head ごとの停止情報と Jev のスナップショット
-        # (T-fallback-cards-get-label-form-and-route 設計 v3 §1)。
-        # ``decision_materials`` は UPSERT で過去の head を失うので、過去の
-        # fallback カードに後からラベルを付けるときの根拠と、経路の集計の
-        # 根拠をここに残す。行は head ごとに 1 つ。同じ head への再 PUT は
-        # 値を最新で上書きし、値が変わったら ``revision`` を +1 して
-        # ``changed=1`` にする (Obj-1-3: 初回の欠けた値で確定させない)。
-        await conn.execute("""
-            CREATE TABLE IF NOT EXISTS decision_material_heads (
-                project            TEXT NOT NULL,
-                thread_id          TEXT NOT NULL,
-                head_msg_id        TEXT NOT NULL,
-                stop_reason        TEXT,
-                parked_lane        TEXT,
-                protocol_violation INTEGER,
-                jev_p              REAL,
-                jev_rule           TEXT,
-                jev_model_version  TEXT,
-                rules_hash         TEXT,
-                precedents_hash    TEXT,
-                first_seen_at      TEXT NOT NULL,
-                last_put_at        TEXT NOT NULL,
-                revision           INTEGER NOT NULL DEFAULT 1,
-                changed            INTEGER NOT NULL DEFAULT 0,
-                PRIMARY KEY (project, thread_id, head_msg_id)
-            )
-        """)
-        cursor = await conn.execute("PRAGMA table_info(decision_material_heads)")
-        head_columns = {row[1] for row in await cursor.fetchall()}
-        for name, sql_type in _HEAD_LATE_COLUMNS:
-            if name not in head_columns:
-                await conn.execute(
-                    f"ALTER TABLE decision_material_heads ADD COLUMN {name} {sql_type}"
-                )
-        # No index on (project, thread_id) beyond UNIQUE -- SQLite creates an
-        # implicit index for UNIQUE, and that is the only lookup pattern.
+        for table, late in _LATE_COLUMNS_BY_TABLE:
+            cursor = await conn.execute(f"PRAGMA table_info({table})")
+            columns = {row[1] for row in await cursor.fetchall()}
+            for name, sql_type in late:
+                if name not in columns:
+                    await conn.execute(
+                        f"ALTER TABLE {table} ADD COLUMN {name} {sql_type}"
+                    )
         await conn.commit()
 
     async def put_material(
@@ -339,7 +407,7 @@ class DecisionMaterialStore:
             json.dumps(spawn_blocked) if spawn_blocked is not None else None
         )
 
-        async with aiosqlite.connect(self.db_path) as conn:
+        async with self._connect() as conn:
             await self._create_tables(conn)
             # Was there a prior row? Used to report `replaced` truthfully.
             cursor = await conn.execute(
@@ -502,9 +570,9 @@ class DecisionMaterialStore:
         return await self._select_heads("1 = 1", ())
 
     async def _select_heads(self, where: str, params: tuple[Any, ...]) -> list[dict[str, Any]]:
-        async with aiosqlite.connect(self.db_path) as conn:
+        # SELECT only (the label page's ``_anchor_candidates`` reads this).
+        async with self._connect_read() as conn:
             conn.row_factory = aiosqlite.Row
-            await self._create_tables(conn)
             cursor = await conn.execute(
                 "SELECT project, thread_id, head_msg_id, "
                 f"{', '.join(HEAD_TRACKED_COLUMNS)}, first_seen_at, last_put_at, "
@@ -530,10 +598,15 @@ class DecisionMaterialStore:
         ``stored_at``. Absence is signalled with ``None`` -- the HTTP layer
         turns that into a 404 (spec §1.2), and the judgement page renderer
         turns it into **J-absent** (spec §3).
+
+        SELECT only: no DDL, no commit, no ``mkdir``, and a missing DB file
+        raises :class:`FileNotFoundError` rather than being created. A
+        missing table or column surfaces as SQLite's ``OperationalError``.
+        Pinned by ``tests/unit/test_decision_material_facts.py::
+        test_unmigrated_db_is_schema_unsupported_and_untouched``.
         """
-        async with aiosqlite.connect(self.db_path) as conn:
+        async with self._connect_read() as conn:
             conn.row_factory = aiosqlite.Row
-            await self._create_tables(conn)
             cursor = await conn.execute(
                 """
                 SELECT project, thread_id, head_msg_id, signature, stop_reason,
@@ -587,10 +660,10 @@ class DecisionMaterialStore:
     async def get_rule_catalog(self, rules_hash: str) -> list[dict[str, str]] | None:
         """``rules_hash`` に一致する条文一覧 (送られてきた順)。無ければ ``None``。
 
-        他の hash への切り替えはしない (msg-2061 Obj-1-2)。
+        他の hash への切り替えはしない (msg-2061 Obj-1-2)。SELECT だけ
+        (:meth:`get_material` と同じ読み方)。
         """
-        async with aiosqlite.connect(self.db_path) as conn:
-            await self._create_tables(conn)
+        async with self._connect_read() as conn:
             cursor = await conn.execute(
                 "SELECT rules_json FROM tierc_rule_catalogs WHERE rules_hash = ?",
                 (rules_hash,),
@@ -618,7 +691,7 @@ class DecisionMaterialStore:
         deliberately not decoded here -- the board shows the question, and
         parsing JSON for every row to throw it away is work for nothing.
         """
-        async with aiosqlite.connect(self.db_path) as conn:
+        async with self._connect() as conn:
             conn.row_factory = aiosqlite.Row
             await self._create_tables(conn)
             cursor = await conn.execute(
