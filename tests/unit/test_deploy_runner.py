@@ -18,6 +18,8 @@ holding are:
 
 from __future__ import annotations
 
+import dataclasses
+import subprocess
 import sys
 from contextlib import contextmanager
 from pathlib import Path
@@ -452,6 +454,67 @@ def test_a_failed_restart_is_a_failure_even_if_health_passes(store, wiring, monk
 
     assert result.ok is False
     assert "restart failed" in result.error
+
+
+# ── a target with more than one unit (conclair + its principal) ──
+
+_REAL_RESTART = runner._restart
+_MAIN_UNIT = "spirrow-conclair.service"
+_PRINCIPAL_UNIT = "spirrow-conclair-principal.service"
+
+
+@pytest.fixture
+def two_unit_target(monkeypatch, target, wiring) -> DeployTarget:
+    two = dataclasses.replace(target, services=(_MAIN_UNIT, _PRINCIPAL_UNIT))
+    monkeypatch.setattr(runner, "resolve_target", lambda name: two)
+    return two
+
+
+def test_a_failed_second_restart_fails_the_deploy_and_names_both_units(
+    store, two_unit_target, monkeypatch
+):
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        assert cmd[:4] == ["sudo", "-n", "systemctl", "restart"], cmd
+        calls.append(cmd)
+        rc = 1 if cmd[4] == _PRINCIPAL_UNIT else 0
+        return subprocess.CompletedProcess(cmd, rc, stdout="", stderr="unit failed")
+
+    monkeypatch.setattr(runner, "_restart", _REAL_RESTART)
+    monkeypatch.setattr(runner.subprocess, "run", fake_run)
+    request = _approved(store)
+
+    result = runner.run(request.request_id, store=store)
+
+    # Restarted in registry order: the main unit (which migrates) first.
+    assert [c[4] for c in calls] == [_MAIN_UNIT, _PRINCIPAL_UNIT]
+    assert result.ok is False
+    assert result.status == records.STATUS_FAILED
+    assert result.services == [_MAIN_UNIT, _PRINCIPAL_UNIT]
+    restart = next(s for s in result.steps if s["name"] == "restart")
+    assert restart["ok"] is False
+    assert _PRINCIPAL_UNIT in restart["detail"]
+    assert "restart failed" in result.error
+
+
+def test_a_second_unit_that_is_not_active_fails_the_deploy_even_when_health_passes(
+    store, two_unit_target, monkeypatch
+):
+    # Both restarts succeed and the main unit's HTTP health answers 200
+    # (the `wiring` defaults); only the principal is not active.
+    monkeypatch.setattr(runner, "_is_active", lambda unit: unit != _PRINCIPAL_UNIT)
+    request = _approved(store)
+
+    result = runner.run(request.request_id, store=store)
+
+    assert result.service_state == SERVICE_DOWN
+    assert result.health_ok is True
+    verify = next(s for s in result.steps if s["name"] == "verify")
+    assert verify["ok"] is False
+    assert result.ok is False
+    assert result.status == records.STATUS_FAILED
+    assert "not every unit" in result.error
 
 
 def test_a_tree_that_moved_under_the_deploy_is_caught_on_read_back(store, wiring, monkeypatch):

@@ -12,8 +12,18 @@ re-reads on restart.
 
 Every field here was read off the running system, not off a document:
 
-- ``services`` matches ``/etc/systemd/system/spirrow-conclair.service``
-  (which is byte-identical to ``deploy/systemd/`` in the conclair repo).
+- ``services`` names two units, both under ``deploy/systemd/`` in the
+  conclair repo: ``spirrow-conclair.service`` (byte-identical to
+  ``/etc/systemd/system/spirrow-conclair.service``) and
+  ``spirrow-conclair-principal.service`` (the UDS relay principal). The
+  order matters: ``_restart`` restarts them in order and stops at the
+  first failure, and the main unit runs ``alembic upgrade head`` as
+  ``ExecStartPre``, so it goes first and the principal never starts
+  against a pre-migration schema. Both units reach the code through
+  ``repo_path`` (the release symlink), so a restart after the switch
+  lands on the new slot; that the *installed* principal unit (drop-ins
+  included) does the same is checked once on the host before the first
+  automated deploy (``docs/deploy-runner.md`` §5).
 - ``health_url`` is the loopback bind in that unit's ``ExecStart``
   (``--host 127.0.0.1 --port 8115``); conclair is not exposed directly,
   magickit is its front door.
@@ -145,7 +155,8 @@ _TARGETS: dict[str, DeployTarget] = {
     "spirrow-conclair": DeployTarget(
         name="spirrow-conclair",
         repo_path=SERVICES_ROOT / "spirrow-conclair",
-        services=("spirrow-conclair.service",),
+        # Main unit first: it migrates in ExecStartPre. See module docstring.
+        services=("spirrow-conclair.service", "spirrow-conclair-principal.service"),
         health_url="http://127.0.0.1:8115/health",
         backup_script=Path("scripts/backup.sh"),
         health_grace_s=120.0,

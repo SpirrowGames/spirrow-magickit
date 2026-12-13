@@ -508,7 +508,18 @@ def _run_locked(
     # effect as well as the pin.
     deployed_sha = _safe_head(target.repo_path)
 
-    ok = restart_ok and (health_ok is not False) and deployed_sha == pinned.sha
+    # A unit that is not `active` fails the deploy even when the HTTP health
+    # check passes: with more than one unit, health_url only speaks for the
+    # first one, and `succeeded` beside `service_state=down` would hide
+    # exactly the stopped side unit the multi-unit target exists to catch.
+    # Pinned by tests/unit/test_deploy_runner.py::
+    # test_a_second_unit_that_is_not_active_fails_the_deploy_even_when_health_passes
+    ok = (
+        restart_ok
+        and state != SERVICE_DOWN
+        and (health_ok is not False)
+        and deployed_sha == pinned.sha
+    )
     post_restart_error: str | None = None
     if ok and target.post_restart_script is not None:
         # ── 7b. post-restart (part of the deploy) ────────────────
@@ -567,7 +578,7 @@ def _run_locked(
         if ok
         else (
             post_restart_error
-            or _terminal_error(restart_ok, health_ok, deployed_sha, pinned.sha)
+            or _terminal_error(restart_ok, health_ok, deployed_sha, pinned.sha, state)
         ),
         started_at=request.started_at,
         finished_at=utcnow(),
@@ -882,10 +893,19 @@ def _diagnose(
 
 
 def _terminal_error(
-    restart_ok: bool, health_ok: bool | None, deployed_sha: str | None, wanted_sha: str
+    restart_ok: bool,
+    health_ok: bool | None,
+    deployed_sha: str | None,
+    wanted_sha: str,
+    service_state: str | None = None,
 ) -> str:
     if not restart_ok:
         return "the restart failed; see the restart step"
+    if service_state == SERVICE_DOWN and health_ok is not False:
+        return (
+            "the restart succeeded but not every unit of the target is active; "
+            "see the verify step"
+        )
     if deployed_sha != wanted_sha:
         return (
             f"the tree is on {deployed_sha} but {wanted_sha} was approved; "
