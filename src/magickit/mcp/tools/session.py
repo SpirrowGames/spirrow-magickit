@@ -375,8 +375,10 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
                 context. Call list_context_authors to reuse an existing author
                 name instead of introducing a naming-variation duplicate.
             embodiment: ADR-2026-05-29-12 self-declared runtime form
-                (web_ai_chat / terminal_coding_agent / unknown). Forwarded to
-                Prismind SessionState as meta. Empty skips the declaration.
+                (web_ai_chat / terminal_coding_agent / duet_app / unknown).
+                Forwarded to Prismind SessionState as meta; Prismind
+                (``EMBODIMENT_VALUES``) validates the value, Magickit does
+                not. Empty skips the declaration.
 
         Returns:
             Dict containing:
@@ -925,8 +927,10 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
                 the default context. Call list_context_authors to see which
                 authors have saved context for this project.
             embodiment: ADR-2026-05-29-12 self-declared runtime form
-                (web_ai_chat / terminal_coding_agent / unknown). Forwarded to
-                Prismind SessionState. Empty skips the declaration.
+                (web_ai_chat / terminal_coding_agent / duet_app / unknown).
+                Forwarded to Prismind SessionState; Prismind
+                (``EMBODIMENT_VALUES``) validates the value, Magickit does
+                not. Empty skips the declaration.
 
         Returns:
             Same structure as begin_task.
