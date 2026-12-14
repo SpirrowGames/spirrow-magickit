@@ -43,9 +43,13 @@ class PrismindCallError(RuntimeError):
 
 OptInStatus = Literal["server", "post_filter", "none_needed", "not_applied"]
 
-#: How long a "Prismind does not take exclude_categories" answer is reused
-#: before asking again. A "does take it" answer is kept for the process.
-_SCHEMA_NEGATIVE_TTL = 300.0
+#: How long an answer to "does Prismind take exclude_categories" is reused
+#: before asking again. Both answers expire: a "yes" too, so a Prismind
+#: rolled back at the same URL is noticed by the next probe (gate objection
+#: round 1 #2 on PR #178). A call that Prismind rejects *because of* that
+#: argument drops the cached answer at once and is retried without it
+#: (:meth:`PrismindAdapter._exclusion_rejected`).
+_SCHEMA_TTL = 300.0
 #: sse_url -> (supports exclude_categories, monotonic time of the answer)
 _exclude_support_cache: dict[str, tuple[bool, float]] = {}
 
@@ -104,6 +108,13 @@ class OptInPlan:
         if self.status == "server" and self.exclude:
             return {"exclude_categories": list(self.exclude)}
         return {}
+
+    def without_server(self) -> "OptInPlan":
+        """The same plan with the exclusion moved after the cut
+        (``post_filter``): used when Prismind rejected ``exclude_categories``."""
+        if self.status != "server":
+            return self
+        return OptInPlan("post_filter", self.exclude, self.opt_in)
 
     def split(
         self, rows: list[dict[str, Any]], requested_category: str
@@ -166,8 +177,16 @@ class PrismindAdapter(MCPBaseAdapter):
             timeout: Request timeout in seconds.
             opt_in_categories: Opt-in knowledge categories. ``None`` reads
                 ``settings.knowledge_opt_in_categories`` on first use. The
-                value is frozen once, so a generator is consumed once.
+                value is frozen once, so a generator is consumed once. A
+                bare ``str`` raises ``TypeError`` instead of being split into
+                characters
+                (``tests/unit/test_knowledge_opt_in.py::test_adapter_refuses_a_bare_string``).
         """
+        if isinstance(opt_in_categories, (str, bytes)):
+            raise TypeError(
+                "opt_in_categories must be an iterable of category names, "
+                f"not a single string ({opt_in_categories!r})"
+            )
         super().__init__(sse_url, timeout)
         self._opt_in: frozenset[str] | None = (
             None
@@ -191,15 +210,16 @@ class PrismindAdapter(MCPBaseAdapter):
 
         Read from the tool's inputSchema. A failed read counts as "no" and
         is not cached, so the search falls back to the after-cut filter
-        (``tests/unit/test_knowledge_opt_in.py::test_probe_failure_is_a_no_that_is_not_kept``;
-        the cache: ``::test_probe_reads_search_knowledge_schema_and_keeps_a_yes``,
+        (``tests/unit/test_knowledge_opt_in.py::test_probe_failure_is_a_no_that_is_not_kept``).
+        Either answer is reused for ``_SCHEMA_TTL`` seconds and then asked
+        again (``::test_probe_yes_is_kept_for_a_while_then_asked_again``,
         ``::test_probe_no_is_kept_for_a_while_then_asked_again``).
         """
         now = time.monotonic()
         cached = _exclude_support_cache.get(self.sse_url)
         if cached is not None:
             supported, at = cached
-            if supported or now - at < _SCHEMA_NEGATIVE_TTL:
+            if now - at < _SCHEMA_TTL:
                 return supported
         try:
             schemas = await self.get_tool_schemas()
@@ -216,6 +236,50 @@ class PrismindAdapter(MCPBaseAdapter):
             break
         _exclude_support_cache[self.sse_url] = (supported, now)
         return supported
+
+    def _exclusion_rejected(self, plan: OptInPlan, error: str) -> bool:
+        """Whether a failed search was Prismind refusing ``exclude_categories``.
+
+        True only when the plan sent the argument and the error names it.
+        Then the cached "yes" for this URL is dropped, and the caller retries
+        once with :meth:`OptInPlan.without_server` (a Prismind rolled back
+        at the same URL:
+        ``tests/unit/test_knowledge_opt_in.py::test_rolled_back_prismind_is_retried_without_exclusion``,
+        ``::test_tool_rolled_back_prismind_is_retried_without_exclusion``).
+        """
+        if plan.status != "server" or "exclude_categories" not in error:
+            return False
+        _exclude_support_cache.pop(self.sse_url, None)
+        logger.warning(
+            "Prismind rejected exclude_categories; retrying with the after-cut filter"
+        )
+        return True
+
+    async def search_knowledge_reply(
+        self, arguments: dict[str, Any], requested_category: str
+    ) -> tuple[dict[str, Any], OptInPlan]:
+        """Run Prismind's ``search_knowledge`` for the ``knowledge_search`` tool.
+
+        Adds the opt-in plan's arguments to ``arguments`` and returns the
+        reply (as :meth:`call_knowledge_tool`) with the plan that produced
+        it. The rows are not filtered here: the tool judges each row once.
+
+        Raises:
+            PrismindCallError: as :meth:`call_knowledge_tool`.
+        """
+        plan = await self.opt_in_plan(requested_category)
+        try:
+            reply = await self.call_knowledge_tool(
+                "search_knowledge", {**arguments, **plan.arguments()}
+            )
+        except PrismindCallError as e:
+            if not self._exclusion_rejected(plan, str(e)):
+                raise
+            plan = plan.without_server()
+            reply = await self.call_knowledge_tool(
+                "search_knowledge", {**arguments, **plan.arguments()}
+            )
+        return reply, plan
 
     async def opt_in_plan(
         self, requested_category: str = "", include_opt_in: bool = False
@@ -841,16 +905,25 @@ class PrismindAdapter(MCPBaseAdapter):
             arguments["tags"] = tags
         if user:
             arguments["user"] = user
-        arguments.update(plan.arguments())
 
+        # Length only: search() and get_context() reach this method too, and
+        # they logged no query text before (gate objection round 1 #3 on
+        # PR #178).
         logger.info(
             "Searching knowledge via MCP",
-            query=query[:50],
+            query_length=len(query),
             user=user,
             opt_in_exclusion=plan.status,
         )
 
-        success, result = await self._call_tool_safe("search_knowledge", arguments)
+        success, result = await self._call_tool_safe(
+            "search_knowledge", {**arguments, **plan.arguments()}
+        )
+        if not success and self._exclusion_rejected(plan, str(result)):
+            plan = plan.without_server()
+            success, result = await self._call_tool_safe(
+                "search_knowledge", {**arguments, **plan.arguments()}
+            )
         if not success:
             raise RuntimeError(f"search_knowledge failed: {result}")
 

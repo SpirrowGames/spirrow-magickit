@@ -89,6 +89,42 @@ def contract_server(store: list[dict[str, Any]]):
     return serve
 
 
+def ignoring_server(store: list[dict[str, Any]]):
+    """A Prismind that advertises ``exclude_categories`` and takes it, but
+    returns the excluded rows anyway (a broken part A or RAG server)."""
+
+    def serve(arguments: dict[str, Any]) -> list[dict[str, Any]]:
+        return store[: arguments["limit"]]
+
+    return serve
+
+
+class RolledBackAdapter(PrismindAdapter):
+    """A Prismind whose schema said ``exclude_categories`` but which now
+    (rolled back at the same URL) refuses that argument."""
+
+    def __init__(self, store: list[dict[str, Any]]) -> None:
+        super().__init__(sse_url="http://prismind.invalid/sse", opt_in_categories=[VOXEL])
+        self.store = store
+        self.sent: list[dict[str, Any]] = []
+
+    async def get_tool_schemas(self):
+        return [
+            {
+                "name": "search_knowledge",
+                "inputSchema": {"properties": {"query": {}, "exclude_categories": {}}},
+            }
+        ]
+
+    async def _call_tool_safe(self, name: str, arguments: dict[str, Any]):
+        self.sent.append(dict(arguments))
+        if "exclude_categories" in arguments:
+            return False, "Unexpected keyword argument 'exclude_categories'"
+        return True, json.dumps(
+            {"success": True, "knowledge": self.store[: arguments["limit"]]}
+        )
+
+
 def old_server(store: list[dict[str, Any]]):
     """A Prismind before part A: cuts to ``limit``, knows no exclusion."""
 
@@ -200,6 +236,44 @@ async def test_search_knowledge_named_opt_in_category_comes_back():
 
 
 @pytest.mark.asyncio
+async def test_search_knowledge_server_path_still_drops_what_came_back():
+    """Gate objection round 1 #5: Prismind advertises and takes
+    exclude_categories but returns an excluded row anyway; the after-cut
+    check still drops it."""
+    store = [_row("v1", VOXEL), _row("d1", "decision"), _row("n1", None)]
+    adapter = ToolAdapter(ignoring_server(store), supports=True)
+    rows = await adapter.search_knowledge("q", limit=3)
+    assert [r["knowledge_id"] for r in rows] == ["d1", "n1"]
+    assert adapter.sent[0]["exclude_categories"] == [VOXEL]
+
+
+@pytest.mark.asyncio
+async def test_rolled_back_prismind_is_retried_without_exclusion():
+    """Gate objection round 1 #2: a cached "yes" and a Prismind that now
+    refuses the argument. The search is retried once without it, the rows
+    are filtered after the cut, and the cached answer is gone."""
+    store = [_row("v1", VOXEL), _row("d1", "decision")]
+    adapter = RolledBackAdapter(store)
+    rows = await adapter.search_knowledge("q", limit=2)
+    assert [r["knowledge_id"] for r in rows] == ["d1"]
+    assert ["exclude_categories" in a for a in adapter.sent] == [True, False]
+    assert adapter.sse_url not in prismind_module._exclude_support_cache
+
+
+@pytest.mark.asyncio
+async def test_other_failures_are_not_retried():
+    class Down(ToolAdapter):
+        async def _call_tool_safe(self, name, arguments):
+            self.sent.append(dict(arguments))
+            return False, "connection refused"
+
+    adapter = Down(lambda a: [], supports=True)
+    with pytest.raises(RuntimeError):
+        await adapter.search_knowledge("q")
+    assert len(adapter.sent) == 1
+
+
+@pytest.mark.asyncio
 async def test_search_and_get_context_go_through_the_same_rule():
     store = [_row("v1", VOXEL, content="voxel"), _row("d1", "decision", content="dec")]
     adapter = ToolAdapter(old_server(store), supports=False)
@@ -241,6 +315,30 @@ async def test_tool_server_path_reports_server_and_nothing_dropped(tmp_path):
     assert out["opt_in_exclusion"] == "server"
     assert out["dropped_opt_in"] == 0
     assert adapter.sent[0]["exclude_categories"] == [VOXEL]
+
+
+@pytest.mark.asyncio
+async def test_tool_server_path_still_drops_what_came_back(tmp_path):
+    """Gate objection round 1 #5, through the MCP search implementation."""
+    store = [_row("v1", VOXEL), _row("d1", "decision")]
+    adapter = ToolAdapter(ignoring_server(store), supports=True)
+    out = await knowledge.search_impl(_settings(tmp_path), query="q", adapter=adapter)
+    assert [r["knowledge_id"] for r in out["results"]] == ["d1"]
+    assert out["opt_in_exclusion"] == "server"
+    assert out["dropped_opt_in"] == 1
+    assert adapter.sent[0]["exclude_categories"] == [VOXEL]
+
+
+@pytest.mark.asyncio
+async def test_tool_rolled_back_prismind_is_retried_without_exclusion(tmp_path):
+    store = [_row("v1", VOXEL), _row("d1", "decision")]
+    adapter = RolledBackAdapter(store)
+    out = await knowledge.search_impl(_settings(tmp_path), query="q", adapter=adapter)
+    assert out["ok"] is True
+    assert [r["knowledge_id"] for r in out["results"]] == ["d1"]
+    assert out["opt_in_exclusion"] == "post_filter"
+    assert out["dropped_opt_in"] == 1
+    assert ["exclude_categories" in a for a in adapter.sent] == [True, False]
 
 
 @pytest.mark.asyncio
@@ -323,13 +421,20 @@ def _schema(*props: str) -> list[dict[str, Any]]:
 
 
 @pytest.mark.asyncio
-async def test_probe_reads_search_knowledge_schema_and_keeps_a_yes():
+async def test_probe_yes_is_kept_for_a_while_then_asked_again(monkeypatch):
     adapter = ProbeAdapter([_schema("query", "exclude_categories")])
     assert await adapter._supports_exclude_categories() is True
-    # a second adapter on the same url does not ask again
-    again = ProbeAdapter([])
+    # a second adapter on the same url does not ask again within the TTL
+    again = ProbeAdapter([_schema("query")])
     assert await again._supports_exclude_categories() is True
     assert again.probes == 0
+    # after it, a rolled-back Prismind is noticed (gate objection round 1 #2)
+    real = time.monotonic
+    monkeypatch.setattr(
+        prismind_module.time, "monotonic", lambda: real() + prismind_module._SCHEMA_TTL + 1
+    )
+    assert await again._supports_exclude_categories() is False
+    assert again.probes == 1
 
 
 @pytest.mark.asyncio
@@ -342,7 +447,7 @@ async def test_probe_no_is_kept_for_a_while_then_asked_again(monkeypatch):
     monkeypatch.setattr(
         prismind_module.time,
         "monotonic",
-        lambda: real() + prismind_module._SCHEMA_NEGATIVE_TTL + 1,
+        lambda: real() + prismind_module._SCHEMA_TTL + 1,
     )
     assert await adapter._supports_exclude_categories() is True
     assert adapter.probes == 2
@@ -376,22 +481,51 @@ def _include_opt_in(call: ast.Call) -> Any:
     return None
 
 
+def _bypassing_functions(path: Path) -> list[str]:
+    """Innermost enclosing function of every search_knowledge call that
+    passes include_opt_in (a literal True is asserted)."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    found: list[str] = []
+
+    def walk(node: ast.AST, func: str) -> None:
+        for child in ast.iter_child_nodes(node):
+            inner = (
+                child.name
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
+                else func
+            )
+            if (
+                isinstance(child, ast.Call)
+                and isinstance(child.func, ast.Attribute)
+                and child.func.attr == "search_knowledge"
+            ):
+                value = _include_opt_in(child)
+                if value is not None:
+                    assert value is True, f"{path}:{child.lineno} include_opt_in={value!r}"
+                    found.append(func)
+            walk(child, inner)
+
+    walk(tree, "<module>")
+    return found
+
+
 def test_only_the_count_copy_export_and_orphan_reads_include_opt_in():
-    """msg-2628 §3b: exactly these five reads pass include_opt_in=True (a
-    literal); every other search_knowledge call in Magickit leaves it out."""
-    expected = {"mcp/tools/project.py": 3, "mcp/tools/document_maintenance.py": 2}
-    found: dict[str, int] = {}
+    """msg-2628 §3b: exactly these five operations pass include_opt_in=True
+    (a literal), once each; every other search_knowledge call in Magickit
+    leaves it out. Named by function, so moving the bypass to another
+    operation in the same file fails (gate advisory round 1 #6)."""
+    expected = {
+        ("mcp/tools/project.py", "get_project_status"),
+        ("mcp/tools/project.py", "clone_project"),
+        ("mcp/tools/project.py", "_export_project_impl"),
+        ("mcp/tools/document_maintenance.py", "_smart_delete_document_impl"),
+        ("mcp/tools/document_maintenance.py", "_detect_orphan_knowledge_impl"),
+    }
+    found: list[tuple[str, str]] = []
     for path in SRC.rglob("*.py"):
         rel = path.relative_to(SRC).as_posix()
-        for call in _search_calls(path):
-            value = _include_opt_in(call)
-            if value is None:
-                continue
-            assert value is True, f"{rel}:{call.lineno} passes include_opt_in={value!r}"
-            found[rel] = found.get(rel, 0) + 1
-    assert found == expected
-    for rel, count in expected.items():
-        assert len(_search_calls(SRC / rel)) == count
+        found.extend((rel, func) for func in _bypassing_functions(path))
+    assert sorted(found) == sorted(expected)
 
 
 def test_no_mcp_tool_takes_include_opt_in():
@@ -433,6 +567,45 @@ def test_yaml_empty_list_turns_opt_in_off(tmp_path):
     path = tmp_path / "c.yaml"
     path.write_text("knowledge:\n  opt_in_categories: []\n", encoding="utf-8")
     assert Settings.from_yaml(path).knowledge_opt_in_categories == []
+
+
+@pytest.mark.parametrize(
+    "yaml_value",
+    [
+        "voxel-mesh-inspection",  # a scalar: was split into characters
+        "null",  # would silently fall back or turn it off
+        "~",
+        '[""]',  # blank entry
+        '[" voxel-mesh-inspection"]',  # padded entry never matches
+        "[1]",
+        "{a: b}",
+    ],
+)
+def test_yaml_opt_in_refuses_malformed_values(tmp_path, yaml_value):
+    """Gate objection round 1 #1."""
+    from magickit.config import Settings
+
+    path = tmp_path / "c.yaml"
+    path.write_text(f"knowledge:\n  opt_in_categories: {yaml_value}\n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        Settings.from_yaml(path)
+
+
+def test_yaml_opt_in_list_is_taken_as_given(tmp_path):
+    from magickit.config import Settings
+
+    path = tmp_path / "c.yaml"
+    path.write_text(
+        "knowledge:\n  opt_in_categories: [voxel-mesh-inspection, b-cat]\n",
+        encoding="utf-8",
+    )
+    assert Settings.from_yaml(path).knowledge_opt_in_categories == [VOXEL, "b-cat"]
+
+
+def test_adapter_refuses_a_bare_string():
+    """Gate advisory round 1 #8: a str is iterable, but not a list of names."""
+    with pytest.raises(TypeError):
+        PrismindAdapter(sse_url="http://prismind.invalid/sse", opt_in_categories=VOXEL)
 
 
 def test_adapter_reads_the_setting_once(monkeypatch):

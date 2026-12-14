@@ -156,7 +156,13 @@ Prismind の knowledge をそのまま入れる・探す・消す口。chatroom 
     頼む (`opt_in_exclusion: "server"`)。受け付けない Prismind では、返った行から後で落とす
     (`"post_filter"`。件数が `limit` に満たないことがある)。外すものが無いとき (唯一の opt-in
     category を明示した / 設定が `[]`) は何も送らない (`"none_needed"`)
-  - `dropped_opt_in` は返ってきた行のうち落とした数で、全件での数ではない
+  - 1 行は多くとも 1 回だけ数える。先に category の照合をする: 明示した category と違う行は、
+    opt-in の category でも `dropped_other_category` に数える。`dropped_opt_in` は照合を通った後に
+    opt-in だから落とした行の数 (category が空の検索でだけ起きる)。どちらも返ってきた行のうちの数で、
+    全件での数ではない
+  - `exclude_categories` を送った呼び出しを Prismind がその引数を理由に断ったら (同じ URL で
+    古い版に戻された場合)、受け付けるかどうかの記憶を捨てて、除外なしで 1 回だけ呼び直す (`"post_filter"`)。
+    受け付けるかどうかの答えは、どちらも 300 秒で聞き直す
   - 外れる口: `knowledge_search` (category 空)、`research_and_summarize`、`generate_with_context`、
     `resume` / `begin_task`、`start_task` と `get_task(include_related_knowledge)` の関連
     knowledge、`intelligent_route` / `orchestrate_workflow` の knowledge 検索、

@@ -186,10 +186,8 @@ async def search_impl(
         arguments["user"] = user
 
     prismind = adapter or _adapter(settings)
-    plan = await prismind.opt_in_plan(category)
-    arguments.update(plan.arguments())
     try:
-        reply = await prismind.call_knowledge_tool("search_knowledge", arguments)
+        reply, plan = await prismind.search_knowledge_reply(arguments, category)
     except PrismindCallError as e:
         return _error("KnowledgeUnavailable", f"could not search knowledge: {e}")
     if not reply["success"]:
@@ -516,8 +514,13 @@ def register_tools(mcp: FastMCP, settings: Settings, *, allow_write: bool) -> No
             the search could not be run; it is not "no results".
             dropped_other_category counts rows Prismind returned in another
             category (dropped here; non-zero means Prismind ignored the
-            filter). dropped_opt_in counts opt-in rows among the rows
-            Prismind returned (dropped here), not across the whole store.
+            filter). Each returned row is counted at most once, and the
+            category check comes first: a row in another category than the
+            one you named counts in dropped_other_category even when its
+            category is opt-in. dropped_opt_in counts the rows that passed
+            the category check and were dropped here because their category
+            is opt-in (only possible with category empty); it is about the
+            rows Prismind returned, not the whole store.
             opt_in_exclusion: "server" = Prismind was asked to leave the
             opt-in categories out before it cut the result to limit;
             "post_filter" = this Prismind cannot be asked, so they were
