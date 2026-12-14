@@ -498,8 +498,10 @@ def test_a_failed_restart_stops_at_that_unit_and_fails_the_deploy(
     result = runner.run(request.request_id, store=store)
 
     # Restarted in registry order (the main unit, which migrates, first),
-    # and nothing after the first failure is attempted.
-    assert [c[4] for c in calls] == attempted
+    # one unit per invocation, and nothing after the first failure is
+    # attempted. The whole argument tail is compared so a single command
+    # naming several units cannot pass.
+    assert [c[4:] for c in calls] == [[unit] for unit in attempted]
     assert result.ok is False
     assert result.status == records.STATUS_FAILED
     assert result.services == [_MAIN_UNIT, _PRINCIPAL_UNIT]
