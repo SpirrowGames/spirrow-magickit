@@ -112,9 +112,6 @@ def test_conclair_is_deployable_and_carries_what_the_runner_needs():
         "spirrow-conclair.service",
         "spirrow-conclair-principal.service",
     )
-    assert target.services.index("spirrow-conclair.service") < target.services.index(
-        "spirrow-conclair-principal.service"
-    )
     assert target.health_url == "http://127.0.0.1:8115/health"
     # R-2: the backup has to exist before a migration can be allowed.
     assert target.backup_script == Path("scripts/backup.sh")

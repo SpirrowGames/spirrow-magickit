@@ -19,7 +19,9 @@ Every field here was read off the running system, not off a document:
   order matters: ``_restart`` restarts them in order and stops at the
   first failure, and the main unit runs ``alembic upgrade head`` as
   ``ExecStartPre``, so it goes first and the principal never starts
-  against a pre-migration schema. Both units reach the code through
+  against a pre-migration schema (pinned by
+  ``tests/unit/test_deploy_runner.py::
+  test_a_failed_restart_stops_at_that_unit_and_fails_the_deploy``). Both units reach the code through
   ``repo_path`` (the release symlink), so a restart after the switch
   lands on the new slot; that the *installed* principal unit (drop-ins
   included) does the same is checked once on the host before the first

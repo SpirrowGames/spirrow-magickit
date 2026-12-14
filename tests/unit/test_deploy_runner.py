@@ -470,15 +470,25 @@ def two_unit_target(monkeypatch, target, wiring) -> DeployTarget:
     return two
 
 
-def test_a_failed_second_restart_fails_the_deploy_and_names_both_units(
-    store, two_unit_target, monkeypatch
+@pytest.mark.parametrize(
+    ("failing", "attempted"),
+    [
+        # The main unit migrates in ExecStartPre: when it fails, `_restart`
+        # stops there and the principal is never started against a
+        # pre-migration schema.
+        pytest.param(_MAIN_UNIT, [_MAIN_UNIT], id="main-fails-principal-not-attempted"),
+        pytest.param(_PRINCIPAL_UNIT, [_MAIN_UNIT, _PRINCIPAL_UNIT], id="principal-fails"),
+    ],
+)
+def test_a_failed_restart_stops_at_that_unit_and_fails_the_deploy(
+    store, two_unit_target, monkeypatch, failing, attempted
 ):
     calls: list[list[str]] = []
 
     def fake_run(cmd, **kwargs):
         assert cmd[:4] == ["sudo", "-n", "systemctl", "restart"], cmd
         calls.append(cmd)
-        rc = 1 if cmd[4] == _PRINCIPAL_UNIT else 0
+        rc = 1 if cmd[4] == failing else 0
         return subprocess.CompletedProcess(cmd, rc, stdout="", stderr="unit failed")
 
     monkeypatch.setattr(runner, "_restart", _REAL_RESTART)
@@ -487,14 +497,15 @@ def test_a_failed_second_restart_fails_the_deploy_and_names_both_units(
 
     result = runner.run(request.request_id, store=store)
 
-    # Restarted in registry order: the main unit (which migrates) first.
-    assert [c[4] for c in calls] == [_MAIN_UNIT, _PRINCIPAL_UNIT]
+    # Restarted in registry order (the main unit, which migrates, first),
+    # and nothing after the first failure is attempted.
+    assert [c[4] for c in calls] == attempted
     assert result.ok is False
     assert result.status == records.STATUS_FAILED
     assert result.services == [_MAIN_UNIT, _PRINCIPAL_UNIT]
     restart = next(s for s in result.steps if s["name"] == "restart")
     assert restart["ok"] is False
-    assert _PRINCIPAL_UNIT in restart["detail"]
+    assert failing in restart["detail"]
     assert "restart failed" in result.error
 
 
@@ -528,8 +539,9 @@ def test_every_inactive_unit_is_named_and_every_unit_is_asked(
 
     result = runner.run(request.request_id, store=store)
 
-    # No short-circuit: both units are asked even when the first is down.
-    assert set(asked) >= {_MAIN_UNIT, _PRINCIPAL_UNIT}
+    # No short-circuit, and no repeat: each registered unit is asked
+    # exactly once, in registry order, even when the first is down.
+    assert asked == list(two_unit_target.services)
     assert result.service_state == SERVICE_DOWN
     assert result.health_ok is True
     assert result.ok is False
