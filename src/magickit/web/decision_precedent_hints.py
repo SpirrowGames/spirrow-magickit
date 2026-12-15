@@ -206,6 +206,10 @@ async def _compute_and_store(
 ) -> dph.Verified:
     project, thread_id, head, fp, ph = key
     verified = await infer(material, precedents, settings=settings)
+    if verified.error is not None:
+        # 失敗 (タイムアウトなど) は置かない ∴ 次に開いたときにもう一度聞く。
+        # Pinned by tests/unit/test_precedent_hints_web.py::test_infer_error_is_not_cached.
+        return verified
     try:
         # 自分のキーで書くだけ。読む側は今のキーと完全に一致する行しか使わない
         # ∴ 古いタスクが後から書いても画面には出ない (設計 v2 B)。
@@ -283,8 +287,6 @@ class CardHints:
         out: list[str] = []
         if self.proposal is not None:
             out.append(f"proposal:{self.proposal.proposal_id}|{self.proposal.group}")
-        if self.template is not None:
-            out.append(f"template:{self.template.route}")
         for m in self.decision.basis:
             out.append(f"precedent:{m.ref()}:basis")
         for m in self.decision.reference:
@@ -346,6 +348,16 @@ async def card_hints(
     if head_msg is None:
         return out
     out.head_msg_id = head
+    # 送信権は head ごと ∴ 提案が作れるかに関係なく先に読む。提案が消えても
+    # pending / unknown の注意 (設計 v5 Obj-4-4) は出し続ける。
+    # Pinned by tests/unit/test_precedent_hints_web.py::test_unsettled_notice_survives_proposal_loss.
+    try:
+        out.claim = await claim_store(settings).get(
+            project=project, thread_id=thread_id, head_msg_id=head
+        )
+    except Exception as e:  # noqa: BLE001 - 読めなければ出さない側に倒す
+        logger.warning("proposal claim unreadable", project=project, error=str(e))
+        out.claim = {"state": dph.CLAIM_UNKNOWN, "claimed_at": ""}
     out.material_fp = decision_next.material_fingerprint(material)
     next_human = el._is_escalation_msg(head_msg, el._label_authors())
     route = el._route_from_head(el._head_row_from_material(material))
@@ -386,7 +398,7 @@ async def card_hints(
                 project=project, thread_id=thread_id, head_msg_id=head,
                 material_fp=out.material_fp, precedents_hash=ph,
             )
-            if stored is not None:
+            if stored is not None and stored.verified.error is None:
                 verified = stored.verified
             elif compute:
                 task = _start(key, material, precedents, settings)
@@ -441,13 +453,6 @@ async def card_hints(
         target=target,
         option_id=_FREEFORM_ONLY_VALUE,
     )
-    try:
-        out.claim = await claim_store(settings).get(
-            project=project, thread_id=thread_id, head_msg_id=head
-        )
-    except Exception as e:  # noqa: BLE001 - 読めなければ出さない側に倒す
-        logger.warning("proposal claim unreadable", project=project, error=str(e))
-        out.claim = {"state": dph.CLAIM_UNKNOWN, "claimed_at": ""}
     return out
 
 
@@ -518,12 +523,24 @@ class SendClaim:
     outcome: str
 
 
+#: ``parse_adopted`` が返す「値はあるが形が崩れている」。
+MALFORMED_ADOPTION = ("", "")
+
+
 def parse_adopted(value: str | None) -> tuple[str, str] | None:
-    if not value:
+    """hidden ``_adopted_proposal`` を ``(proposal_id, plan_hash)`` に分ける。
+
+    - 送られていない・空文字 → ``None`` (通常の手動の送信)。
+    - それ以外で ``<id> <hash>`` (空白 1 つ・どちらも空でない) でない →
+      :data:`MALFORMED_ADOPTION`。呼び手は送らずに :data:`INVALID_NOTICE` で返す
+      (手動の送信に落とさない)。
+    Pinned by tests/unit/test_precedent_hints_web.py::test_malformed_adoption_is_refused.
+    """
+    if value is None or value == "":
         return None
-    parts = value.strip().split(" ")
+    parts = value.split(" ")
     if len(parts) != 2 or not all(parts):
-        return None
+        return MALFORMED_ADOPTION
     return parts[0], parts[1]
 
 
@@ -546,7 +563,8 @@ async def begin_send(
     next_participant: str,
     freeform: str,
 ) -> tuple[SendClaim | None, str | None]:
-    """送信権を取ってから提案が今も有効かを確かめる。``(claim, refusal)``。
+    """送信権を取ってから、読み直した材料とスレッドで提案が今も有効かを確かめる。
+    ``(claim, refusal)``。
 
     ``adapter.post_message`` を呼ぶ**前**に呼ぶ。無効なら送信権を消して
     (``pending`` のときだけ) 拒否の文を返す。
@@ -554,19 +572,30 @@ async def begin_send(
     from magickit.mcp.tools import chatroom as chatroom_tools
     from magickit.web.decisions import _load_material, _parked_author, _participant_choices_registered
 
-    adapter = chatroom_tools._adapter()
-    try:
-        result = await adapter.get_thread(project=project, thread_id=thread_id, mode="full")
-    finally:
-        await adapter.close()
-    if not isinstance(result, dict) or "error_type" in result:
+    if adopted == MALFORMED_ADOPTION:
         return None, INVALID_NOTICE
-    messages = result.get("messages") or []
-    thread_meta = result.get("thread") or {}
-    material, _ok = await _load_material(project, thread_id)
-    head = str((material or {}).get("head_msg_id") or "")
-    if not head or not messages:
+
+    async def _snapshot() -> tuple[list[dict[str, Any]], dict[str, Any], Any, str] | None:
+        adapter = chatroom_tools._adapter()
+        try:
+            result = await adapter.get_thread(project=project, thread_id=thread_id, mode="full")
+        finally:
+            await adapter.close()
+        if not isinstance(result, dict) or "error_type" in result:
+            return None
+        messages = result.get("messages") or []
+        thread_meta = result.get("thread") or {}
+        material, _ok = await _load_material(project, thread_id)
+        head = str((material or {}).get("head_msg_id") or "")
+        if not head or not messages:
+            return None
+        return messages, thread_meta, material, head
+
+    # 1 回目は送信権のキー (head) を決めるためだけに読む。
+    first = await _snapshot()
+    if first is None:
         return None, INVALID_NOTICE
+    head = first[3]
     claims = claim_store()
     pid, phash = adopted
     if not await claims.claim(
@@ -574,16 +603,28 @@ async def begin_send(
         subject="pending", plan_hash=phash,
     ):
         return None, ALREADY_CLAIMED_NOTICE
+    # 送信権を取った**後**に読み直し、その中身で提案を作り直す。取るのを待つ間に
+    # 材料が差し替わっても (同じ head の PUT)、古い中身では検証しない。
+    # Pinned by tests/unit/test_precedent_hints_web.py::test_send_revalidates_after_claim.
     try:
-        choices, *_ = await _participant_choices_registered(
-            messages, _parked_author(messages[-1])
-        )
-        hints = await card_hints(
-            project, thread_id, material, messages, thread_meta, list(choices), compute=False,
-        )
+        second = await _snapshot()
+        if second is None or second[3] != head:
+            hints = None
+        else:
+            messages, thread_meta, material, _head = second
+            choices, *_ = await _participant_choices_registered(
+                messages, _parked_author(messages[-1])
+            )
+            hints = await card_hints(
+                project, thread_id, material, messages, thread_meta, list(choices),
+                compute=False,
+            )
     except Exception:
         await claims.release(project=project, thread_id=thread_id, head_msg_id=head)
         raise
+    if hints is None or hints.head_msg_id != head:
+        await claims.release(project=project, thread_id=thread_id, head_msg_id=head)
+        return None, INVALID_NOTICE
     proposal = hints.proposal
     if proposal is None or proposal.proposal_id != pid or proposal.plan_hash != phash:
         await claims.release(project=project, thread_id=thread_id, head_msg_id=head)
@@ -632,6 +673,7 @@ __all__ = [
     "ALREADY_CLAIMED_NOTICE",
     "CardHints",
     "INVALID_NOTICE",
+    "MALFORMED_ADOPTION",
     "Proposal",
     "REQUESTED_TIER",
     "SendClaim",

@@ -167,6 +167,47 @@ def test_verify_ask_broken_suppresses(ask_el) -> None:
     assert [m.ref() for m in d.reference] == ["P-1@1"]
 
 
+def _drop(el: dict, field: str) -> dict:
+    return {k: v for k, v in el.items() if k != field}
+
+
+@pytest.mark.parametrize(
+    "ask_el",
+    [
+        # PR #179 gate round 1 の例: 版が文字列、excluded_by が欠ける
+        {"precedent_id": "P-2", "version": "1", "applies": False, "quote": ""},
+        _drop(_el("P-2", applies=False), "excluded_by"),
+        _drop(_el("P-2", applies=False), "quote"),
+        _drop(_el("P-2", applies=False), "applies"),
+        _el("P-2", version=True, applies=False),  # bool は int ではない
+        {**_el("P-2", applies=False), "version": 1.0},
+        {**_el("P-2", applies=False), "precedent_id": 2},
+    ],
+)
+def test_verify_ask_with_string_version_or_missing_field_is_broken(ask_el) -> None:
+    ps = [_p("P-1", "no_ask"), _p("P-2", "ask")]
+    v = h.verify_response({"results": [_el("P-1"), ask_el]}, ps)
+    assert v.ask_broken is True
+    assert not h.decide(v, h.GATE_MATCH_DECISION).proposes
+
+
+def test_verify_contradictory_applies_with_exclusion_is_malformed() -> None:
+    """``applies=true`` と除外条件の添字が並ぶ要素は形の崩れ (引用を見る前に)。"""
+    ps = [_p("P-1", "no_ask"), _p("P-2", "ask")]
+    bad_ask = _el("P-2", applies=True, excluded_by=0, quote="作った引用")
+    v = h.verify_response({"results": [_el("P-1"), bad_ask]}, ps)
+    assert v.ask_broken is True
+    assert not h.decide(v, h.GATE_MATCH_DECISION).proposes
+    # ask 以外では、その要素だけを捨てる
+    v = h.verify_response(
+        {"results": [_el("P-1", applies=True, excluded_by=0)]}, [_p("P-1", "no_ask")]
+    )
+    assert v.matches == () and not v.ask_broken
+    # applies=false と除外条件の添字は矛盾しない
+    v = h.verify_response({"results": [_el("P-1"), _el("P-2", applies=False, excluded_by=0)]}, ps)
+    assert not v.ask_broken and h.decide(v, h.GATE_MATCH_DECISION).proposes
+
+
 def test_verify_ask_not_applying_is_fine() -> None:
     ps = [_p("P-1", "no_ask"), _p("P-2", "ask")]
     v = h.verify_response({"results": [_el("P-1"), _el("P-2", applies=False)]}, ps)

@@ -250,25 +250,51 @@ def _source_msg(p: dict[str, Any]) -> str | None:
     return None
 
 
+_REQUIRED_FIELDS = ("precedent_id", "version", "applies", "excluded_by", "quote")
+
+
+def _element_key(el: dict[str, Any]) -> str | None:
+    """要素の ``precedent_id@version``。型が厳密に合わなければ ``None``。
+
+    ``precedent_id`` は str、``version`` は int (bool は不可) に限る。
+    ``"1"`` のような文字列の版は、入力の判例と照合しない (その判例は
+    「要素が無い」扱いになり、``ask`` なら ``ask_broken``)。
+    Pinned by ``tests/unit/test_decision_precedent_hints.py::test_verify_ask_with_string_version_or_missing_field_is_broken``.
+    """
+    pid, ver = el.get("precedent_id"), el.get("version")
+    if not isinstance(pid, str) or isinstance(ver, bool) or not isinstance(ver, int):
+        return None
+    return _key(pid, ver)
+
+
 def _well_formed(el: Any, precedent: dict[str, Any]) -> bool:
     if not isinstance(el, dict):
         return False
-    if not isinstance(el.get("applies"), bool):
+    if any(f not in el for f in _REQUIRED_FIELDS):
         return False
-    ex = el.get("excluded_by")
+    if not isinstance(el["applies"], bool):
+        return False
+    ex = el["excluded_by"]
     if ex is not None:
         if isinstance(ex, bool) or not isinstance(ex, int):
             return False
         if not 0 <= ex < len(precedent.get("does_not_apply_when") or []):
             return False
-    return isinstance(el.get("quote"), str)
+        # 当たる (applies=true) のに除外条件も挙げるのは矛盾。形の崩れとして扱う。
+        if el["applies"] is True:
+            return False
+    return isinstance(el["quote"], str)
 
 
 def verify_response(payload: Any, precedents: list[dict[str, Any]]) -> Verified:
     """Lexora の応答 (``{"results": [...]}``) を判例の集合と突き合わせる。
 
-    - 入力に無い ``precedent_id@version`` の要素は捨てる。
+    - 入力に無い ``precedent_id@version`` の要素は捨てる。id は str、版は
+      int で厳密に照合する。
     - 入力した判例ごとに要素がちょうど 1 つで、形が正しいことを求める。
+      必須の欄 (``precedent_id``/``version``/``applies``/``excluded_by``/
+      ``quote``) が欠けた要素や、``applies=true`` と非 null の
+      ``excluded_by`` が並ぶ要素は形の崩れ。
       ``ask`` でこれが崩れるか、``applies=true`` なのに引用の検証で落ちれば
       ``ask_broken``。``ask`` 以外は、その要素だけを捨てる。
     - 採用するのは ``applies is True``、``excluded_by is None``、引用が
@@ -284,8 +310,8 @@ def verify_response(payload: Any, precedents: list[dict[str, Any]]) -> Verified:
     for el in results:
         if not isinstance(el, dict):
             continue
-        k = _key(el.get("precedent_id"), el.get("version"))
-        if k in by_key:
+        k = _element_key(el)
+        if k is not None and k in by_key:
             seen.setdefault(k, []).append(el)
     matches: list[Match] = []
     ask_broken = False
@@ -746,12 +772,10 @@ def shown_stats(
             row = precedents.setdefault(ref, {"basis": 0, "reference": 0})
             if role in row:
                 row[role] += 1
-    proposal_subject: dict[str, str] = {}
     for r in shown:
         subj = str(r["subject"])
         if subj.startswith("proposal:"):
-            pid, _, group = subj[len("proposal:"):].partition("|")
-            proposal_subject[pid] = group or "unknown"
+            _pid, _, group = subj[len("proposal:"):].partition("|")
             proposals_shown[group or "unknown"] = proposals_shown.get(group or "unknown", 0) + 1
     groups: dict[str, dict[str, int]] = {
         g: {"shown": n, "sent": 0, "as_suggested": 0, "unsettled": 0}

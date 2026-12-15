@@ -29,12 +29,8 @@
     </div>
     {% if ph_.buttons %}
       <button type="submit" form="precedent-send-form" class="decision-precedent-send">前例どおり送る</button>
-      <button type="button" class="decision-precedent-draft-button"
-              data-precedent-draft
-              data-body="{{ ph_.proposal.body }}"
-              data-target="{{ ph_.proposal.target }}"
-              data-option="{{ ph_.proposal.option_id }}"
-              data-adopted="{{ ph_.proposal.adopted_value }}">提案を下書きに使う</button>
+      <a class="decision-precedent-draft-button" data-precedent-draft
+         href="/dashboard/decisions/{{ project|urlencode }}/{{ thread_id|urlencode }}?adopt={{ ph_.proposal.proposal_id|urlencode }}">提案を下書きに使う</a>
     {% endif %}
   {% endif %}
   {% if ph_.decision.reference %}

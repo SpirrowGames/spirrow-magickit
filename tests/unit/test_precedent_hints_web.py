@@ -313,8 +313,10 @@ async def test_halt_after_post_leaves_pending(isolated_material_store, stores, m
 
     monkeypatch.setattr(chatroom_writes, "_post_via_adapter", halt)
     adapter = fake_adapter(msgs)
-    with pytest.raises(BaseException):
+    with pytest.raises(_Halt):
         await decision_post(adapter, _form(p))
+    # 打ち切ったのは投稿の後 (投稿は 1 回呼ばれている)
+    assert adapter.post_message.await_count == 1
     with sqlite3.connect(db) as raw:
         assert raw.execute("SELECT state FROM decision_proposal_send_claims").fetchall() == [
             ("pending",)
@@ -484,7 +486,7 @@ async def test_page_shows_two_buttons_and_records_shown_once(
     assert 'id="precedent-send-form"' in r.text
     assert "P-1@1" in r.text and "P-1 当たる条件" in r.text
     # 判断 form の hidden は disabled (採用していない送信は通常の手動送信)
-    assert 'name="_adopted_proposal" value="" disabled' in r.text
+    assert 'name="_adopted_proposal" value=""\n         disabled' in r.text
     # 「自由記述のみ」以外のラジオを選択済みにしない
     hints = await _hints(msgs)
     assert f'value="{hints.proposal.adopted_value}"' in r.text
@@ -540,3 +542,365 @@ async def test_label_stats_page_shows_proposal_rows(isolated_material_store, sto
     assert "決定カードの提案" in r.text
     assert "template:r6_already_reviewed" in r.text
     assert "<td>1</td><td>1</td><td>1</td><td>0</td>" in r.text
+
+
+# ---------------------------------------------------------------------------
+# PR-gate round 1 (PR #179) の指摘への追加
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", ["onlyid", "a  b", "a b c", " ", "a b "])
+async def test_malformed_adoption_is_refused(isolated_material_store, stores, bad):
+    """値があるのに形が崩れた ``_adopted_proposal`` は送らない (手動に落とさない)。"""
+    _db, claims = stores
+    msgs = await _r6_card(isolated_material_store)
+    p = await _proposal(msgs)
+    adapter = fake_adapter(msgs)
+    r = await decision_post(adapter, _form(p, _adopted_proposal=bad))
+    assert r.status_code != 303
+    assert "提案が無効になった" in r.text
+    assert adapter.post_message.await_count == 0
+    assert await claims.list_rows() == []
+    assert ph.parse_adopted(None) is None and ph.parse_adopted("") is None
+
+
+@pytest.mark.asyncio
+async def test_malformed_adoption_while_claim_pending_does_not_post(
+    isolated_material_store, stores
+):
+    _db, _claims = stores
+    msgs = await _r6_card(isolated_material_store)
+    p = await _proposal(msgs)
+    with patch.object(chatroom_tools, "_adapter", return_value=fake_adapter(msgs)):
+        _claim, refusal = await ph.begin_send(
+            PROJECT, THREAD, (p.proposal_id, p.plan_hash),
+            content=SENTINEL, next_participant="", freeform=p.body,
+        )
+    assert refusal is None
+    adapter = fake_adapter(msgs)
+    r = await decision_post(adapter, _form(p, _adopted_proposal=p.proposal_id))
+    assert r.status_code != 303
+    assert adapter.post_message.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_unsettled_notice_survives_proposal_loss(isolated_material_store, stores):
+    """送信が unknown のまま提案が消えても (同じ head)、注意は出し続ける。"""
+    _db, claims = stores
+    msgs = await _r6_card(isolated_material_store)
+    p = await _proposal(msgs)
+    adapter = fake_adapter(msgs)
+    adapter.post_message = AsyncMock(side_effect=TimeoutError("slow"))
+    await decision_post(adapter, _form(p))
+    # 同じ head のまま、提案が作れない材料に替わる (human_stop が無くなる)
+    await put_material(isolated_material_store, "msg-2", stop_reason="human")
+    material = await decisions._get_material_store().get_material(
+        project=PROJECT, thread_id=THREAD)
+    hints = await ph.card_hints(
+        PROJECT, THREAD, material, msgs, {"last_msg_id": "msg-2"}, ["Bohr"], compute=False)
+    assert hints.proposal is None
+    assert hints.blocked and "2 回投稿されることがあります" in hints.notice()
+    r = await page_get(fake_adapter(msgs))
+    assert r.status_code == 200, r.text
+    assert "2 回投稿されることがあります" in r.text
+
+
+@pytest.mark.asyncio
+async def test_send_revalidates_after_claim(isolated_material_store, stores, monkeypatch):
+    """送信権を取る間に同じ head の材料が差し替わったら、新しい中身で検証する。"""
+    _db, claims = stores
+    msgs = await _r6_card(isolated_material_store)
+    p = await _proposal(msgs)
+    real_claim = claims.claim
+
+    async def claim_then_swap(**kw):
+        ok = await real_claim(**kw)
+        await put_material(
+            isolated_material_store, "msg-2", stop_reason="human",
+            human_stop="already_reviewed",
+            human_stop_pr_ref="SpirrowGames/spirrow-magickit#99",
+        )
+        return ok
+
+    monkeypatch.setattr(claims, "claim", claim_then_swap)
+    adapter = fake_adapter(msgs)
+    r = await decision_post(adapter, _form(p))
+    assert r.status_code != 303
+    assert "提案が無効になった" in r.text
+    assert adapter.post_message.await_count == 0
+    assert await claims.list_rows() == []
+
+
+@pytest.mark.asyncio
+async def test_send_refused_when_head_moves_after_claim(
+    isolated_material_store, stores, monkeypatch
+):
+    _db, claims = stores
+    msgs = await _r6_card(isolated_material_store)
+    p = await _proposal(msgs)
+    real_claim = claims.claim
+
+    async def claim_then_move(**kw):
+        ok = await real_claim(**kw)
+        await put_material(isolated_material_store, "msg-3", stop_reason="human")
+        return ok
+
+    monkeypatch.setattr(claims, "claim", claim_then_move)
+    adapter = fake_adapter(msgs)
+    r = await decision_post(adapter, _form(p))
+    assert r.status_code != 303
+    assert adapter.post_message.await_count == 0
+    assert await claims.list_rows() == []
+
+
+@pytest.mark.asyncio
+async def test_draft_adoption_prefills_form(isolated_material_store, stores):
+    """「提案を下書きに使う」(GET ?adopt=) が描くフォームの送信値。
+
+    R6 の空の宛先でも、自由記述のみ・本文・宛先なし・有効な hidden になる。
+    描いたフォームの値をそのまま送ると as_suggested で 1 回送られる。
+    """
+    _db, claims = stores
+    msgs = await _r6_card(isolated_material_store)
+    p = await _proposal(msgs)
+    with patch.object(chatroom_tools, "_adapter", return_value=fake_adapter(msgs)):
+        r = await _request(
+            "GET", f"/dashboard/decisions/{PROJECT}/{THREAD}", params={"adopt": p.proposal_id}
+        )
+    assert r.status_code == 200, r.text
+    form = _decision_form_values(r.text)
+    assert form["_adopted_proposal"] == p.adopted_value
+    assert form["content"] == SENTINEL
+    assert form["_freeform"] == p.body
+    assert form["next_participant"] == ""
+    # 既定の描画 (?adopt 無し) では宛先の推定が入り hidden は送られない
+    with patch.object(chatroom_tools, "_adapter", return_value=fake_adapter(msgs)):
+        plain = _decision_form_values(
+            (await _request("GET", f"/dashboard/decisions/{PROJECT}/{THREAD}")).text
+        )
+    assert "_adopted_proposal" not in plain
+    adapter = fake_adapter(msgs)
+    r = await decision_post(adapter, form)
+    assert r.status_code == 303, r.text
+    row = await claims.get(project=PROJECT, thread_id=THREAD, head_msg_id="msg-2")
+    assert row["state"] == "sent" and row["outcome"] == "as_suggested"
+
+
+@pytest.mark.asyncio
+async def test_draft_adoption_with_stale_id_keeps_hidden_disabled(
+    isolated_material_store, stores
+):
+    msgs = await _r6_card(isolated_material_store)
+    with patch.object(chatroom_tools, "_adapter", return_value=fake_adapter(msgs)):
+        r = await _request(
+            "GET", f"/dashboard/decisions/{PROJECT}/{THREAD}", params={"adopt": "stale"}
+        )
+    assert r.status_code == 200, r.text
+    assert "提案が無効になった" in r.text
+    assert "_adopted_proposal" not in _decision_form_values(r.text)
+
+
+@pytest.mark.asyncio
+async def test_draft_adoption_for_precedent_proposal_selects_head_author(
+    isolated_material_store, lexora, stores
+):
+    lexora["rows"] = [_prec("P-1", "no_ask")]
+    lexora["hits"] = ["P-1"]
+    msgs = await _human_gate_card(isolated_material_store)
+    hints = await _hints(msgs)
+    with patch.object(chatroom_tools, "_adapter", return_value=fake_adapter(msgs)):
+        r = await _request(
+            "GET", f"/dashboard/decisions/{PROJECT}/{THREAD}",
+            params={"adopt": hints.proposal.proposal_id},
+        )
+    form = _decision_form_values(r.text)
+    assert form["next_participant"] == "Einstein"
+    assert form["_freeform"] == hints.proposal.body
+    assert form["_adopted_proposal"] == hints.proposal.adopted_value
+
+
+def _decision_form_values(html_text: str) -> dict[str, str]:
+    """``class="decision-form"`` の form が送る値 (ブラウザの規則の範囲で)。
+
+    disabled の要素は送らない。radio は checked だけ、select は selected の
+    option (無ければ先頭)、textarea は中身。
+    """
+    from html.parser import HTMLParser
+
+    class P(HTMLParser):
+        def __init__(self):
+            super().__init__(convert_charrefs=True)
+            self.depth = 0
+            self.vals: dict[str, str] = {}
+            self.select: str | None = None
+            self.select_first: str | None = None
+            self.select_chosen: str | None = None
+            self.textarea: str | None = None
+            self.text = ""
+
+        def handle_starttag(self, tag, attrs):
+            a = dict(attrs)
+            if tag == "form":
+                if self.depth == 0 and "decision-form" in (a.get("class") or ""):
+                    self.depth = 1
+                elif self.depth:
+                    self.depth += 1
+                return
+            if not self.depth or "disabled" in a:
+                return
+            if tag == "input":
+                kind = a.get("type") or "text"
+                name = a.get("name")
+                if not name or kind in ("submit", "button"):
+                    return
+                if kind in ("radio", "checkbox") and "checked" not in a:
+                    return
+                self.vals[name] = a.get("value") or ""
+            elif tag == "select":
+                self.select = a.get("name")
+                self.select_first = self.select_chosen = None
+            elif tag == "option" and self.select:
+                v = a.get("value") or ""
+                if self.select_first is None:
+                    self.select_first = v
+                if "selected" in a:
+                    self.select_chosen = v
+            elif tag == "textarea":
+                self.textarea = a.get("name")
+                self.text = ""
+
+        def handle_endtag(self, tag):
+            if tag == "form" and self.depth:
+                self.depth -= 1
+            elif tag == "select" and self.select:
+                chosen = self.select_chosen if self.select_chosen is not None else self.select_first
+                self.vals[self.select] = chosen or ""
+                self.select = None
+            elif tag == "textarea" and self.textarea:
+                t = self.text[1:] if self.text.startswith("\n") else self.text
+                self.vals[self.textarea] = t
+                self.textarea = None
+
+        def handle_data(self, data):
+            if self.textarea:
+                self.text += data
+
+    parser = P()
+    parser.feed(html_text)
+    return parser.vals
+
+
+# ---------------------------------------------------------------------------
+# 本物の ``infer`` (Lexora の呼び出しを差し替える)
+# ---------------------------------------------------------------------------
+
+
+class _FakeLexora:
+    instances: list[_FakeLexora] = []
+
+    def __init__(self, *, reply=None, exc=None, delay=0.0, **kw):
+        self.kw = kw
+        self.reply, self.exc, self.delay = reply, exc, delay
+        self.calls: list[dict] = []
+        self.closed = False
+        _FakeLexora.instances.append(self)
+
+    async def chat(self, **kw):
+        self.calls.append(kw)
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        if self.exc is not None:
+            raise self.exc
+        return self.reply
+
+    async def close(self):
+        self.closed = True
+
+
+def _patch_lexora(monkeypatch, **behaviour) -> list[_FakeLexora]:
+    _FakeLexora.instances = []
+    monkeypatch.setattr(
+        ph, "LexoraAdapter", lambda **kw: _FakeLexora(**behaviour, **kw)
+    )
+    return _FakeLexora.instances
+
+
+def _infer_settings(**kw):
+    return Settings(decision_precedent_hint_timeout_seconds=kw.get("timeout", 2.0))
+
+
+@pytest.mark.asyncio
+async def test_infer_valid_response_is_verified(monkeypatch):
+    import json as _json
+
+    precs = [_prec("P-1", "no_ask")]
+    reply = "```json\n" + _json.dumps({"results": [{
+        "precedent_id": "P-1", "version": 1, "applies": True, "excluded_by": None,
+        "quote": "P-1 当たる条件",
+    }]}, ensure_ascii=False) + "\n```"
+    inst = _patch_lexora(monkeypatch, reply=reply)
+    v = await ph.infer({"question": "q?", "options": []}, precs, settings=_infer_settings())
+    assert v.error is None and [x.ref() for x in v.matches] == ["P-1@1"]
+    (lx,) = inst
+    assert lx.closed
+    (call,) = lx.calls
+    assert call["model"] == ph.REQUESTED_TIER == "light"
+    assert call["temperature"] == 0
+    assert call["response_format"] == ph.response_format()
+    assert call["messages"][0]["content"] == ph.SYSTEM_PROMPT
+    assert "P-1 当たる条件" in call["messages"][1]["content"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", ["not json at all", '{"results": "x"}', "{broken"])
+async def test_infer_malformed_response(monkeypatch, reply):
+    precs = [_prec("P-1", "no_ask"), _prec("P-2", "ask")]
+    inst = _patch_lexora(monkeypatch, reply=reply)
+    v = await ph.infer({"question": "q?"}, precs, settings=_infer_settings())
+    assert v.matches == ()
+    # ask の判例に要素が無い (または JSON が壊れている) → 提案は出ない
+    assert v.ask_broken or v.error is not None
+    assert inst[0].closed
+
+
+@pytest.mark.asyncio
+async def test_infer_timeout_is_error_and_closes(monkeypatch):
+    inst = _patch_lexora(monkeypatch, reply="{}", delay=5)
+    v = await ph.infer(
+        {"question": "q?"}, [_prec("P-1", "no_ask")], settings=_infer_settings(timeout=0.05)
+    )
+    assert v.error == "TimeoutError" and v.matches == ()
+    assert inst[0].closed
+
+
+@pytest.mark.asyncio
+async def test_infer_error_is_not_cached(isolated_material_store, monkeypatch, tmp_path):
+    """一時的な失敗は置かない ∴ 次に開いたときにもう一度聞く (回復できる)。"""
+    hint_store = core.DecisionPrecedentHintStore(db_path=str(tmp_path / "h.sqlite"))
+    monkeypatch.setattr(ph, "_hint_store", lambda settings: hint_store)
+    monkeypatch.setattr(ph, "_precedent_store", lambda settings: _Precedents([_prec("P-1", "no_ask")]))
+    monkeypatch.setattr(ph, "get_settings", lambda: Settings(decision_precedent_hint_enabled=True))
+    calls = {"n": 0}
+
+    async def flaky(material, precedents, *, settings):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return core.Verified(error="TimeoutError")
+        return core.Verified(matches=(core.Match(
+            precedent_id="P-1", version=1, kind="no_ask", quote="P-1 当たる条件",
+            source_msg=None),))
+
+    monkeypatch.setattr(ph, "infer", flaky)
+    msgs = await _human_gate_card(isolated_material_store)
+    first = await _hints(msgs)
+    assert first.proposal is None
+    # 以前の版が置いた失敗の行も、計算してよいときは無いものとして扱う
+    await hint_store.put(
+        project=PROJECT, thread_id=THREAD, head_msg_id="msg-2",
+        material_fp=first.material_fp, precedents_hash=first.precedents_hash,
+        verified=core.Verified(error="TimeoutError"), tier="light",
+    )
+    second = await _hints(msgs)
+    assert calls["n"] == 2
+    assert second.proposal is not None
