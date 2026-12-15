@@ -633,8 +633,19 @@ async def build_stats(now: datetime | None = None) -> dict[str, Any]:
         now=when,
         parse_ts=_parse_ts,
     )
+    # 決定カードの判例のヒント (T-precedent-hints-on-decision-cards 設計 v3 /
+    # v4 の「集計」)。提案ごと・定型文の経路ごとに出した/使って送った/
+    # 提案どおり送った/送ったか分からない件数、判例ごとには表示した件数だけ。
+    from magickit.core import decision_precedent_hints as dph_core
+    from magickit.web import decision_precedent_hints as dph_web
+
+    hint_stats = dph_core.shown_stats(
+        await dph_web.shown_store().list_rows(),
+        await dph_web.claim_store().list_rows(),
+    )
     return {
         "precedent_stats": precedent_stats,
+        "hint_stats": hint_stats,
         "weeks": weekly_tables(cards),
         "headless": headless_table(cards),
         "first_week": cards.first_week,

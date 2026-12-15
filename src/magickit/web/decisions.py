@@ -1601,6 +1601,26 @@ async def build_judgement_context(
             submitted=submitted_label if is_post_rerender else None,
         )
 
+    # 判例のヒント (T-precedent-hints-on-decision-cards 設計 v4 C)。新鮮な材料で、
+    # 書けるスレッドのときだけ。提案・参考・定型文・送信権の状態を 1 つの関数
+    # (web/decision_precedent_hints.card_hints) が組む ∴ 送信前の検証と同じ
+    # 中身になる。失敗しても画面は止めない (ヒント無しで出す)。
+    precedent_hints = None
+    if material_state == "fresh" and thread_write_state == "open":
+        from magickit.web import decision_precedent_hints as _dph_web
+
+        try:
+            precedent_hints = await _dph_web.card_hints(
+                project, thread_id, material, messages, thread_meta, participant_choices
+            )
+            await _dph_web.record_shown(project, thread_id, precedent_hints)
+        except Exception as e:  # noqa: BLE001 - ヒントは上乗せ
+            logger.warning(
+                "precedent hints unavailable", project=project, thread_id=thread_id,
+                error=str(e),
+            )
+            precedent_hints = None
+
     recommendation = (material_for_render or {}).get("recommendation") or None
     # 送られた宛先が候補に無かったとき、その名前 (選び直しを促す 1 行に使う)。
     next_reselect = ""
@@ -1685,6 +1705,7 @@ async def build_judgement_context(
         "thread_write_state": thread_write_state,
         "thread_status": str(thread_meta.get("status") or ""),
         "esc": esc_fields,
+        "precedent_hints": precedent_hints,
         # 送信が成功したあとの着地先。やることに戻る (スレッドへは飛ばない)。
         # やることの右ペインでは inbox.js が今のタブ・絞り込みに書き換える。
         "return_to": RETURN_TO_INBOX,

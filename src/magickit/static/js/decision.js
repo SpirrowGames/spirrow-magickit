@@ -47,4 +47,34 @@
         var next = el.getAttribute("data-next") || select.getAttribute("data-fallback") || "";
         if (hasOption(select, next)) select.value = next;
     });
+
+    // 判例のヒントの「提案を下書きに使う」(T-precedent-hints-on-decision-cards
+    // 設計 v4 C)。下書き・宛先・「自由記述のみ」をフォームに入れ、hidden の
+    // _adopted_proposal を有効にする。この hidden を入れるのはこのボタンだけ。
+    // 送ると、サーバは採用した時点の計画と比べる (変えていれば changed)。
+    document.addEventListener("click", function (e) {
+        var btn = e.target && e.target.closest && e.target.closest("[data-precedent-draft]");
+        if (!btn) return;
+        var form = btn.closest("form");
+        if (!form) return;
+        e.preventDefault();
+        var option = btn.getAttribute("data-option") || "";
+        var radios = form.querySelectorAll("input[type='radio'][name='content']");
+        for (var i = 0; i < radios.length; i++) {
+            radios[i].checked = radios[i].value === option;
+        }
+        var text = form.querySelector("textarea[name='_freeform']");
+        if (text) text.value = btn.getAttribute("data-body") || "";
+        var select = selectOf(form);
+        var target = btn.getAttribute("data-target") || "";
+        if (select && hasOption(select, target)) {
+            select.value = target;
+            select.setAttribute("data-touched", "1");
+        }
+        var hidden = form.querySelector("input[data-adopted-proposal]");
+        if (hidden) {
+            hidden.value = btn.getAttribute("data-adopted") || "";
+            hidden.disabled = false;
+        }
+    });
 })();

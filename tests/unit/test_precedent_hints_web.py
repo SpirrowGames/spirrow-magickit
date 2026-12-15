@@ -320,3 +320,223 @@ async def test_halt_after_post_leaves_pending(isolated_material_store, stores, m
             ("pending",)
         ]
     monkeypatch.undo()
+
+
+# ---------------------------------------------------------------------------
+# カードの表示 (設計 v4 C、v5 Obj-4-4) と照合の入口 (設計 v4 B)。Lexora は
+# ``ph.infer`` を差し替える (呼ばれた回数で「LLM を呼ばない」を確かめる)。
+# ---------------------------------------------------------------------------
+
+from magickit.config import Settings  # noqa: E402
+from tests.unit.test_escalation_labels import page_get  # noqa: E402
+
+CHOICES = ["Bohr", "Heisenberg", "Einstein"]
+
+
+def _prec(pid: str, kind: str) -> dict:
+    return {
+        "precedent_id": pid, "version": 1, "kind": kind, "narrows": None,
+        "principle": f"{pid} の原則：細かい実装の選択は担当が決める",
+        "applies_when": [f"{pid} 当たる条件"],
+        "does_not_apply_when": [f"{pid} 除外条件"],
+        "source_project": PROJECT, "source_thread_id": "T-x", "source_msg_id": "msg-1",
+        "status": "active", "projects": [PROJECT],
+    }
+
+
+class _Precedents:
+    def __init__(self, rows):
+        self.rows = rows
+
+    async def active_for_project(self, project):
+        return list(self.rows)
+
+
+@pytest.fixture
+def lexora(monkeypatch):
+    """判例ストアと Lexora を差し替える。``calls`` に呼ばれた回数が入る。"""
+    state = {"rows": [], "hits": [], "calls": 0}
+
+    async def fake_infer(material, precedents, *, settings):
+        state["calls"] += 1
+        return core.Verified(matches=tuple(
+            core.Match(precedent_id=p["precedent_id"], version=1, kind=p["kind"],
+                       quote=f"{p['precedent_id']} 当たる条件",
+                       source_msg=f"{PROJECT}/T-x#msg-1")
+            for p in precedents if p["precedent_id"] in state["hits"]
+        ))
+
+    monkeypatch.setattr(ph, "infer", fake_infer)
+    monkeypatch.setattr(ph, "_precedent_store", lambda settings: _Precedents(state["rows"]))
+    monkeypatch.setattr(
+        ph, "get_settings", lambda: Settings(decision_precedent_hint_enabled=True)
+    )
+    return state
+
+
+async def _hints(msgs, choices=CHOICES):
+    material = await decisions._get_material_store().get_material(
+        project=PROJECT, thread_id=THREAD
+    )
+    return await ph.card_hints(
+        PROJECT, THREAD, material, msgs, {"last_msg_id": msgs[-1]["msg_id"]}, choices,
+        wait_seconds=5,
+    )
+
+
+async def _human_gate_card(store, author="Einstein", **kw):
+    await put_material(store, "msg-2", stop_reason="human", **kw)
+    return [m("msg-1", "Bohr", "x\n\nNEXT: Einstein"), esc("msg-2", author)]
+
+
+@pytest.mark.asyncio
+async def test_human_gate_card_no_ask_proposes_to_head_author(isolated_material_store, lexora):
+    lexora["rows"] = [_prec("P-1", "no_ask"), _prec("P-2", "no_human_task")]
+    lexora["hits"] = ["P-1", "P-2"]
+    msgs = await _human_gate_card(isolated_material_store)
+    hints = await _hints(msgs)
+    assert lexora["calls"] == 1
+    assert hints.proposal is not None and hints.proposal.target == "Einstein"
+    assert hints.proposal.option_id == SENTINEL
+    assert [x.ref() for x in hints.decision.basis] == ["P-1@1"]
+    # 種類が合わない判例は参考だけ
+    assert [x.ref() for x in hints.decision.reference] == ["P-2@1"]
+    assert hints.proposal.body == core.draft_body("no_ask", hints.decision.basis)
+
+
+@pytest.mark.asyncio
+async def test_operator_work_card_uses_only_no_human_task(isolated_material_store, lexora):
+    lexora["rows"] = [_prec("P-1", "no_ask")]
+    lexora["hits"] = ["P-1"]
+    msgs = await _human_gate_card(isolated_material_store, parked_lane="operator_work")
+    hints = await _hints(msgs)
+    assert hints.gate == core.GATE_MATCH_OPERATOR_WORK
+    assert hints.proposal is None
+    assert [x.ref() for x in hints.decision.reference] == ["P-1@1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("author", ["Fermi", "conductor-relay", "human"])
+async def test_head_author_not_sendable_is_reference_only(
+    isolated_material_store, lexora, author
+):
+    lexora["rows"] = [_prec("P-1", "no_ask")]
+    lexora["hits"] = ["P-1"]
+    msgs = await _human_gate_card(isolated_material_store, author=author)
+    hints = await _hints(msgs, CHOICES + ["conductor-relay", "human"])
+    assert hints.proposal is None and not hints.buttons
+    if author == "Fermi":
+        # 照合はしたが宛先が決まらない → 根拠を参考に落とす
+        assert [x.ref() for x in hints.decision.reference] == ["P-1@1"]
+    else:
+        # システムの作者・human の head は規則 1 の外 (照合もしない)
+        assert lexora["calls"] == 0 and hints.decision.basis == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kw", "head"),
+    [
+        ({"human_stop": "already_reviewed", "human_stop_pr_ref": PR_REF}, "esc"),
+        ({"human_stop": "guard_i_redirect"}, "esc"),
+        ({"human_stop": "already_reviewed"}, "esc"),  # pr_ref が欠けた R6
+        ({}, "absent"),  # absent_next: head に NEXT が無い
+        ({"protocol_violation": True}, "esc"),  # next_human だが止まった理由
+    ],
+)
+async def test_mechanism_stops_never_call_llm_nor_show_precedents(
+    isolated_material_store, lexora, kw, head
+):
+    lexora["rows"] = [_prec("P-1", "no_ask")]
+    lexora["hits"] = ["P-1"]
+    await put_material(isolated_material_store, "msg-2", stop_reason="absent_next"
+                       if head == "absent" else "human", **kw)
+    msgs = [m("msg-1", "Einstein", "x\n\nNEXT: Bohr"),
+            m("msg-2", "Bohr", "待機します") if head == "absent" else esc("msg-2")]
+    hints = await _hints(msgs)
+    assert lexora["calls"] == 0
+    assert hints.decision.basis == () and hints.decision.reference == ()
+    assert not any(s.startswith("precedent:") for s in hints.shown_subjects())
+
+
+@pytest.mark.asyncio
+async def test_disabled_setting_does_not_call_llm(isolated_material_store, lexora, monkeypatch):
+    monkeypatch.setattr(ph, "get_settings", lambda: Settings())
+    lexora["rows"] = [_prec("P-1", "no_ask")]
+    lexora["hits"] = ["P-1"]
+    msgs = await _human_gate_card(isolated_material_store)
+    hints = await _hints(msgs)
+    assert lexora["calls"] == 0 and hints.proposal is None
+
+
+@pytest.mark.asyncio
+async def test_page_shows_two_buttons_and_records_shown_once(
+    isolated_material_store, lexora, stores
+):
+    db, _claims = stores
+    lexora["rows"] = [_prec("P-1", "no_ask")]
+    lexora["hits"] = ["P-1"]
+    msgs = await _human_gate_card(isolated_material_store)
+    adapter = fake_adapter(msgs)
+    r = await page_get(adapter)
+    assert r.status_code == 200, r.text
+    assert "前例どおり送る" in r.text and "提案を下書きに使う" in r.text
+    assert 'id="precedent-send-form"' in r.text
+    assert "P-1@1" in r.text and "P-1 当たる条件" in r.text
+    # 判断 form の hidden は disabled (採用していない送信は通常の手動送信)
+    assert 'name="_adopted_proposal" value="" disabled' in r.text
+    # 「自由記述のみ」以外のラジオを選択済みにしない
+    hints = await _hints(msgs)
+    assert f'value="{hints.proposal.adopted_value}"' in r.text
+    await page_get(adapter)
+    with sqlite3.connect(db) as raw:
+        subjects = sorted(
+            s for (s,) in raw.execute("SELECT subject FROM decision_precedent_hint_shown")
+        )
+    assert subjects == sorted(
+        [f"proposal:{hints.proposal.proposal_id}|precedent:no_ask", "precedent:P-1@1:basis"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_page_with_unsettled_claim_shows_notice_not_buttons(
+    isolated_material_store, stores
+):
+    _db, claims = stores
+    msgs = await _r6_card(isolated_material_store)
+    p = await _proposal(msgs)
+    with patch.object(chatroom_tools, "_adapter", return_value=fake_adapter(msgs)):
+        claim, refusal = await ph.begin_send(
+            PROJECT, THREAD, (p.proposal_id, p.plan_hash),
+            content=SENTINEL, next_participant="", freeform=p.body,
+        )
+    assert refusal is None
+    r = await page_get(fake_adapter(msgs))
+    assert r.status_code == 200, r.text
+    assert "前例どおり送る" not in r.text and "提案を下書きに使う" not in r.text
+    assert 'id="precedent-send-form"' not in r.text
+    assert "2 回投稿されることがあります" in r.text
+
+
+@pytest.mark.asyncio
+async def test_template_card_page_shows_draft_and_buttons(isolated_material_store, stores):
+    msgs = await _r6_card(isolated_material_store)
+    r = await page_get(fake_adapter(msgs))
+    assert r.status_code == 200, r.text
+    assert "定型の下書き" in r.text and R6_BODY in r.text
+    assert "前例どおり送る" in r.text
+    assert "参考の判例" not in r.text
+
+
+@pytest.mark.asyncio
+async def test_label_stats_page_shows_proposal_rows(isolated_material_store, stores):
+    msgs = await _r6_card(isolated_material_store)
+    await page_get(fake_adapter(msgs))  # shown を 1 件
+    p = await _proposal(msgs)
+    r = await decision_post(fake_adapter(msgs), _form(p))
+    assert r.status_code == 303, r.text
+    r = await _request("GET", "/dashboard/decisions/label-stats")
+    assert r.status_code == 200, r.text
+    assert "決定カードの提案" in r.text
+    assert "template:r6_already_reviewed" in r.text
+    assert "<td>1</td><td>1</td><td>1</td><td>0</td>" in r.text
