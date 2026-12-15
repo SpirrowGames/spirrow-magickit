@@ -511,7 +511,264 @@ class DecisionPrecedentHintStore:
         )
 
 
+
+# ---------------------------------------------------------------------------
+# 送信権 (設計 v4「送信権の状態」、v5 で外部投稿の後の失敗を unknown に統一)
+# ---------------------------------------------------------------------------
+
+CLAIM_PENDING = "pending"
+CLAIM_UNKNOWN = "unknown"
+CLAIM_SENT = "sent"
+#: 提案のボタンも一括の対象も出さない状態 (自動では戻さない)。
+CLAIM_BLOCKING: frozenset[str] = frozenset({CLAIM_PENDING, CLAIM_UNKNOWN})
+
+OUTCOME_AS_SUGGESTED = "as_suggested"
+OUTCOME_CHANGED = "changed"
+
+
+class DecisionProposalClaimStore:
+    """``decision_proposal_send_claims`` — 同じ head につき提案の送信は 1 回だけ。
+
+    - :meth:`claim` は ``state=pending`` の行を INSERT して**コミットしてから**
+      返す。``UNIQUE(project, thread_id, head_msg_id)`` が衝突すれば ``False``
+      (``already_claimed``)。同時の 2 つの取得で通るのは片方だけ
+      (``tests/unit/test_decision_precedent_hints.py::test_claim_concurrent_only_one_wins``)。
+    - :meth:`release` は ``pending`` の行だけを消す。呼ぶのは
+      ``adapter.post_message`` を呼ぶ**前**に確実に拒否されたときだけ。
+    - :meth:`mark_unknown` は ``adapter.post_message`` を呼んだ後に成功しなかった
+      とき。:meth:`mark_sent` は成功の記録を 1 回の UPDATE で書く。
+    - ``pending`` / ``unknown`` を自動で戻す処理は持たない。
+    """
+
+    def __init__(self, db_path: str) -> None:
+        self.db_path = db_path
+        Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+
+    async def _create_tables(self, conn: aiosqlite.Connection) -> None:
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS decision_proposal_send_claims (
+                project      TEXT NOT NULL,
+                thread_id    TEXT NOT NULL,
+                head_msg_id  TEXT NOT NULL,
+                proposal_id  TEXT NOT NULL,
+                subject      TEXT NOT NULL,
+                plan_hash    TEXT NOT NULL,
+                state        TEXT NOT NULL,
+                msg_id       TEXT,
+                outcome      TEXT,
+                claimed_at   TEXT NOT NULL,
+                settled_at   TEXT,
+                UNIQUE (project, thread_id, head_msg_id)
+            )
+            """
+        )
+        await conn.commit()
+
+    async def claim(
+        self,
+        *,
+        project: str,
+        thread_id: str,
+        head_msg_id: str,
+        proposal_id: str,
+        subject: str,
+        plan_hash: str,
+    ) -> bool:
+        async with aiosqlite.connect(self.db_path) as conn:
+            await self._create_tables(conn)
+            try:
+                await conn.execute(
+                    "INSERT INTO decision_proposal_send_claims "
+                    "(project, thread_id, head_msg_id, proposal_id, subject, plan_hash, "
+                    " state, claimed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        project, thread_id, head_msg_id, proposal_id, subject, plan_hash,
+                        CLAIM_PENDING, datetime.now(UTC).isoformat(),
+                    ),
+                )
+                await conn.commit()
+            except aiosqlite.IntegrityError:
+                return False
+        return True
+
+    async def _update(self, sql: str, params: tuple[Any, ...]) -> int:
+        async with aiosqlite.connect(self.db_path) as conn:
+            await self._create_tables(conn)
+            cursor = await conn.execute(sql, params)
+            await conn.commit()
+            return cursor.rowcount
+
+    async def release(self, *, project: str, thread_id: str, head_msg_id: str) -> None:
+        await self._update(
+            "DELETE FROM decision_proposal_send_claims WHERE project = ? AND thread_id = ? "
+            "AND head_msg_id = ? AND state = ?",
+            (project, thread_id, head_msg_id, CLAIM_PENDING),
+        )
+
+    async def mark_unknown(self, *, project: str, thread_id: str, head_msg_id: str) -> None:
+        await self._update(
+            "UPDATE decision_proposal_send_claims SET state = ?, settled_at = ? "
+            "WHERE project = ? AND thread_id = ? AND head_msg_id = ? AND state = ?",
+            (CLAIM_UNKNOWN, datetime.now(UTC).isoformat(), project, thread_id, head_msg_id,
+             CLAIM_PENDING),
+        )
+
+    async def mark_sent(
+        self, *, project: str, thread_id: str, head_msg_id: str, msg_id: str, outcome: str
+    ) -> None:
+        """成功の記録 = 1 回の UPDATE (設計 v4 Obj-3-4)。"""
+        await self._update(
+            "UPDATE decision_proposal_send_claims SET state = ?, msg_id = ?, outcome = ?, "
+            "settled_at = ? WHERE project = ? AND thread_id = ? AND head_msg_id = ? "
+            "AND state = ?",
+            (CLAIM_SENT, msg_id, outcome, datetime.now(UTC).isoformat(), project, thread_id,
+             head_msg_id, CLAIM_PENDING),
+        )
+
+    async def get(
+        self, *, project: str, thread_id: str, head_msg_id: str
+    ) -> dict[str, Any] | None:
+        async with aiosqlite.connect(self.db_path) as conn:
+            conn.row_factory = aiosqlite.Row
+            await self._create_tables(conn)
+            cursor = await conn.execute(
+                "SELECT * FROM decision_proposal_send_claims WHERE project = ? "
+                "AND thread_id = ? AND head_msg_id = ?",
+                (project, thread_id, head_msg_id),
+            )
+            row = await cursor.fetchone()
+        return dict(row) if row is not None else None
+
+    async def list_rows(self) -> list[dict[str, Any]]:
+        async with aiosqlite.connect(self.db_path) as conn:
+            conn.row_factory = aiosqlite.Row
+            await self._create_tables(conn)
+            cursor = await conn.execute("SELECT * FROM decision_proposal_send_claims")
+            rows = await cursor.fetchall()
+        return [dict(r) for r in rows]
+
+
+# ---------------------------------------------------------------------------
+# 表示の記録 shown (設計 v3「記録と集計」、Obj-2-10 の非 NULL の subject)
+# ---------------------------------------------------------------------------
+
+
+class DecisionPrecedentShownStore:
+    """``decision_precedent_hint_shown`` — 初めて描いたときに 1 回だけ書く。
+
+    ``subject`` は NULL にならない種別付きの識別子:
+    ``proposal:<proposal_id>`` / ``precedent:<id>@<v>:basis`` /
+    ``precedent:<id>@<v>:reference`` / ``template:<route>``。
+    """
+
+    def __init__(self, db_path: str) -> None:
+        self.db_path = db_path
+        Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+
+    async def _create_tables(self, conn: aiosqlite.Connection) -> None:
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS decision_precedent_hint_shown (
+                project          TEXT NOT NULL,
+                thread_id        TEXT NOT NULL,
+                head_msg_id      TEXT NOT NULL,
+                material_fp      TEXT NOT NULL,
+                precedents_hash  TEXT NOT NULL,
+                subject          TEXT NOT NULL,
+                shown_at         TEXT NOT NULL,
+                UNIQUE (project, thread_id, head_msg_id, material_fp, precedents_hash, subject)
+            )
+            """
+        )
+        await conn.commit()
+
+    async def record(
+        self,
+        *,
+        project: str,
+        thread_id: str,
+        head_msg_id: str,
+        material_fp: str,
+        precedents_hash: str,
+        subjects: list[str],
+    ) -> None:
+        if not subjects:
+            return
+        now = datetime.now(UTC).isoformat()
+        async with aiosqlite.connect(self.db_path) as conn:
+            await self._create_tables(conn)
+            await conn.executemany(
+                "INSERT OR IGNORE INTO decision_precedent_hint_shown "
+                "(project, thread_id, head_msg_id, material_fp, precedents_hash, subject, "
+                " shown_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (project, thread_id, head_msg_id, material_fp, precedents_hash, s, now)
+                    for s in subjects
+                ],
+            )
+            await conn.commit()
+
+    async def list_rows(self) -> list[dict[str, Any]]:
+        async with aiosqlite.connect(self.db_path) as conn:
+            conn.row_factory = aiosqlite.Row
+            await self._create_tables(conn)
+            cursor = await conn.execute("SELECT * FROM decision_precedent_hint_shown")
+            rows = await cursor.fetchall()
+        return [dict(r) for r in rows]
+
+
+def shown_stats(
+    shown: list[dict[str, Any]], claims: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """統計 (設計 v3 / v4 の「集計」)。
+
+    - 提案ごと (定型文の経路ごと・判例の kind ごとにまとめる): 出した件数・
+      使って送った件数・提案どおり送った件数・送ったか分からない件数。
+    - 判例ごと: 表示した件数だけ (根拠と参考を分ける)。
+    """
+    proposals_shown: dict[str, int] = {}
+    precedents: dict[str, dict[str, int]] = {}
+    for r in shown:
+        subj = str(r["subject"])
+        if subj.startswith("precedent:"):
+            ref, _, role = subj[len("precedent:"):].rpartition(":")
+            row = precedents.setdefault(ref, {"basis": 0, "reference": 0})
+            if role in row:
+                row[role] += 1
+    proposal_subject: dict[str, str] = {}
+    for r in shown:
+        subj = str(r["subject"])
+        if subj.startswith("proposal:"):
+            pid, _, group = subj[len("proposal:"):].partition("|")
+            proposal_subject[pid] = group or "unknown"
+            proposals_shown[group or "unknown"] = proposals_shown.get(group or "unknown", 0) + 1
+    groups: dict[str, dict[str, int]] = {
+        g: {"shown": n, "sent": 0, "as_suggested": 0, "unsettled": 0}
+        for g, n in proposals_shown.items()
+    }
+    for c in claims:
+        g = str(c.get("subject") or "unknown")
+        row = groups.setdefault(g, {"shown": 0, "sent": 0, "as_suggested": 0, "unsettled": 0})
+        if c["state"] == CLAIM_SENT:
+            row["sent"] += 1
+            if c.get("outcome") == OUTCOME_AS_SUGGESTED:
+                row["as_suggested"] += 1
+        elif c["state"] in CLAIM_BLOCKING:
+            row["unsettled"] += 1
+    return {"proposals": groups, "precedents": precedents}
+
+
 __all__ = [
+    "CLAIM_BLOCKING",
+    "CLAIM_PENDING",
+    "CLAIM_SENT",
+    "CLAIM_UNKNOWN",
+    "DecisionPrecedentShownStore",
+    "DecisionProposalClaimStore",
+    "OUTCOME_AS_SUGGESTED",
+    "OUTCOME_CHANGED",
+    "shown_stats",
     "ABSENT_NEXT_BODY",
     "BASIS_KIND_BY_GATE",
     "DECISION_ROUTES",

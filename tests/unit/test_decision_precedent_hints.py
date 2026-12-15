@@ -255,3 +255,81 @@ async def test_store_reads_only_exact_key(tmp_path) -> None:
     assert got is not None and got.verified == v
     for change in ({"head_msg_id": "m2"}, {"material_fp": "f2"}, {"precedents_hash": "pv1:b"}):
         assert await store.get(**dict(key, **change)) is None
+
+
+# --- 送信権 (設計 v4 / v5) ----------------------------------------------------------
+
+
+def _claim_key() -> dict:
+    return dict(project="p", thread_id="t", head_msg_id="m1")
+
+
+async def test_claim_concurrent_only_one_wins(tmp_path) -> None:
+    import asyncio
+
+    store = h.DecisionProposalClaimStore(str(tmp_path / "db.sqlite"))
+    results = await asyncio.gather(
+        *[
+            store.claim(**_claim_key(), proposal_id=f"pp1:{i}", subject="g", plan_hash="x")
+            for i in range(5)
+        ]
+    )
+    assert sorted(results) == [False, False, False, False, True]
+
+
+async def test_claim_pending_is_committed_and_visible_to_another_connection(tmp_path) -> None:
+    import sqlite3
+
+    db = str(tmp_path / "db.sqlite")
+    store = h.DecisionProposalClaimStore(db)
+    assert await store.claim(**_claim_key(), proposal_id="pp1:a", subject="g", plan_hash="x")
+    with sqlite3.connect(db) as raw:
+        assert raw.execute(
+            "SELECT state FROM decision_proposal_send_claims"
+        ).fetchall() == [("pending",)]
+
+
+async def test_claim_release_only_pending_then_reclaimable(tmp_path) -> None:
+    store = h.DecisionProposalClaimStore(str(tmp_path / "db.sqlite"))
+    assert await store.claim(**_claim_key(), proposal_id="a", subject="g", plan_hash="x")
+    await store.release(**_claim_key())
+    assert await store.get(**_claim_key()) is None
+    assert await store.claim(**_claim_key(), proposal_id="a", subject="g", plan_hash="x")
+    await store.mark_unknown(**_claim_key())
+    await store.release(**_claim_key())  # unknown は消さない
+    row = await store.get(**_claim_key())
+    assert row is not None and row["state"] == "unknown"
+    assert not await store.claim(**_claim_key(), proposal_id="a", subject="g", plan_hash="x")
+
+
+async def test_claim_mark_sent_single_update(tmp_path) -> None:
+    store = h.DecisionProposalClaimStore(str(tmp_path / "db.sqlite"))
+    await store.claim(**_claim_key(), proposal_id="a", subject="g", plan_hash="x")
+    await store.mark_sent(**_claim_key(), msg_id="msg-9", outcome="changed")
+    row = await store.get(**_claim_key())
+    assert row["state"] == "sent" and row["msg_id"] == "msg-9" and row["outcome"] == "changed"
+    assert row["settled_at"]
+
+
+async def test_shown_subject_unique_and_stats(tmp_path) -> None:
+    db = str(tmp_path / "db.sqlite")
+    shown = h.DecisionPrecedentShownStore(db)
+    key = dict(project="p", thread_id="t", head_msg_id="m1", material_fp="f",
+               precedents_hash="pv1:a")
+    subjects = ["proposal:pp1:x|precedent:no_ask", "precedent:P-1@1:basis",
+                "precedent:P-2@1:basis", "precedent:P-3@1:reference"]
+    await shown.record(**key, subjects=subjects)
+    await shown.record(**key, subjects=subjects)  # 2 回目は数えない
+    rows = await shown.list_rows()
+    assert len(rows) == 4
+    claims = h.DecisionProposalClaimStore(db)
+    await claims.claim(**_claim_key(), proposal_id="pp1:x", subject="precedent:no_ask",
+                       plan_hash="x")
+    await claims.mark_sent(**_claim_key(), msg_id="msg-2", outcome="as_suggested")
+    st = h.shown_stats(rows, await claims.list_rows())
+    # 複数の判例を根拠にした提案を 1 回送っても、提案ごとに 1 件
+    assert st["proposals"]["precedent:no_ask"] == {
+        "shown": 1, "sent": 1, "as_suggested": 1, "unsettled": 0
+    }
+    assert st["precedents"]["P-1@1"] == {"basis": 1, "reference": 0}
+    assert st["precedents"]["P-3@1"] == {"basis": 0, "reference": 1}

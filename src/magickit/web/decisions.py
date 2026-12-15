@@ -217,6 +217,13 @@ _NEXT_TARGET_RE = re.compile(
 _HUMAN_IDENTITIES = frozenset(chatroom_tools.HUMAN_IDENTITY_NAMES)
 
 
+def _short_str_or_none(value: Any, limit: int = 200) -> str | None:
+    """空でない ``limit`` 字以下の文字列ならそのまま、それ以外は ``None``。"""
+    if isinstance(value, str) and value.strip() and len(value) <= limit:
+        return value.strip()
+    return None
+
+
 def _is_error(result: dict[str, Any]) -> bool:
     """Conclair は failure を error envelope で返す (success flag ではない)。
 
@@ -2285,6 +2292,13 @@ async def put_decision_material(
             "InvalidMaterialPayload",
             "precedents_hash must match ^pv1:[0-9a-f]{64}$ when present",
         )
+    # mindwire #684 の ``human_stop`` / ``human_stop_pr_ref`` (T-precedent-
+    # hints-on-decision-cards)。任意。短い文字列だけを受け、それ以外の型は
+    # 送られなかったのと同じに扱う (400 にしない: 知らないキーを無視して
+    # きた従来の挙動を崩さない)。値の解釈は判例のヒントの側
+    # (core/decision_precedent_hints.template_for) が行う。
+    human_stop = _short_str_or_none(body.get("human_stop"))
+    human_stop_pr_ref = _short_str_or_none(body.get("human_stop_pr_ref"))
     # PUT のたびにこの PUT の値で照合し直す。``rules_commit`` が無ければ
     # NULL (前の PUT の結果を持ち越さない、msg-2476 Obj-1-3)。照合は保存を
     # 止めない (fail-open、mindwire D-34 に合わせる)。``verify_rules_commit``
@@ -2318,6 +2332,8 @@ async def put_decision_material(
             rules=rules,
             spawn_blocked=spawn_blocked,
             precedents_hash=precedents_hash,
+            human_stop=human_stop,
+            human_stop_pr_ref=human_stop_pr_ref,
             rules_commit=rules_commit,
             rules_verified=rules_verified,
             question=question,
