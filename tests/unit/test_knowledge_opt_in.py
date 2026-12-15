@@ -104,6 +104,9 @@ ECHO = (
     "Backend timeout while executing search_knowledge("
     "arguments={'exclude_categories': ['voxel-mesh-inspection']})"
 )
+#: A Prismind that takes the argument but refuses the value sent (gate round
+#: 3 #1 on PR #178): not a refusal of the argument itself.
+INVALID_VALUE = "Invalid argument: exclude_categories must contain at most 10 categories"
 
 
 class RolledBackAdapter(PrismindAdapter):
@@ -291,6 +294,8 @@ def test_is_exclusion_rejection(error):
     "error",
     [
         ECHO,
+        INVALID_VALUE,
+        "invalid parameter exclude_categories: expected a list",
         "connection refused",
         "Unexpected keyword argument 'limit'",
         "RAG error: collection missing (request had exclude_categories)",
@@ -317,10 +322,12 @@ async def test_rolled_back_prismind_is_retried_without_exclusion(as_reply):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("as_reply", [False, True], ids=["call_failed", "negative_reply"])
-async def test_echoed_argument_in_other_failure_is_not_retried(as_reply):
+@pytest.mark.parametrize("error", [ECHO, INVALID_VALUE], ids=["echo", "invalid_value"])
+async def test_echoed_argument_in_other_failure_is_not_retried(as_reply, error):
     """Gate objection round 2 #2: a timeout whose text echoes the argument
-    is not a refusal of it. No retry, and the cached "yes" stays."""
-    adapter = RolledBackAdapter([_row("d1", "decision")], error=ECHO, as_reply=as_reply)
+    is not a refusal of it; round 3 #1: neither is a refusal of the value
+    sent for a supported argument. No retry, and the cached "yes" stays."""
+    adapter = RolledBackAdapter([_row("d1", "decision")], error=error, as_reply=as_reply)
     if as_reply:
         await adapter.search_knowledge("q", limit=1)
     else:
@@ -415,9 +422,11 @@ async def test_tool_rolled_back_prismind_is_retried_without_exclusion(tmp_path, 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("as_reply", [False, True], ids=["call_failed", "negative_reply"])
-async def test_tool_echoed_argument_in_other_failure_is_not_retried(tmp_path, as_reply):
-    """Gate objection round 2 #2, through the MCP search implementation."""
-    adapter = RolledBackAdapter([_row("d1", "decision")], error=ECHO, as_reply=as_reply)
+@pytest.mark.parametrize("error", [ECHO, INVALID_VALUE], ids=["echo", "invalid_value"])
+async def test_tool_echoed_argument_in_other_failure_is_not_retried(tmp_path, as_reply, error):
+    """Gate objection round 2 #2 and round 3 #1, through the MCP search
+    implementation."""
+    adapter = RolledBackAdapter([_row("d1", "decision")], error=error, as_reply=as_reply)
     out = await knowledge.search_impl(_settings(tmp_path), query="q", adapter=adapter)
     assert out["ok"] is False
     assert len(adapter.sent) == 1

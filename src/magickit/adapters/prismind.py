@@ -59,14 +59,17 @@ _exclude_support_cache: dict[str, tuple[bool, float]] = {}
 #: jsonschema ("'x' was unexpected"), pydantic v2 ("x\n  Extra inputs are
 #: not permitted") and v1 ("extra fields not permitted"), and the generic
 #: "unknown / unexpected / unsupported argument: x". A failure that only
-#: echoes the name (a timeout printing the call's arguments) matches none
-#: (``tests/unit/test_knowledge_opt_in.py::test_is_exclusion_rejection``).
+#: echoes the name (a timeout printing the call's arguments) matches none,
+#: and neither does "invalid argument: x ...": that refuses a *value* of a
+#: supported argument, not the argument (gate round 3 #1 on PR #178)
+#: (``tests/unit/test_knowledge_opt_in.py::test_is_exclusion_rejection`` and
+#: ``::test_is_not_exclusion_rejection``).
 _EXCLUSION_REJECTION = re.compile(
     r"unexpected keyword argument\W{0,3}exclude_categories\b"
     r"|\bexclude_categories\W{0,3}(?:was|were) unexpected"
     r"|\bexclude_categories\W{0,3}\s*(?:extra inputs are not permitted"
     r"|extra fields not permitted)"
-    r"|\b(?:unknown|unexpected|unrecognized|unsupported|invalid)"
+    r"|\b(?:unknown|unexpected|unrecognized|unsupported)"
     r" (?:argument|parameter|field|property|key)s?\W{0,3}exclude_categories\b",
     re.IGNORECASE,
 )

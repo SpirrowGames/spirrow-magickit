@@ -164,7 +164,9 @@ Prismind の knowledge をそのまま入れる・探す・消す口。chatroom 
     古い版に戻された場合)、受け付けるかどうかの記憶を捨てて、除外なしで 1 回だけ呼び直す (`"post_filter"`)。
     断りは、呼び出しの失敗でも `{"success": false, "error": ...}` の返事でも同じに扱う。断りとみなすのは、
     その引数を名指しした検証エラー (「unexpected keyword argument 'exclude_categories'」など) のときだけで、
-    ほかの失敗 (タイムアウトなど) の文に引数名が出ているだけなら呼び直さず、記憶も捨てない
+    ほかの失敗 (タイムアウトなど) の文に引数名が出ているだけなら呼び直さず、記憶も捨てない。
+    引数は受け付けたうえで値を断った場合 (「Invalid argument: exclude_categories must ...」など) も
+    断りとはみなさない
     受け付けるかどうかの答えは、どちらも 300 秒で聞き直す
   - 外れる口: `knowledge_search` (category 空)、`research_and_summarize`、`generate_with_context`、
     `resume` / `begin_task`、`start_task` と `get_task(include_related_knowledge)` の関連
