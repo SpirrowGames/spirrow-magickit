@@ -508,7 +508,21 @@ def _run_locked(
     # effect as well as the pin.
     deployed_sha = _safe_head(target.repo_path)
 
-    ok = restart_ok and (health_ok is not False) and deployed_sha == pinned.sha
+    # A unit that could not be confirmed `active` at verify time fails the
+    # deploy, whatever HTTP health said (with several units, health_url
+    # speaks for one of them; with none, it never ran). `succeeded` beside
+    # `service_state=down` would hide exactly the stopped side unit the
+    # multi-unit target exists to catch. Single-unit targets follow the same
+    # rule, so a failed deploy also skips post_restart_script and gets the
+    # diagnosis. Pinned by tests/unit/test_deploy_runner.py::
+    # test_every_inactive_unit_is_named_and_every_unit_is_asked and
+    # test_a_single_unit_target_that_is_not_active_fails_skips_post_hook_and_is_diagnosed
+    ok = (
+        restart_ok
+        and state != SERVICE_DOWN
+        and (health_ok is not False)
+        and deployed_sha == pinned.sha
+    )
     post_restart_error: str | None = None
     if ok and target.post_restart_script is not None:
         # ── 7b. post-restart (part of the deploy) ────────────────
@@ -567,7 +581,7 @@ def _run_locked(
         if ok
         else (
             post_restart_error
-            or _terminal_error(restart_ok, health_ok, deployed_sha, pinned.sha)
+            or _terminal_error(restart_ok, health_ok, deployed_sha, pinned.sha, state)
         ),
         started_at=request.started_at,
         finished_at=utcnow(),
@@ -796,9 +810,18 @@ def _observe_service(
     # with Restart=on-failure is `activating` for the first moments after
     # `systemctl restart` returns, so sampling first and polling second
     # produced results that said `down` and `ok: true` at once.
-    active = all(_is_active(unit) for unit in target.services)
+    #
+    # Every unit is asked once -- no `all()` short-circuit -- so the names
+    # of *all* the inactive units land in health_detail (and from there in
+    # the verify step, the result and the diagnosis brief). Recording only
+    # the first would let "main down" read as "principal up" when the
+    # principal was never asked. Pinned by tests/unit/test_deploy_runner.py::
+    # test_every_inactive_unit_is_named_and_every_unit_is_asked
+    inactive = [unit for unit in target.services if not _is_active(unit)]
+    if inactive:
+        health_detail += f"; inactive units: {', '.join(inactive)}"
 
-    if not active:
+    if inactive:
         state = SERVICE_DOWN
     elif not restarted:
         state = SERVICE_UP_PREVIOUS
@@ -882,7 +905,11 @@ def _diagnose(
 
 
 def _terminal_error(
-    restart_ok: bool, health_ok: bool | None, deployed_sha: str | None, wanted_sha: str
+    restart_ok: bool,
+    health_ok: bool | None,
+    deployed_sha: str | None,
+    wanted_sha: str,
+    service_state: str | None = None,
 ) -> str:
     if not restart_ok:
         return "the restart failed; see the restart step"
@@ -890,6 +917,13 @@ def _terminal_error(
         return (
             f"the tree is on {deployed_sha} but {wanted_sha} was approved; "
             "something moved it during the deploy"
+        )
+    if service_state == SERVICE_DOWN:
+        # Observation only: no claim about HTTP health (it may not have run,
+        # health_ok=None) and no unit names (they are in health_detail).
+        return (
+            "at verify time, not every unit of the target could be confirmed "
+            "active; see health_detail for which"
         )
     return "the service restarted but did not become healthy within its grace period"
 
