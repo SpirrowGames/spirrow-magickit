@@ -606,6 +606,16 @@ class DecisionProposalClaimStore:
             (project, thread_id, head_msg_id, CLAIM_PENDING),
         )
 
+    async def set_subject(
+        self, *, project: str, thread_id: str, head_msg_id: str, subject: str
+    ) -> None:
+        """集計の区分 (``template:<route>`` / ``precedent:<kind>``) を書く。"""
+        await self._update(
+            "UPDATE decision_proposal_send_claims SET subject = ? WHERE project = ? "
+            "AND thread_id = ? AND head_msg_id = ? AND state = ?",
+            (subject, project, thread_id, head_msg_id, CLAIM_PENDING),
+        )
+
     async def mark_unknown(self, *, project: str, thread_id: str, head_msg_id: str) -> None:
         await self._update(
             "UPDATE decision_proposal_send_claims SET state = ?, settled_at = ? "

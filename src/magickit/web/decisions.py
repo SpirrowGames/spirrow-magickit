@@ -2380,6 +2380,19 @@ async def put_decision_material(
         thread_id,
         {"head_msg_id": head_msg_id, "question": question, "options": options},
     )
+    # 判例の照合も裏で始める (設定が有効なときだけ、web/decision_precedent_hints.py)。
+    from magickit.web import decision_precedent_hints
+
+    decision_precedent_hints.schedule_for_material(
+        project,
+        thread_id,
+        {
+            "head_msg_id": head_msg_id, "question": question, "options": options,
+            "stop_reason": stop_reason, "parked_lane": parked_lane,
+            "protocol_violation": protocol_violation, "human_stop": human_stop,
+            "human_stop_pr_ref": human_stop_pr_ref, "spawn_blocked": spawn_blocked,
+        },
+    )
 
     return JSONResponse(status_code=200, content=result)
 
