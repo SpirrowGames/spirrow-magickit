@@ -38,6 +38,7 @@ sudo usermod -aG {{USER_SERVICES}} spirrow-deploy
 # deploy エージェントは restart を必要としない設計 (runner がやる) が、
 # runner を分離する場合に備えてこの形を置く。verb と unit を固定する。
 spirrow-deploy ALL=(root) NOPASSWD: /usr/bin/systemctl restart spirrow-conclair.service
+spirrow-deploy ALL=(root) NOPASSWD: /usr/bin/systemctl restart spirrow-conclair-principal.service
 spirrow-deploy ALL=(root) NOPASSWD: /usr/bin/systemctl restart spirrow-lexora.service
 spirrow-deploy ALL=(root) NOPASSWD: /usr/bin/systemctl restart spirrow-cognilens.service
 spirrow-deploy ALL=(root) NOPASSWD: /usr/bin/systemctl restart spirrow-prismind.service
