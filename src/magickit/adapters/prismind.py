@@ -1,6 +1,7 @@
 """Adapter for Prismind knowledge management MCP service."""
 
 import json
+import re
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -52,6 +53,46 @@ OptInStatus = Literal["server", "post_filter", "none_needed", "not_applied"]
 _SCHEMA_TTL = 300.0
 #: sse_url -> (supports exclude_categories, monotonic time of the answer)
 _exclude_support_cache: dict[str, tuple[bool, float]] = {}
+
+#: Validation refusals that name ``exclude_categories`` as the argument
+#: refused: Python's ``TypeError`` ("unexpected keyword argument 'x'"),
+#: jsonschema ("'x' was unexpected"), pydantic v2 ("x\n  Extra inputs are
+#: not permitted") and v1 ("extra fields not permitted"), and the generic
+#: "unknown / unexpected / unsupported argument: x". A failure that only
+#: echoes the name (a timeout printing the call's arguments) matches none
+#: (``tests/unit/test_knowledge_opt_in.py::test_is_exclusion_rejection``).
+_EXCLUSION_REJECTION = re.compile(
+    r"unexpected keyword argument\W{0,3}exclude_categories\b"
+    r"|\bexclude_categories\W{0,3}(?:was|were) unexpected"
+    r"|\bexclude_categories\W{0,3}\s*(?:extra inputs are not permitted"
+    r"|extra fields not permitted)"
+    r"|\b(?:unknown|unexpected|unrecognized|unsupported|invalid)"
+    r" (?:argument|parameter|field|property|key)s?\W{0,3}exclude_categories\b",
+    re.IGNORECASE,
+)
+
+
+def is_exclusion_rejection(error: str) -> bool:
+    """Whether ``error`` is a validation refusal of ``exclude_categories``."""
+    return bool(_EXCLUSION_REJECTION.search(error))
+
+
+def _reply_error(reply: Any) -> str:
+    """The error text of a delivered ``{"success": false, ...}`` reply.
+
+    ``reply`` is a parsed dict or the JSON text Prismind sent. Anything that
+    is not a negative reply gives ``""`` (never a rejection).
+    """
+    if isinstance(reply, str):
+        try:
+            reply = json.loads(reply)
+        except json.JSONDecodeError:
+            return ""
+    if not isinstance(reply, dict) or reply.get("success") is not False:
+        return ""
+    return " ".join(
+        str(reply[k]) for k in ("error", "message", "detail") if reply.get(k)
+    )
 
 
 def opt_in_drop(row_category: str, requested_category: str, opt_in: frozenset[str]) -> bool:
@@ -238,16 +279,24 @@ class PrismindAdapter(MCPBaseAdapter):
         return supported
 
     def _exclusion_rejected(self, plan: OptInPlan, error: str) -> bool:
-        """Whether a failed search was Prismind refusing ``exclude_categories``.
+        """Whether a search was Prismind refusing ``exclude_categories``.
 
-        True only when the plan sent the argument and the error names it.
+        ``error`` is the failure text, from a failed call or from a delivered
+        ``{"success": false, "error": ...}`` reply (:func:`_reply_error`;
+        gate objection round 2 #1 on PR #178). True only when the plan sent
+        the argument and the text is a validation refusal *of that argument*
+        (:func:`is_exclusion_rejection`): an unrelated failure that merely
+        echoes the argument name is not one (gate objection round 2 #2).
         Then the cached "yes" for this URL is dropped, and the caller retries
         once with :meth:`OptInPlan.without_server` (a Prismind rolled back
         at the same URL:
         ``tests/unit/test_knowledge_opt_in.py::test_rolled_back_prismind_is_retried_without_exclusion``,
-        ``::test_tool_rolled_back_prismind_is_retried_without_exclusion``).
+        ``::test_tool_rolled_back_prismind_is_retried_without_exclusion``;
+        echoed name, no retry and cache kept:
+        ``::test_echoed_argument_in_other_failure_is_not_retried``,
+        ``::test_tool_echoed_argument_in_other_failure_is_not_retried``).
         """
-        if plan.status != "server" or "exclude_categories" not in error:
+        if plan.status != "server" or not is_exclusion_rejection(error):
             return False
         _exclude_support_cache.pop(self.sse_url, None)
         logger.warning(
@@ -275,10 +324,15 @@ class PrismindAdapter(MCPBaseAdapter):
         except PrismindCallError as e:
             if not self._exclusion_rejected(plan, str(e)):
                 raise
-            plan = plan.without_server()
-            reply = await self.call_knowledge_tool(
-                "search_knowledge", {**arguments, **plan.arguments()}
-            )
+            reply = None
+        if reply is not None and (
+            reply["success"] or not self._exclusion_rejected(plan, _reply_error(reply))
+        ):
+            return reply, plan
+        plan = plan.without_server()
+        reply = await self.call_knowledge_tool(
+            "search_knowledge", {**arguments, **plan.arguments()}
+        )
         return reply, plan
 
     async def opt_in_plan(
@@ -919,7 +973,9 @@ class PrismindAdapter(MCPBaseAdapter):
         success, result = await self._call_tool_safe(
             "search_knowledge", {**arguments, **plan.arguments()}
         )
-        if not success and self._exclusion_rejected(plan, str(result)):
+        if self._exclusion_rejected(
+            plan, str(result) if not success else _reply_error(result)
+        ):
             plan = plan.without_server()
             success, result = await self._call_tool_safe(
                 "search_knowledge", {**arguments, **plan.arguments()}

@@ -99,13 +99,35 @@ def ignoring_server(store: list[dict[str, Any]]):
     return serve
 
 
-class RolledBackAdapter(PrismindAdapter):
-    """A Prismind whose schema said ``exclude_categories`` but which now
-    (rolled back at the same URL) refuses that argument."""
+REFUSAL = "Unexpected keyword argument 'exclude_categories'"
+ECHO = (
+    "Backend timeout while executing search_knowledge("
+    "arguments={'exclude_categories': ['voxel-mesh-inspection']})"
+)
 
-    def __init__(self, store: list[dict[str, Any]]) -> None:
+
+class RolledBackAdapter(PrismindAdapter):
+    """A Prismind whose schema said ``exclude_categories`` but whose calls
+    carrying it now fail with ``error``.
+
+    ``as_reply`` False: the call itself fails (``_call_tool_safe`` gives
+    ``(False, error)``). True: the call goes through and Prismind answers
+    ``{"success": false, "error": error}`` (gate objection round 2 #1).
+    With the default ``error`` this is a Prismind rolled back at the same
+    URL; with :data:`ECHO` it is an unrelated failure that echoes the name.
+    """
+
+    def __init__(
+        self,
+        store: list[dict[str, Any]],
+        *,
+        error: str = REFUSAL,
+        as_reply: bool = False,
+    ) -> None:
         super().__init__(sse_url="http://prismind.invalid/sse", opt_in_categories=[VOXEL])
         self.store = store
+        self.error = error
+        self.as_reply = as_reply
         self.sent: list[dict[str, Any]] = []
 
     async def get_tool_schemas(self):
@@ -119,7 +141,9 @@ class RolledBackAdapter(PrismindAdapter):
     async def _call_tool_safe(self, name: str, arguments: dict[str, Any]):
         self.sent.append(dict(arguments))
         if "exclude_categories" in arguments:
-            return False, "Unexpected keyword argument 'exclude_categories'"
+            if self.as_reply:
+                return True, json.dumps({"success": False, "error": self.error})
+            return False, self.error
         return True, json.dumps(
             {"success": True, "knowledge": self.store[: arguments["limit"]]}
         )
@@ -247,17 +271,63 @@ async def test_search_knowledge_server_path_still_drops_what_came_back():
     assert adapter.sent[0]["exclude_categories"] == [VOXEL]
 
 
+@pytest.mark.parametrize(
+    "error",
+    [
+        REFUSAL,
+        "search_knowledge() got an unexpected keyword argument 'exclude_categories'",
+        "Additional properties are not allowed ('exclude_categories' was unexpected)",
+        "1 validation error for search_knowledgeArguments\nexclude_categories\n"
+        "  Extra inputs are not permitted [type=extra_forbidden]",
+        "exclude_categories: extra fields not permitted",
+        "Unknown argument: exclude_categories",
+    ],
+)
+def test_is_exclusion_rejection(error):
+    assert prismind_module.is_exclusion_rejection(error)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ECHO,
+        "connection refused",
+        "Unexpected keyword argument 'limit'",
+        "RAG error: collection missing (request had exclude_categories)",
+    ],
+)
+def test_is_not_exclusion_rejection(error):
+    assert not prismind_module.is_exclusion_rejection(error)
+
+
 @pytest.mark.asyncio
-async def test_rolled_back_prismind_is_retried_without_exclusion():
-    """Gate objection round 1 #2: a cached "yes" and a Prismind that now
-    refuses the argument. The search is retried once without it, the rows
-    are filtered after the cut, and the cached answer is gone."""
+@pytest.mark.parametrize("as_reply", [False, True], ids=["call_failed", "negative_reply"])
+async def test_rolled_back_prismind_is_retried_without_exclusion(as_reply):
+    """Gate objection round 1 #2 (and round 2 #1 for ``negative_reply``): a
+    cached "yes" and a Prismind that now refuses the argument. The search is
+    retried once without it, the rows are filtered after the cut, and the
+    cached answer is gone."""
     store = [_row("v1", VOXEL), _row("d1", "decision")]
-    adapter = RolledBackAdapter(store)
+    adapter = RolledBackAdapter(store, as_reply=as_reply)
     rows = await adapter.search_knowledge("q", limit=2)
     assert [r["knowledge_id"] for r in rows] == ["d1"]
     assert ["exclude_categories" in a for a in adapter.sent] == [True, False]
     assert adapter.sse_url not in prismind_module._exclude_support_cache
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("as_reply", [False, True], ids=["call_failed", "negative_reply"])
+async def test_echoed_argument_in_other_failure_is_not_retried(as_reply):
+    """Gate objection round 2 #2: a timeout whose text echoes the argument
+    is not a refusal of it. No retry, and the cached "yes" stays."""
+    adapter = RolledBackAdapter([_row("d1", "decision")], error=ECHO, as_reply=as_reply)
+    if as_reply:
+        await adapter.search_knowledge("q", limit=1)
+    else:
+        with pytest.raises(RuntimeError):
+            await adapter.search_knowledge("q", limit=1)
+    assert len(adapter.sent) == 1
+    assert prismind_module._exclude_support_cache[adapter.sse_url][0] is True
 
 
 @pytest.mark.asyncio
@@ -330,15 +400,28 @@ async def test_tool_server_path_still_drops_what_came_back(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_tool_rolled_back_prismind_is_retried_without_exclusion(tmp_path):
+@pytest.mark.parametrize("as_reply", [False, True], ids=["call_failed", "negative_reply"])
+async def test_tool_rolled_back_prismind_is_retried_without_exclusion(tmp_path, as_reply):
     store = [_row("v1", VOXEL), _row("d1", "decision")]
-    adapter = RolledBackAdapter(store)
+    adapter = RolledBackAdapter(store, as_reply=as_reply)
     out = await knowledge.search_impl(_settings(tmp_path), query="q", adapter=adapter)
     assert out["ok"] is True
     assert [r["knowledge_id"] for r in out["results"]] == ["d1"]
     assert out["opt_in_exclusion"] == "post_filter"
     assert out["dropped_opt_in"] == 1
     assert ["exclude_categories" in a for a in adapter.sent] == [True, False]
+    assert adapter.sse_url not in prismind_module._exclude_support_cache
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("as_reply", [False, True], ids=["call_failed", "negative_reply"])
+async def test_tool_echoed_argument_in_other_failure_is_not_retried(tmp_path, as_reply):
+    """Gate objection round 2 #2, through the MCP search implementation."""
+    adapter = RolledBackAdapter([_row("d1", "decision")], error=ECHO, as_reply=as_reply)
+    out = await knowledge.search_impl(_settings(tmp_path), query="q", adapter=adapter)
+    assert out["ok"] is False
+    assert len(adapter.sent) == 1
+    assert prismind_module._exclude_support_cache[adapter.sse_url][0] is True
 
 
 @pytest.mark.asyncio
@@ -461,17 +544,6 @@ async def test_probe_failure_is_a_no_that_is_not_kept():
 
 
 # --- who passes include_opt_in ---
-
-
-def _search_calls(path: Path) -> list[ast.Call]:
-    tree = ast.parse(path.read_text(encoding="utf-8"))
-    return [
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "search_knowledge"
-    ]
 
 
 def _include_opt_in(call: ast.Call) -> Any:
