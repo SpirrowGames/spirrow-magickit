@@ -1687,7 +1687,7 @@ async def build_judgement_context(
             selected_target = ph_proposal.target
             adopted_value = ph_proposal.adopted_value
         else:
-            post_error_message = _dph_web.INVALID_NOTICE
+            post_error_message = _dph_web.ADOPT_STALE_NOTICE
 
     spawn_ctx = spawnability_context(
         material, participant_choices, selected_target, submitted_ack_target,

@@ -250,6 +250,8 @@ def _source_msg(p: dict[str, Any]) -> str | None:
     return None
 
 
+MALFORMED_RESPONSE = "malformed_response"
+
 _REQUIRED_FIELDS = ("precedent_id", "version", "applies", "excluded_by", "quote")
 
 
@@ -270,7 +272,9 @@ def _element_key(el: dict[str, Any]) -> str | None:
 def _well_formed(el: Any, precedent: dict[str, Any]) -> bool:
     if not isinstance(el, dict):
         return False
-    if any(f not in el for f in _REQUIRED_FIELDS):
+    # 欄はちょうど 5 つ (応答の型の additionalProperties=false と同じ)。
+    # Pinned by tests/unit/test_decision_precedent_hints.py::test_verify_ask_with_extra_field_is_broken.
+    if set(el) != set(_REQUIRED_FIELDS):
         return False
     if not isinstance(el["applies"], bool):
         return False
@@ -292,8 +296,8 @@ def verify_response(payload: Any, precedents: list[dict[str, Any]]) -> Verified:
     - 入力に無い ``precedent_id@version`` の要素は捨てる。id は str、版は
       int で厳密に照合する。
     - 入力した判例ごとに要素がちょうど 1 つで、形が正しいことを求める。
-      必須の欄 (``precedent_id``/``version``/``applies``/``excluded_by``/
-      ``quote``) が欠けた要素や、``applies=true`` と非 null の
+      欄がちょうど ``precedent_id``/``version``/``applies``/``excluded_by``/
+      ``quote`` でない要素 (欠ける・余分がある) や、``applies=true`` と非 null の
       ``excluded_by`` が並ぶ要素は形の崩れ。
       ``ask`` でこれが崩れるか、``applies=true`` なのに引用の検証で落ちれば
       ``ask_broken``。``ask`` 以外は、その要素だけを捨てる。
@@ -305,7 +309,10 @@ def verify_response(payload: Any, precedents: list[dict[str, Any]]) -> Verified:
     by_key = {_key(p["precedent_id"], p["version"]): p for p in precedents}
     results = payload.get("results") if isinstance(payload, dict) else None
     if not isinstance(results, list):
-        results = []
+        # 外側の形が崩れている (JSON が無い・results が配列でない) のは照合の失敗。
+        # 「どれも当たらない」と区別し、置かずに次に開いたとき聞き直す。
+        # Pinned by tests/unit/test_decision_precedent_hints.py::test_verify_garbage_payload.
+        return Verified(error=MALFORMED_RESPONSE)
     seen: dict[str, list[Any]] = {}
     for el in results:
         if not isinstance(el, dict):
@@ -694,8 +701,8 @@ class DecisionPrecedentShownStore:
     """``decision_precedent_hint_shown`` — 初めて描いたときに 1 回だけ書く。
 
     ``subject`` は NULL にならない種別付きの識別子:
-    ``proposal:<proposal_id>`` / ``precedent:<id>@<v>:basis`` /
-    ``precedent:<id>@<v>:reference`` / ``template:<route>``。
+    ``proposal:<proposal_id>|<group>`` (group は定型文の経路か判例の kind) /
+    ``precedent:<id>@<v>:basis`` / ``precedent:<id>@<v>:reference``。
     """
 
     def __init__(self, db_path: str) -> None:

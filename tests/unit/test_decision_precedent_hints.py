@@ -191,6 +191,18 @@ def test_verify_ask_with_string_version_or_missing_field_is_broken(ask_el) -> No
     assert not h.decide(v, h.GATE_MATCH_DECISION).proposes
 
 
+def test_verify_ask_with_extra_field_is_broken() -> None:
+    """欄が 5 つちょうどでない (余分がある) ``ask`` は形の崩れ (PR #179 gate round 2)。"""
+    ps = [_p("P-1", "no_ask"), _p("P-2", "ask")]
+    extra = {**_el("P-2", applies=False), "unexpected": True}
+    v = h.verify_response({"results": [_el("P-1"), extra]}, ps)
+    assert v.ask_broken is True
+    assert not h.decide(v, h.GATE_MATCH_DECISION).proposes
+    # ask 以外なら、その要素だけを捨てる
+    v2 = h.verify_response({"results": [{**_el("P-1"), "unexpected": 1}]}, [_p("P-1", "no_ask")])
+    assert v2.matches == () and not v2.ask_broken
+
+
 def test_verify_contradictory_applies_with_exclusion_is_malformed() -> None:
     """``applies=true`` と除外条件の添字が並ぶ要素は形の崩れ (引用を見る前に)。"""
     ps = [_p("P-1", "no_ask"), _p("P-2", "ask")]
@@ -223,9 +235,15 @@ def test_verify_non_ask_missing_only_drops_that_element() -> None:
 
 def test_verify_garbage_payload() -> None:
     ps = [_p("P-1", "no_ask")]
-    assert h.verify_response("nope", ps).matches == ()
-    assert h.verify_response({"results": "x"}, ps).matches == ()
-    assert h.verify_response({"results": "x"}, [_p("P-2", "ask")]).ask_broken
+    # 外側の形が崩れた応答は「当たらない」ではなく照合の失敗 (置かない)
+    for payload in ("nope", None, {"results": "x"}, {}, []):
+        v = h.verify_response(payload, ps)
+        assert v.matches == () and v.error == h.MALFORMED_RESPONSE
+    v = h.verify_response({"results": "x"}, [_p("P-2", "ask")])
+    assert v.error == h.MALFORMED_RESPONSE
+    assert not h.decide(v, h.GATE_MATCH_DECISION).proposes
+    # results が空の配列は正しい形 (どれも当たらない)
+    assert h.verify_response({"results": []}, ps).error is None
 
 
 # --- decide ----------------------------------------------------------------------

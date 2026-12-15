@@ -486,7 +486,7 @@ async def test_page_shows_two_buttons_and_records_shown_once(
     assert 'id="precedent-send-form"' in r.text
     assert "P-1@1" in r.text and "P-1 当たる条件" in r.text
     # 判断 form の hidden は disabled (採用していない送信は通常の手動送信)
-    assert 'name="_adopted_proposal" value=""\n         disabled' in r.text
+    assert "_adopted_proposal" not in _decision_form_values(r.text)
     # 「自由記述のみ」以外のラジオを選択済みにしない
     hints = await _hints(msgs)
     assert f'value="{hints.proposal.adopted_value}"' in r.text
@@ -697,7 +697,9 @@ async def test_draft_adoption_with_stale_id_keeps_hidden_disabled(
             "GET", f"/dashboard/decisions/{PROJECT}/{THREAD}", params={"adopt": "stale"}
         )
     assert r.status_code == 200, r.text
-    assert "提案が無効になった" in r.text
+    # GET は入力中の値を運ばない ∴ 「残しています」とは言わない
+    assert ph.ADOPT_STALE_NOTICE in r.text
+    assert ph.INVALID_NOTICE not in r.text
     assert "_adopted_proposal" not in _decision_form_values(r.text)
 
 
@@ -859,9 +861,45 @@ async def test_infer_malformed_response(monkeypatch, reply):
     inst = _patch_lexora(monkeypatch, reply=reply)
     v = await ph.infer({"question": "q?"}, precs, settings=_infer_settings())
     assert v.matches == ()
-    # ask の判例に要素が無い (または JSON が壊れている) → 提案は出ない
-    assert v.ask_broken or v.error is not None
+    # JSON が無い・壊れている・results が配列でない → 照合の失敗 (置かれない)
+    assert v.error is not None
     assert inst[0].closed
+
+
+@pytest.mark.asyncio
+async def test_malformed_reply_is_not_cached_and_recovers(
+    isolated_material_store, monkeypatch, tmp_path
+):
+    """形の崩れた応答の後、同じキーで正しい応答が来れば提案が出る (PR #179 gate round 2)。"""
+    import json as _json
+
+    hint_store = core.DecisionPrecedentHintStore(db_path=str(tmp_path / "h.sqlite"))
+    monkeypatch.setattr(ph, "_hint_store", lambda settings: hint_store)
+    monkeypatch.setattr(ph, "_precedent_store", lambda settings: _Precedents([_prec("P-1", "no_ask")]))
+    monkeypatch.setattr(ph, "get_settings", lambda: Settings(decision_precedent_hint_enabled=True))
+    valid = _json.dumps({"results": [{
+        "precedent_id": "P-1", "version": 1, "applies": True, "excluded_by": None,
+        "quote": "P-1 当たる条件",
+    }]}, ensure_ascii=False)
+    replies = iter(["not json at all", valid])
+
+    class _Seq(_FakeLexora):
+        async def chat(self, **kw):
+            self.calls.append(kw)
+            return next(replies)
+
+    monkeypatch.setattr(ph, "LexoraAdapter", lambda **kw: _Seq())
+    msgs = await _human_gate_card(isolated_material_store)
+    first = await _hints(msgs)
+    assert first.proposal is None
+    assert await hint_store.get(
+        project=PROJECT, thread_id=THREAD, head_msg_id="msg-2",
+        material_fp=first.material_fp, precedents_hash=first.precedents_hash,
+    ) is None
+    second = await _hints(msgs)
+    assert second.material_fp == first.material_fp
+    assert second.precedents_hash == first.precedents_hash
+    assert second.proposal is not None
 
 
 @pytest.mark.asyncio

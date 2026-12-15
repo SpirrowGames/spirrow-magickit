@@ -53,6 +53,13 @@ UNSETTLED_NOTICE = (
     "送信中の投稿があとから届くこともあるので、手で送ると同じ内容が 2 回投稿されることがあります。"
 )
 INVALID_NOTICE = "提案が無効になったので採用を外しました。入力した内容はそのまま残しています。"
+# 「提案を下書きに使う」(GET ``?adopt=``) で id が合わないとき。GET は入力中の
+# 値を運ばないので、「残しています」とは言わない。
+# Pinned by tests/unit/test_precedent_hints_web.py::test_draft_adoption_with_stale_id_keeps_hidden_disabled.
+ADOPT_STALE_NOTICE = (
+    "提案が無効になったので、下書きには入れませんでした。入力欄は初めの状態です。"
+    "入力中の内容があった場合は、もう一度入れてください。"
+)
 ALREADY_CLAIMED_NOTICE = (
     "この提案はもう送信済みか送信中です。スレッドを確かめてから、必要なら手で送ってください。"
 )
@@ -591,11 +598,12 @@ async def begin_send(
             return None
         return messages, thread_meta, material, head
 
-    # 1 回目は送信権のキー (head) を決めるためだけに読む。
-    first = await _snapshot()
-    if first is None:
+    # 送信権のキー (head) は材料から決めるだけ (スレッド全体は読まない)。
+    # 中身の検証は、取った後の読み直しで行う。
+    first_material, _ok = await _load_material(project, thread_id)
+    head = str((first_material or {}).get("head_msg_id") or "")
+    if not head:
         return None, INVALID_NOTICE
-    head = first[3]
     claims = claim_store()
     pid, phash = adopted
     if not await claims.claim(
