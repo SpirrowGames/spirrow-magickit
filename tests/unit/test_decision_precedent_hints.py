@@ -236,12 +236,20 @@ def test_verify_non_ask_missing_only_drops_that_element() -> None:
 def test_verify_garbage_payload() -> None:
     ps = [_p("P-1", "no_ask")]
     # 外側の形が崩れた応答は「当たらない」ではなく照合の失敗 (置かない)
-    for payload in ("nope", None, {"results": "x"}, {}, []):
+    for payload in (
+        "nope", None, {"results": "x"}, {}, [], [{"results": []}],
+        {"results": [], "error": "inference incomplete"},
+    ):
         v = h.verify_response(payload, ps)
         assert v.matches == () and v.error == h.MALFORMED_RESPONSE
     v = h.verify_response({"results": "x"}, [_p("P-2", "ask")])
     assert v.error == h.MALFORMED_RESPONSE
     assert not h.decide(v, h.GATE_MATCH_DECISION).proposes
+    # 当たる要素が正しくても、外側に余分な欄があれば応答ごと失敗 (Obj-3-2)
+    hit = {"precedent_id": "P-1", "version": 1, "applies": True, "excluded_by": None,
+           "quote": "x"}
+    v = h.verify_response({"results": [hit], "error": "x"}, ps)
+    assert v.matches == () and v.error == h.MALFORMED_RESPONSE
     # results が空の配列は正しい形 (どれも当たらない)
     assert h.verify_response({"results": []}, ps).error is None
 

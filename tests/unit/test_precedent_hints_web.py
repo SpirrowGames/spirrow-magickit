@@ -855,7 +855,11 @@ async def test_infer_valid_response_is_verified(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reply", ["not json at all", '{"results": "x"}', "{broken"])
+@pytest.mark.parametrize("reply", [
+    "not json at all", '{"results": "x"}', "{broken", '[{"results": []}]',
+    '{"results": [], "error": "inference incomplete"}',
+    'prefix {"results": []}', '```json\n[{"results": []}]\n```',
+])
 async def test_infer_malformed_response(monkeypatch, reply):
     precs = [_prec("P-1", "no_ask"), _prec("P-2", "ask")]
     inst = _patch_lexora(monkeypatch, reply=reply)
@@ -866,9 +870,25 @@ async def test_infer_malformed_response(monkeypatch, reply):
     assert inst[0].closed
 
 
+def test_parse_reply():
+    """応答全体を 1 つの JSON 文書として読む。中身の抜き出しはしない (Obj-3-1)。"""
+    assert ph.parse_reply('{"results": []}') == {"results": []}
+    assert ph.parse_reply('  {"results": []}\n') == {"results": []}
+    assert ph.parse_reply('```json\n{"results": []}\n```') == {"results": []}
+    assert ph.parse_reply('```\n{"results": []}\n```') == {"results": []}
+    assert ph.parse_reply('[{"results": []}]') == [{"results": []}]
+    assert ph.parse_reply('note: {"results": []}') is None
+    assert ph.parse_reply("") is None
+    assert ph.parse_reply(None) is None
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize("bad", [
+    "not json at all", '[{"results": []}]',
+    '{"results": [], "error": "inference incomplete"}',
+])
 async def test_malformed_reply_is_not_cached_and_recovers(
-    isolated_material_store, monkeypatch, tmp_path
+    isolated_material_store, monkeypatch, tmp_path, bad
 ):
     """形の崩れた応答の後、同じキーで正しい応答が来れば提案が出る (PR #179 gate round 2)。"""
     import json as _json
@@ -881,7 +901,7 @@ async def test_malformed_reply_is_not_cached_and_recovers(
         "precedent_id": "P-1", "version": 1, "applies": True, "excluded_by": None,
         "quote": "P-1 当たる条件",
     }]}, ensure_ascii=False)
-    replies = iter(["not json at all", valid])
+    replies = iter([bad, valid])
 
     class _Seq(_FakeLexora):
         async def chat(self, **kw):

@@ -163,6 +163,31 @@ def response_format() -> dict[str, Any]:
     }
 
 
+_FENCE = re.compile(r"\A```(?:json)?[ \t]*\n(?P<body>.*)\n```\Z", re.S)
+
+
+def parse_reply(text: str | None) -> Any:
+    """Lexora の応答文を JSON 文書として読む。読めなければ ``None``。
+
+    応答全体を 1 つの JSON 文書として読む。認めるのは前後の空白と、全体を
+    囲む Markdown の code fence (```` ``` ```` または ```` ```json ````) だけ。
+    文中から ``{...}`` を抜き出すことはしない: 配列などに包まれた応答の
+    中身だけを拾うと、外側の形の崩れが検証に届かなくなる (PR #179 gate
+    round 3 Obj-3-1)。``None`` は :func:`dph.verify_response` で
+    ``MALFORMED_RESPONSE`` になり、キャッシュに置かれない。
+
+    Pinned by ``tests/unit/test_precedent_hints_web.py::test_parse_reply``.
+    """
+    body = (text or "").strip()
+    m = _FENCE.match(body)
+    if m:
+        body = m.group("body").strip()
+    try:
+        return json.loads(body)
+    except (ValueError, TypeError):
+        return None
+
+
 async def infer(
     material: dict[str, Any], precedents: list[dict[str, Any]], *, settings: Settings
 ) -> dph.Verified:
@@ -190,8 +215,7 @@ async def infer(
             ),
             timeout=settings.decision_precedent_hint_timeout_seconds,
         )
-        match = re.search(r"\{.*\}", text or "", re.S)
-        payload = json.loads(match.group(0)) if match else None
+        payload = parse_reply(text)
         verified = dph.verify_response(payload, precedents)
     except Exception as e:  # noqa: BLE001 - 照合の失敗でカードを止めない
         return dph.Verified(error=type(e).__name__)

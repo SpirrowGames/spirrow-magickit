@@ -293,6 +293,8 @@ def _well_formed(el: Any, precedent: dict[str, Any]) -> bool:
 def verify_response(payload: Any, precedents: list[dict[str, Any]]) -> Verified:
     """Lexora の応答 (``{"results": [...]}``) を判例の集合と突き合わせる。
 
+    - 外側は欄がちょうど ``results`` (配列) の object であること。それ以外
+      (余分な欄を含む) は ``MALFORMED_RESPONSE`` (PR #179 gate round 3 Obj-3-2)。
     - 入力に無い ``precedent_id@version`` の要素は捨てる。id は str、版は
       int で厳密に照合する。
     - 入力した判例ごとに要素がちょうど 1 つで、形が正しいことを求める。
@@ -307,9 +309,14 @@ def verify_response(payload: Any, precedents: list[dict[str, Any]]) -> Verified:
     Pinned by ``tests/unit/test_decision_precedent_hints.py::test_verify_ask_broken_suppresses``.
     """
     by_key = {_key(p["precedent_id"], p["version"]): p for p in precedents}
-    results = payload.get("results") if isinstance(payload, dict) else None
+    results = (
+        payload.get("results")
+        if isinstance(payload, dict) and set(payload) == {"results"}
+        else None
+    )
     if not isinstance(results, list):
-        # 外側の形が崩れている (JSON が無い・results が配列でない) のは照合の失敗。
+        # 外側の形が崩れている (JSON が無い・欄がちょうど results でない・
+        # results が配列でない) のは照合の失敗。
         # 「どれも当たらない」と区別し、置かずに次に開いたとき聞き直す。
         # Pinned by tests/unit/test_decision_precedent_hints.py::test_verify_garbage_payload.
         return Verified(error=MALFORMED_RESPONSE)
