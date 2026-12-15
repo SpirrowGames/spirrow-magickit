@@ -117,6 +117,11 @@ github-mcp は PAT 未設定時 `status="disabled"` で、表示はするが健�
   `milestone` / `quality_gate` / `task` / `precedent` などは magickit の道具が決まった形で書いて
   category で読み戻す記録 ∴ 手書きの行が混ざると本物として読まれる。これは柵であって境界ではない
   (rag-server :8100 は無認証で直接書ける)
+- **opt-in category は明示したときだけ返る** (`knowledge.opt_in_categories`、既定
+  `voxel-mesh-inspection`、chatroom T-knowledge-category-voxel-mesh-inspection-opt-in)。規則は
+  `PrismindAdapter` (`opt_in_plan` / `opt_in_drop`) の 1 か所 ∴ 新しい口は `search_knowledge` を
+  通せば初めから外れる。全件を数える・写す処理だけ `include_opt_in=True` (MCP の引数にしない。
+  `tests/unit/test_knowledge_opt_in.py` が呼び出し元 5 か所を固定)
 - **削除は物理削除 + 退避テーブル** (`core/knowledge_deletions.py`)。rag-server と SQLite は同じ
   トランザクションに入らない ∴ 「読む → 確かめる → 退避して commit → 消す → 結果を書く」の順序で
   守る。**退避が書けなければ消さない**

@@ -30,7 +30,7 @@ from typing import Any
 
 from fastmcp import FastMCP
 
-from magickit.adapters.prismind import PrismindAdapter, PrismindCallError
+from magickit.adapters.prismind import PrismindAdapter, PrismindCallError, opt_in_drop
 from magickit.config import Settings
 from magickit.core import knowledge_deletions as deletions
 from magickit.utils.logging import get_logger
@@ -56,7 +56,11 @@ def _error(error_type: str, message: str, **extra: Any) -> dict[str, Any]:
 
 
 def _adapter(settings: Settings) -> PrismindAdapter:
-    return PrismindAdapter(sse_url=settings.prismind_url, timeout=settings.prismind_timeout)
+    return PrismindAdapter(
+        sse_url=settings.prismind_url,
+        timeout=settings.prismind_timeout,
+        opt_in_categories=settings.knowledge_opt_in_categories,
+    )
 
 
 def _store(settings: Settings) -> deletions.KnowledgeDeletionStore:
@@ -183,7 +187,7 @@ async def search_impl(
 
     prismind = adapter or _adapter(settings)
     try:
-        reply = await prismind.call_knowledge_tool("search_knowledge", arguments)
+        reply, plan = await prismind.search_knowledge_reply(arguments, category)
     except PrismindCallError as e:
         return _error("KnowledgeUnavailable", f"could not search knowledge: {e}")
     if not reply["success"]:
@@ -195,8 +199,14 @@ async def search_impl(
     if not isinstance(rows, list):
         return _error("KnowledgeUnavailable", "Prismind's search reply has no result list")
 
+    # One pass, one verdict per row, and no cut here: ``limit`` is what
+    # Prismind was asked for, so a row already fetched is never thrown away
+    # to make room (gate objection Obj-1-2 of the opt-in thread; pinned by
+    # tests/unit/test_knowledge_opt_in.py::
+    # test_tool_does_not_drop_fetched_rows_before_the_category_check).
     results: list[dict[str, Any]] = []
     dropped = 0
+    dropped_opt_in = 0
     for row in rows:
         if not isinstance(row, dict):
             continue
@@ -205,6 +215,9 @@ async def search_impl(
         # whenever a project is set, and returns rows of every category.
         if category and row_category != category:
             dropped += 1
+            continue
+        if opt_in_drop(row_category, category, plan.opt_in):
+            dropped_opt_in += 1
             continue
         results.append(
             {
@@ -222,6 +235,8 @@ async def search_impl(
         "count": len(results),
         "results": results,
         "dropped_other_category": dropped,
+        "dropped_opt_in": dropped_opt_in,
+        "opt_in_exclusion": plan.status,
     }
 
 
@@ -480,7 +495,10 @@ def register_tools(mcp: FastMCP, settings: Settings, *, allow_write: bool) -> No
         Args:
             query: What to look for (semantic search), 1-2000 characters.
             category: Only this category, e.g. "voxel-mesh-inspection".
-                Empty = any category.
+                Empty = every category except the opt-in ones (server
+                setting knowledge.opt_in_categories, default
+                "voxel-mesh-inspection"): rows of an opt-in category come
+                back only when you name that category here.
             project: Only this project (plus general entries with no project,
                 unless include_general is false). Empty = Prismind's current
                 project.
@@ -490,12 +508,25 @@ def register_tools(mcp: FastMCP, settings: Settings, *, allow_write: bool) -> No
 
         Returns:
             {"ok": true, "count", "results": [{knowledge_id, content, category,
-            project, tags, source, score}], "dropped_other_category"} or
+            project, tags, source, score}], "dropped_other_category",
+            "dropped_opt_in", "opt_in_exclusion"} or
             {"ok": false, "error_type", "message"}. KnowledgeUnavailable means
             the search could not be run; it is not "no results".
             dropped_other_category counts rows Prismind returned in another
             category (dropped here; non-zero means Prismind ignored the
-            filter).
+            filter). Each returned row is counted at most once, and the
+            category check comes first: a row in another category than the
+            one you named counts in dropped_other_category even when its
+            category is opt-in. dropped_opt_in counts the rows that passed
+            the category check and were dropped here because their category
+            is opt-in (only possible with category empty); it is about the
+            rows Prismind returned, not the whole store.
+            opt_in_exclusion: "server" = Prismind was asked to leave the
+            opt-in categories out before it cut the result to limit;
+            "post_filter" = this Prismind cannot be asked, so they were
+            dropped after the cut and the result may have fewer than limit
+            rows; "none_needed" = nothing to leave out (you named the only
+            opt-in category, or there are none).
         """
         return await search_impl(
             settings,

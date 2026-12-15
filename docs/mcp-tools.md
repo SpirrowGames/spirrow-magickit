@@ -147,6 +147,36 @@ Prismind の knowledge をそのまま入れる・探す・消す口。chatroom 
 - `knowledge_add` / `knowledge_delete` は検証済みの OAuth 主体 (`sub`) が無ければ拒否する
 - `knowledge_search` は返ってきた行の category を magickit 側でも照合し直し、違うものは落として
   `dropped_other_category` に数える (prismind#44 より前の Prismind は project を伴うと category を無視する)
+- **opt-in category** (`knowledge.opt_in_categories`、既定: `voxel-mesh-inspection`。`[]` で無効)
+  の行は、その category を明示した検索にだけ返る。category を空にした検索や、knowledge を文脈と
+  して引く口 (下の一覧) からは外れる。chatroom spirrow-magickit
+  `T-knowledge-category-voxel-mesh-inspection-opt-in`。規則は `PrismindAdapter` の 1 か所
+  (`opt_in_plan` / `opt_in_drop`) にある
+  - Prismind の `search_knowledge` が `exclude_categories` を受け付けるなら、件数で切る前に除外を
+    頼む (`opt_in_exclusion: "server"`)。受け付けない Prismind では、返った行から後で落とす
+    (`"post_filter"`。件数が `limit` に満たないことがある)。外すものが無いとき (唯一の opt-in
+    category を明示した / 設定が `[]`) は何も送らない (`"none_needed"`)
+  - 1 行は多くとも 1 回だけ数える。先に category の照合をする: 明示した category と違う行は、
+    opt-in の category でも `dropped_other_category` に数える。`dropped_opt_in` は照合を通った後に
+    opt-in だから落とした行の数 (category が空の検索でだけ起きる)。どちらも返ってきた行のうちの数で、
+    全件での数ではない
+  - `exclude_categories` を送った呼び出しを Prismind がその引数を理由に断ったら (同じ URL で
+    古い版に戻された場合)、受け付けるかどうかの記憶を捨てて、除外なしで 1 回だけ呼び直す (`"post_filter"`)。
+    断りは、呼び出しの失敗でも `{"success": false, "error": ...}` の返事でも同じに扱う。断りとみなすのは、
+    その引数を名指しした検証エラー (「unexpected keyword argument 'exclude_categories'」など) のときだけで、
+    ほかの失敗 (タイムアウトなど) の文に引数名が出ているだけなら呼び直さず、記憶も捨てない。
+    引数は受け付けたうえで値を断った場合 (「Invalid argument: exclude_categories must ...」など) も
+    断りとはみなさない。
+    受け付けるかどうかの答えは、どちらも 300 秒で聞き直す
+  - 外れる口: `knowledge_search` (category 空)、`research_and_summarize`、`generate_with_context`、
+    `resume` / `begin_task`、`start_task` と `get_task(include_related_knowledge)` の関連
+    knowledge、`intelligent_route` / `orchestrate_workflow` の knowledge 検索、
+    `PrismindAdapter.search` / `get_context`
+  - 外さない口 (全件を数える・写す処理。adapter の `include_opt_in=True`。MCP の引数には無い):
+    `get_project_status` の件数、`clone_project`、`delete_project` が消す前に書き出す
+    `_export_project_impl`、`smart_delete_document`、
+    `detect_orphan_knowledge`
+  - `precedent_search` という口は magickit に無い (escalation label の先例は SQLite で、knowledge を通らない)
 - `KnowledgeUnavailable` は「探せなかった」で、「0 件」ではない
 
 ```python

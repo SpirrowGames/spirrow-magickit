@@ -444,6 +444,41 @@ class Settings(BaseSettings):
             "voxel-mesh-inspection",
         ]
     )
+    # Opt-in categories: a knowledge search returns rows of these only when
+    # the caller names that category. Every search that leaves the category
+    # empty (knowledge_search, research_and_summarize, generate_with_context,
+    # resume / begin_task, ...) leaves them out. They stop pushing other
+    # knowledge out of the results only where Prismind takes
+    # ``exclude_categories`` (status ``server``); with an older Prismind they
+    # are dropped after Prismind's own cut to ``limit``, so a result can be
+    # short (status ``post_filter``). The rule lives in
+    # PrismindAdapter (adapters/prismind.py). Separate from
+    # writable_categories: one says who may write, this says who is searched
+    # by default. Chatroom spirrow-magickit
+    # T-knowledge-category-voxel-mesh-inspection-opt-in. An explicit empty
+    # list (YAML ``knowledge.opt_in_categories: []``) turns it off.
+    knowledge_opt_in_categories: list[str] = Field(
+        default_factory=lambda: ["voxel-mesh-inspection"]
+    )
+
+    @field_validator("knowledge_opt_in_categories", mode="before")
+    @classmethod
+    def _opt_in_is_a_list_of_names(cls, value: Any) -> Any:
+        # A bare string would otherwise be refused only by pydantic's list
+        # check; a blank entry can never match a category. Both refused at
+        # load time (tests/unit/test_knowledge_opt_in.py::
+        # test_yaml_opt_in_refuses_malformed_values).
+        if not isinstance(value, (list, tuple)):
+            raise ValueError(
+                "knowledge.opt_in_categories must be a list of category names"
+            )
+        for name in value:
+            if not isinstance(name, str) or not name.strip() or name != name.strip():
+                raise ValueError(
+                    f"knowledge.opt_in_categories entry {name!r} is not a "
+                    "non-blank category name without surrounding whitespace"
+                )
+        return list(value)
     # How long one GitHub read is reused. The page polls far more often
     # than this; each poll re-renders the cached result so the relative
     # ages keep moving without spending API calls.
@@ -920,6 +955,21 @@ class Settings(BaseSettings):
                 flat_config["knowledge_writable_categories"] = list(
                     knowledge.get("writable_categories") or []
                 )
+            if "opt_in_categories" in knowledge:
+                # The raw value goes to the field validator: a scalar or a
+                # null must not turn into "something else" quietly (a
+                # string became a list of characters before; gate objection
+                # round 1 #1 on PR #178). Null is refused here because
+                # None values are dropped below and would fall back to the
+                # default. Pinned by tests/unit/test_knowledge_opt_in.py::
+                # test_yaml_opt_in_refuses_malformed_values.
+                raw_opt_in = knowledge.get("opt_in_categories")
+                if raw_opt_in is None:
+                    raise ValueError(
+                        "knowledge.opt_in_categories is null; write a list, "
+                        "or [] to turn opt-in categories off"
+                    )
+                flat_config["knowledge_opt_in_categories"] = raw_opt_in
 
         # Who may approve a deploy from the dashboard. An explicit empty
         # list is meaningful (nobody), so this reads the key rather than
