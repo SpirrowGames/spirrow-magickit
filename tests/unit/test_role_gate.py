@@ -1381,14 +1381,22 @@ def test_http_adapter_owns_a_client_and_must_be_closed() -> None:
 
 
 def test_mcp_adapter_holds_no_connection_to_leak() -> None:
-    """PrismindAdapter construction opens nothing: two scalars, no client."""
+    """PrismindAdapter construction opens nothing: plain values, no client.
+
+    ``_opt_in`` (the opt-in knowledge categories, thread
+    T-knowledge-category-voxel-mesh-inspection-opt-in) is ``None`` until
+    first use, or a frozenset of strings -- data, not a connection.
+    """
     from magickit.adapters.prismind import PrismindAdapter
 
     adapter = PrismindAdapter(sse_url="http://localhost:8002", timeout=5.0)
 
-    assert set(adapter.__dict__) == {"sse_url", "timeout"}
+    assert set(adapter.__dict__) == {"sse_url", "timeout", "_opt_in"}
     assert isinstance(adapter.sse_url, str)
     assert isinstance(adapter.timeout, float)
+    assert adapter._opt_in is None
+    given = PrismindAdapter(sse_url="http://localhost:8002", opt_in_categories=["a"])
+    assert given._opt_in == frozenset({"a"})
 
 
 def test_mcp_adapter_has_no_close_to_call() -> None:

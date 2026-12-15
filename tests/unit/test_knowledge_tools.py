@@ -28,12 +28,30 @@ ACTOR = {
 WRITABLE = ["問題解決", "その他", VOXEL]
 
 
-class FakePrismind:
-    """Stands in for PrismindAdapter.call_knowledge_tool."""
+class FakePrismind(PrismindAdapter):
+    """A PrismindAdapter whose Prismind is a dict of replies.
 
-    def __init__(self, replies: dict[str, Any] | None = None) -> None:
+    Only ``call_knowledge_tool`` and the ``exclude_categories`` schema probe
+    are replaced; the opt-in plan is the adapter's own.
+    """
+
+    def __init__(
+        self,
+        replies: dict[str, Any] | None = None,
+        *,
+        opt_in: list[str] | None = None,
+        supports_exclude: bool = False,
+    ) -> None:
+        super().__init__(
+            sse_url="http://prismind.invalid/sse",
+            opt_in_categories=[VOXEL] if opt_in is None else opt_in,
+        )
         self.replies = replies or {}
         self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.supports_exclude = supports_exclude
+
+    async def _supports_exclude_categories(self) -> bool:
+        return self.supports_exclude
 
     async def call_knowledge_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         self.calls.append((name, dict(arguments)))
@@ -51,6 +69,7 @@ class FakePrismind:
 def _settings(tmp_path, writable: list[str] | None = None) -> SimpleNamespace:
     return SimpleNamespace(
         knowledge_writable_categories=WRITABLE if writable is None else writable,
+        knowledge_opt_in_categories=[VOXEL],
         prismind_url="http://prismind.invalid/sse",
         prismind_timeout=5.0,
         db_path=str(tmp_path / "magickit.db"),
