@@ -183,7 +183,63 @@ runner の順序が変わります: **待機面で pin → backup → agent → 
 # 将来 /etc/sudoers.d/spirrow-deploy として入れる案（未適用）
 spirrow-deploy ALL=(root) NOPASSWD: /usr/bin/systemctl restart spirrow-conclair.service
 spirrow-deploy ALL=(root) NOPASSWD: /usr/bin/systemctl is-active spirrow-conclair.service
+spirrow-deploy ALL=(root) NOPASSWD: /usr/bin/systemctl restart spirrow-conclair-principal.service
+spirrow-deploy ALL=(root) NOPASSWD: /usr/bin/systemctl is-active spirrow-conclair-principal.service
 ```
+
+principal の 2 行は、今ある権限の記述ではない。runner がこの target で実際に実行する操作（restart と is-active）をそのまま書いたもので、
+未適用の「専用ユーザに絞る」案に足している。案全体は今の `NOPASSWD: ALL` より狭い。適用するのは別の判断。
+
+### 複数 unit の target — conclair 本体 + principal（T-deploy-target-conclair-principal-unit）
+
+`spirrow-conclair` の `services` は `("spirrow-conclair.service", "spirrow-conclair-principal.service")` の 2 unit。
+UDS の relay 経路を変える deploy（conclair#45 など）で principal の手動再起動を忘れると、relay の自動既読が古い slot の
+コードで動き続けて静かに抜ける。それを承認済みの同じ 1 回の deploy の中に入れた。認可の単位は target（承認は
+`request.target` に対して記録される）なので、どの主体の操作範囲も広がらない。
+
+- **順番に意味がある。** `_restart` は順に再起動し、最初に失敗した unit で止まる。本体は `ExecStartPre` で
+  `alembic upgrade head` を流すので本体が先。principal が migration 前のスキーマで立ち上がることはない。
+- **is-active で確かめるのは「稼働しているか」まで。** `_observe_service` は全 unit の `is-active` を 1 回ずつ見る
+  （短絡しない）。verify の時点で稼働を確認できなかった unit が 1 つでもあれば、HTTP health（本体の `:8115/health`）が
+  200 でも `service_state=down`、`verify` 失敗、deploy は `failed` になる。確認できなかった unit の名前は全部
+  `health_detail` の末尾（`; inactive units: ...`）に載り、結果と診断 agent に渡る `observed` の両方に入る
+  （`tests/unit/test_deploy_runner.py::test_every_inactive_unit_is_named_and_every_unit_is_asked`）。
+  新しい slot に乗ったかどうかは is-active では分からない。
+- **全 target に同じ規則。** 単一 unit の target でも、verify の時点で unit の稼働を確認できなければ HTTP health が
+  通っていても（health endpoint が無くても）`failed` になる。失敗なので post-restart hook（lexora の codex 再開）は
+  走らず、診断 agent が起動する。失敗メッセージは観測事実（稼働を確認できなかった unit がある）だけを言い、
+  HTTP health の成否にも unit 名にも触れない
+  （`tests/unit/test_deploy_runner.py::test_a_single_unit_target_that_is_not_active_fails_skips_post_hook_and_is_diagnosed`）。
+- **slot への追従は unit 定義が担保する。** conclair repo の `deploy/systemd/spirrow-conclair-principal.service` は
+  `WorkingDirectory` / `ExecStart` / `EnvironmentFile` をすべて stable symlink（registry の `repo_path`）の下で指していて、
+  slot 名を直接指していない。前提は「実際に入っている unit（drop-in を含む）が repo のものと同じであること」で、
+  これは下の初回確認で一度だけ確かめる。
+- **連動について確認できた事実だけ:** repo の principal unit 定義には `After=spirrow-conclair.service`（起動順）だけがあり、
+  `PartOf=` / `BindsTo=` は無い。実機の unit が repo と同じであることは、上と同じ前提。
+
+**初回の確認手順（ホスト上の人の作業。最初の conclair deploy を runner に任せる前に済ませる）**
+
+1. 実効 unit を一度だけ確認する。
+
+   ```bash
+   systemctl show -p WorkingDirectory -p ExecStart -p EnvironmentFiles -p DropInPaths spirrow-conclair-principal.service
+   ```
+
+   - `WorkingDirectory`、`ExecStart` の `path=`、`EnvironmentFiles` のどれもが stable symlink（`.../spirrow/spirrow-conclair` の下）を
+     指していて、`releases/.../a` や `b` を直接指していないこと。
+   - `DropInPaths` が空でなければ、その中身も同じ基準で確かめる。cwd だけを見ると、drop-in が `ExecStart` だけを旧 slot に
+     固定している場合を見逃す。
+2. 1 が通らなければ、runner による principal の自動再起動に頼らない。今の手作業（手で再起動し、コードの参照先を確かめる）を
+   残し、unit を直す件は T-deploy-target-conclair-principal-unit で扱う。
+3. 1 が通った後の最初の自動 deploy では、念のため次も確かめる。cwd で分かるのは作業ディレクトリの追従までで、
+   コードの参照先は 1 で担保する。
+
+   ```bash
+   readlink /proc/$(systemctl show -p MainPID --value spirrow-conclair-principal.service)/cwd
+   ```
+
+registry の変更が効くのは magickit が再起動されたとき。magickit は自分を deploy しない（`SelfDeployRefusedError`）ので、
+本番への反映は Takahito の指示による（ADR-2026-10-22-24）。
 
 ## 6. 設計判断（Q-1〜Q-4）への回答
 
