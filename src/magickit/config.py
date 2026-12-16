@@ -8,6 +8,8 @@ import yaml
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from magickit.core.tierc_rules_source import DEFAULT_PATH as TIERC_DEFAULT_PATH
+
 
 class ServiceConfig(BaseSettings):
     """Configuration for an external service."""
@@ -87,7 +89,7 @@ class Settings(BaseSettings):
     # core/tierc_rules_source.py.
     tierc_docs_dir: str = Field(default="")
     tierc_docs_ref: str = Field(default="origin/main")
-    tierc_docs_path: str = Field(default="spirrow-mindwire/spec/tierc_rules.toml")
+    tierc_docs_path: str = Field(default=TIERC_DEFAULT_PATH)
 
     # Database
     db_path: str = Field(default="data/magickit.db")
@@ -380,6 +382,10 @@ class Settings(BaseSettings):
     # notice も出ない)。既定を空にしているのは、``Settings()`` を直に作る
     # テストや開発機が、無いサービスを毎回叩いて「読めない」notice を出さない
     # ため。本番は ``config/magickit_config.yaml`` の ``board.verimend_url`` で入れる。
+    # 同じ値を ``service_health`` の verimend 項目 (``GET /health``) と
+    # ``get_reconciliation_status`` (``GET /runs/latest``) も使う
+    # (``magickit.mcp.tools.verimend``)。空なら health は ``disabled``、
+    # status は ``not_configured``。名前の ``board_`` は設定互換のため残す。
     board_verimend_url: str = Field(default="")
     board_verimend_timeout: float = Field(default=5.0, gt=0)
 
