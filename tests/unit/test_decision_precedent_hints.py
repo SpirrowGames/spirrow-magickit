@@ -246,9 +246,8 @@ def test_verify_garbage_payload() -> None:
     assert v.error == h.MALFORMED_RESPONSE
     assert not h.decide(v, h.GATE_MATCH_DECISION).proposes
     # 当たる要素が正しくても、外側に余分な欄があれば応答ごと失敗 (Obj-3-2)
-    hit = {"precedent_id": "P-1", "version": 1, "applies": True, "excluded_by": None,
-           "quote": "x"}
-    v = h.verify_response({"results": [hit], "error": "x"}, ps)
+    assert [m.ref() for m in h.verify_response({"results": [_el("P-1")]}, ps).matches] == ["P-1@1"]
+    v = h.verify_response({"results": [_el("P-1")], "error": "x"}, ps)
     assert v.matches == () and v.error == h.MALFORMED_RESPONSE
     # results が空の配列は正しい形 (どれも当たらない)
     assert h.verify_response({"results": []}, ps).error is None

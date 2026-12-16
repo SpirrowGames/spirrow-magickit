@@ -163,7 +163,23 @@ def response_format() -> dict[str, Any]:
     }
 
 
-_FENCE = re.compile(r"\A```(?:json)?[ \t]*\n(?P<body>.*)\n```\Z", re.S)
+_FENCE = re.compile(r"\A```(?:json)?[ \t]*\r?\n(?P<body>.*)\r?\n```\Z", re.S)
+
+
+def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """同じ object に同じキーが 2 度あれば ``ValueError``。
+
+    既定の decoder は後の値だけを残すので、``applies`` が true と false の
+    両方を持つ要素や、``results`` が 2 つある応答が、検証の前に片方へ
+    書き換わってしまう (PR #179 gate round 4 Obj-4-1)。
+    Pinned by ``tests/unit/test_precedent_hints_web.py::test_parse_reply``.
+    """
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate key: {k!r}")
+        out[k] = v
+    return out
 
 
 def parse_reply(text: str | None) -> Any:
@@ -174,7 +190,9 @@ def parse_reply(text: str | None) -> Any:
     文中から ``{...}`` を抜き出すことはしない: 配列などに包まれた応答の
     中身だけを拾うと、外側の形の崩れが検証に届かなくなる (PR #179 gate
     round 3 Obj-3-1)。``None`` は :func:`dph.verify_response` で
-    ``MALFORMED_RESPONSE`` になり、キャッシュに置かれない。
+    ``MALFORMED_RESPONSE`` になり、キャッシュに置かれない。fence の行末は
+    LF と CRLF の両方を認める (Obj-4-2)。どの深さでも object に同じキーが
+    重なっていれば読めないものとして ``None`` を返す (Obj-4-1)。
 
     Pinned by ``tests/unit/test_precedent_hints_web.py::test_parse_reply``.
     """
@@ -183,7 +201,7 @@ def parse_reply(text: str | None) -> Any:
     if m:
         body = m.group("body").strip()
     try:
-        return json.loads(body)
+        return json.loads(body, object_pairs_hook=_no_duplicate_keys)
     except (ValueError, TypeError):
         return None
 

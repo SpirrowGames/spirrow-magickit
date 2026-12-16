@@ -859,6 +859,11 @@ async def test_infer_valid_response_is_verified(monkeypatch):
     "not json at all", '{"results": "x"}', "{broken", '[{"results": []}]',
     '{"results": [], "error": "inference incomplete"}',
     'prefix {"results": []}', '```json\n[{"results": []}]\n```',
+    # 同じキーが重なる応答 (Obj-4-1): ask の applies が true と false、外側の results が 2 つ
+    '{"results": [{"precedent_id": "P-1", "version": 1, "applies": true, "excluded_by": null, '
+     '"quote": "P-1 当たる条件"}, {"precedent_id": "P-2", "version": 1, "applies": true, '
+     '"applies": false, "excluded_by": null, "quote": "P-2 当たる条件"}]}',
+    '{"results": [], "results": []}',
 ])
 async def test_infer_malformed_response(monkeypatch, reply):
     precs = [_prec("P-1", "no_ask"), _prec("P-2", "ask")]
@@ -876,6 +881,12 @@ def test_parse_reply():
     assert ph.parse_reply('  {"results": []}\n') == {"results": []}
     assert ph.parse_reply('```json\n{"results": []}\n```') == {"results": []}
     assert ph.parse_reply('```\n{"results": []}\n```') == {"results": []}
+    # CRLF の fence も読む (Obj-4-2)
+    assert ph.parse_reply('```json\r\n{"results": []}\r\n```') == {"results": []}
+    assert ph.parse_reply('```\r\n{"results": []}\r\n```\r\n') == {"results": []}
+    # どの深さでも同じキーが重なれば読まない (Obj-4-1)
+    assert ph.parse_reply('{"results": [], "results": []}') is None
+    assert ph.parse_reply('{"results": [{"applies": true, "applies": false}]}') is None
     assert ph.parse_reply('[{"results": []}]') == [{"results": []}]
     assert ph.parse_reply('note: {"results": []}') is None
     assert ph.parse_reply("") is None
@@ -886,6 +897,9 @@ def test_parse_reply():
 @pytest.mark.parametrize("bad", [
     "not json at all", '[{"results": []}]',
     '{"results": [], "error": "inference incomplete"}',
+    '{"results": [], "results": []}',
+    '{"results": [{"precedent_id": "P-1", "version": 1, "applies": false, "applies": true, '
+    '"excluded_by": null, "quote": "P-1 当たる条件"}]}',
 ])
 async def test_malformed_reply_is_not_cached_and_recovers(
     isolated_material_store, monkeypatch, tmp_path, bad
