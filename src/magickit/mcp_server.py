@@ -195,14 +195,12 @@ rather than calling individual services separately.""",
     # T-chatroom-relay-authenticated-post M-1 / M-4: the relay tool and the
     # middleware confining the relay credential exist only where the caller
     # had to authenticate, like deploy_approve above.
+    # T-verimend-m4-b-service-health: get_reconciliation_status returns
+    # verimend's /runs/latest body unchanged, so it shares that condition.
+    # Not on the tailnet / loop instance, and not in mindwire-readonly (that
+    # proxy lists tools by name; ADR-2026-12-06-26).
     if not auth_disabled():
         chatroom_relay.register_tools(mcp, settings)
-
-    # T-verimend-m4-b-service-health: get_reconciliation_status returns
-    # verimend's /runs/latest body unchanged, so it exists only where the
-    # caller had to authenticate. Not on the tailnet / loop instance, and not
-    # in mindwire-readonly (that proxy lists tools by name; ADR-2026-12-06-26).
-    if not auth_disabled():
         verimend.register_tools(mcp, settings)
 
     # Host tasks, step 1 (T-host-task-request-with-human-approval): typed,

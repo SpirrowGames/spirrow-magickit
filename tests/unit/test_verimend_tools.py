@@ -91,6 +91,54 @@ async def test_health_connect_error_is_error(fake: FakeVerimend) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("exc", "category"),
+    [
+        (httpx.ConnectError("refused secret-detail"), "connect_error"),
+        (httpx.ReadTimeout("timed out secret-detail"), "timeout"),
+        (httpx.RemoteProtocolError("bad secret-detail"), "http_error"),
+        (RuntimeError("boom secret-detail"), "unexpected_error"),
+    ],
+    ids=["connect", "timeout", "http", "other"],
+)
+async def test_health_error_is_a_stable_category_without_exception_text(
+    fake: FakeVerimend, exc: Exception, category: str
+) -> None:
+    """service_health is on the unauthenticated instance too (PR #184 gate Obj-1)."""
+    fake.raise_error = exc
+    result = await health_tools._check_verimend(_settings())
+    assert result["status"] == "error"
+    assert result["error"] == category
+    assert "secret-detail" not in json.dumps(result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("configured", "reported"),
+    [
+        ("http://user:pw@verimend.test:8118/base?token=t#frag", "http://verimend.test:8118/base"),
+        ("http://user@verimend.test", "http://verimend.test"),
+        ("http://[::1]:8118/", "http://[::1]:8118"),
+    ],
+    ids=["userinfo_query_fragment", "user_only", "ipv6"],
+)
+@pytest.mark.parametrize("status", [200, 503], ids=["healthy", "unhealthy"])
+async def test_reported_url_drops_userinfo_query_and_fragment(
+    fake: FakeVerimend, configured: str, reported: str, status: int
+) -> None:
+    fake.status = status
+    health = await health_tools._check_verimend(_settings(board_verimend_url=configured))
+    run = await verimend_tools.read_latest_run(_settings(board_verimend_url=configured))
+    assert health["url"] == reported
+    assert run["url"] == reported
+    for out in (health, run):
+        dumped = json.dumps(out)
+        assert "pw" not in dumped and "user" not in dumped and "token" not in dumped
+    # the request itself still goes to the configured URL (credentials included)
+    assert all(r.url.host in ("verimend.test", "::1") for r in fake.requests)
+
+
+@pytest.mark.asyncio
 async def test_health_empty_url_is_disabled_and_reads_nothing(fake: FakeVerimend) -> None:
     result = await health_tools._check_verimend(_settings(board_verimend_url=""))
     assert result == {"status": "disabled", "reason": "board.verimend_url is empty"}
@@ -166,8 +214,18 @@ async def test_status_returns_the_body_unchanged_with_unknown_fields(fake: FakeV
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "content",
-    [b"", b"<html>oops</html>", b'{"id": 7, "sta', b"null", b"[1, 2]", b'"text"'],
-    ids=["empty", "html", "truncated", "null", "list", "string"],
+    [
+        b"",
+        b"<html>oops</html>",
+        b'{"id": 7, "sta',
+        b"null",
+        b"[1, 2]",
+        b'"text"',
+        b'{"precision": NaN}',
+        b'{"precision": Infinity}',
+        b'{"precision": -Infinity}',
+    ],
+    ids=["empty", "html", "truncated", "null", "list", "string", "nan", "inf", "neg_inf"],
 )
 async def test_status_200_that_is_not_a_json_object_is_malformed(
     fake: FakeVerimend, content: bytes
@@ -236,8 +294,15 @@ async def test_tool_exists_only_on_the_authenticated_instance(
     from magickit import config
 
     _set_auth_env(monkeypatch, tmp_path, authenticated=authenticated)
+    import magickit
+
     config.get_settings.cache_clear()
-    sys.modules.pop("magickit.mcp_server", None)
+    # Keep whatever server module an earlier test imported, and put it back
+    # afterwards (module and package attribute), so later tests keep one
+    # identity for magickit.mcp_server (PR #184 gate Obj-4).
+    saved_module = sys.modules.pop("magickit.mcp_server", None)
+    had_attr = hasattr(magickit, "mcp_server")
+    saved_attr = getattr(magickit, "mcp_server", None)
     try:
         mcp = importlib.import_module("magickit.mcp_server").mcp
         assert (mcp.auth is not None) is authenticated
@@ -247,4 +312,10 @@ async def test_tool_exists_only_on_the_authenticated_instance(
         assert (verimend_tools.TOOL_NAME in names) is authenticated
     finally:
         sys.modules.pop("magickit.mcp_server", None)
+        if saved_module is not None:
+            sys.modules["magickit.mcp_server"] = saved_module
+        if had_attr:
+            magickit.mcp_server = saved_attr  # type: ignore[attr-defined]
+        elif hasattr(magickit, "mcp_server"):
+            delattr(magickit, "mcp_server")
         config.get_settings.cache_clear()

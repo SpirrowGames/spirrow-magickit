@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 from fastmcp import FastMCP
@@ -40,20 +41,55 @@ def _base_url(settings: Settings) -> str:
     return (settings.board_verimend_url or "").strip().rstrip("/")
 
 
+def _display_url(url: str) -> str:
+    """応答に載せる URL。userinfo・query・fragment を落とし scheme・host・port・path だけ残す。
+
+    ``service_health`` は認証の無い instance にも出るので、設定値に credential が
+    埋まっていても応答には出さない (PR #184 gate round 1 Obj-1)。
+    tests/unit/test_verimend_tools.py::test_reported_url_drops_userinfo_query_and_fragment
+    """
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname or ""
+        if ":" in host:  # IPv6 literal
+            host = f"[{host}]"
+        netloc = f"{host}:{parts.port}" if parts.port is not None else host
+    except ValueError:
+        return "<unparseable>"
+    return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+
+
+def _error_category(e: Exception) -> str:
+    """例外を固定の分類名にする。例外の文字列は応答に入れず log にだけ出す。"""
+    if isinstance(e, httpx.TimeoutException):
+        return "timeout"
+    if isinstance(e, httpx.ConnectError):
+        return "connect_error"
+    if isinstance(e, httpx.HTTPError):
+        return "http_error"
+    return "unexpected_error"
+
+
+def _reject_constant(name: str) -> Any:
+    """``NaN`` / ``Infinity`` / ``-Infinity`` は標準の JSON ではないので受け取らない。"""
+    raise ValueError(f"non-standard JSON constant: {name}")
+
+
 async def check_health(settings: Settings) -> dict[str, Any]:
     """``GET {url}/health`` → service_health の 1 項目。
 
     200 → ``healthy``、200 以外 → ``unhealthy``、例外 → ``error``。本文の形には
     依存しない。URL が空なら ``disabled`` (比率の外。github_mcp と同じ扱い)。
     """
-    url = _base_url(settings)
-    if not url:
+    base = _base_url(settings)
+    if not base:
         return {"status": "disabled", "reason": "board.verimend_url is empty"}
+    url = _display_url(base)
     loop = asyncio.get_event_loop()
     start = loop.time()
     try:
         async with httpx.AsyncClient(
-            base_url=url, timeout=settings.board_verimend_timeout, transport=_transport
+            base_url=base, timeout=settings.board_verimend_timeout, transport=_transport
         ) as client:
             response = await client.get("/health")
         elapsed = loop.time() - start
@@ -67,22 +103,24 @@ async def check_health(settings: Settings) -> dict[str, Any]:
         return out
     except Exception as e:  # noqa: BLE001 - health は落ちずに報告する
         elapsed = loop.time() - start
+        logger.warning("verimend: /health failed", url=url, error=str(e))
         return {
             "status": "error",
             "response_time_ms": round(elapsed * 1000, 2),
             "url": url,
-            "error": str(e),
+            "error": _error_category(e),
         }
 
 
 async def read_latest_run(settings: Settings) -> dict[str, Any]:
     """``GET {url}/runs/latest`` を 1 回読む。例外は外に出さない。"""
-    url = _base_url(settings)
-    if not url:
+    base = _base_url(settings)
+    if not base:
         return {"error": "not_configured"}
+    url = _display_url(base)
     try:
         async with httpx.AsyncClient(
-            base_url=url, timeout=settings.board_verimend_timeout, transport=_transport
+            base_url=base, timeout=settings.board_verimend_timeout, transport=_transport
         ) as client:
             response = await client.get("/runs/latest")
     except Exception as e:  # noqa: BLE001 - 届かないことは応答で返す
@@ -91,9 +129,12 @@ async def read_latest_run(settings: Settings) -> dict[str, Any]:
     if response.status_code != 200:
         return {"error": "http_status", "status_code": response.status_code, "url": url}
     # 成功は「本文が JSON の object として読めた」ときだけ。空・HTML・途中で切れた
-    # JSON・object 以外は malformed。decode もこの try の内側で行う。
+    # JSON・object 以外は malformed。decode もこの try の内側で行う。NaN / Infinity /
+    # -Infinity は標準の JSON ではなく MCP の応答にもそのまま載らないので、これも
+    # malformed (PR #184 gate round 1 Obj-2;
+    # tests/unit/test_verimend_tools.py::test_status_200_that_is_not_a_json_object_is_malformed)。
     try:
-        body = response.json()
+        body = response.json(parse_constant=_reject_constant)
     except Exception as e:  # noqa: BLE001
         logger.warning("verimend: /runs/latest body is not JSON", url=url, error=str(e))
         return {"error": "malformed", "url": url}
@@ -118,7 +159,7 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
             (verimend owns its shape), or one of:
             - ``{"error": "not_configured"}``: board.verimend_url is empty.
             - ``{"error": "malformed", "url": ...}``: 200 but the body is not
-              a JSON object.
+              a standard JSON object (NaN / Infinity count as not standard).
             - ``{"error": "http_status", "status_code": n, "url": ...}``:
               any other status. 404 is NOT "no runs": it cannot be told
               apart from a missing database.

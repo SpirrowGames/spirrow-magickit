@@ -1379,6 +1379,8 @@ service_health()
 # github_mcp は GITHUB_MCP_PAT 未設定時 status="disabled"（表示はするが健全性比率からは除外）
 # verimend は board.verimend_url の GET /health。200 → healthy、それ以外 → unhealthy、
 # 例外 → error。比率に数える。board.verimend_url が空なら status="disabled"（比率の外）
+# verimend の url は userinfo・query・fragment を落として返す（認証の無い instance にも出るため）。
+# error は固定の分類名（timeout / connect_error / http_error / unexpected_error）。例外の文字列は log にだけ出す
 ```
 
 ### verimend の照合状況 (`verimend.py`)
@@ -1393,7 +1395,7 @@ service_health()
 get_reconciliation_status()
 # 成功:   {"url": "...", "run": {...verimend の本文をそのまま...}}
 # 失敗:   {"error": "not_configured"}                       # board.verimend_url が空
-#         {"error": "malformed", "url": ...}                # 200 だが JSON の object ではない
+#         {"error": "malformed", "url": ...}                # 200 だが標準の JSON の object ではない（NaN / Infinity も含む）
 #         {"error": "http_status", "status_code": n, "url": ...}  # 404 も含む。404 を「run 0 件」とは読まない
 #         {"error": "unreachable", "url": ...}              # 接続できない・timeout
 ```
