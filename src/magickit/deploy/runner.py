@@ -17,12 +17,16 @@ before anything that changes state:
    one, take the service's own exclusive lock
    (:mod:`magickit.deploy.exclusive`) without waiting. It is held to the
    end -- diagnosis and the recording of a failure or a crash included
-   -- so the service's own work cannot start on a half-deployed tree.
-   One exception: if recording a crash fails on both of the attempts made
-   while it is held, the error propagates, the lock is released, and the
-   request stays ``running`` until the next deploy of the target reaps it
-   as ``interrupted``. Between those two moments the service's own work
-   can start on whatever tree the crash left
+   -- so the service's own work cannot start on a half-deployed tree
+   while the runner is alive. Two cases end that early, and both leave
+   the same window: (a) the runner process dies abruptly (``SIGKILL``,
+   OOM, host loss) at any point while holding it -- the kernel releases
+   the lock and nothing is recorded; (b) recording a crash fails on both
+   of the attempts made while it is held -- the error propagates and the
+   lock is released. Either way the request stays ``running`` until the
+   next deploy of the target reaps it as ``interrupted``, and between
+   those two moments the service's own work can start on whatever tree
+   the runner left
 2. pick the directory to work in -- the *standby* slot for a two-slot
    target (:mod:`magickit.deploy.releases`), the live tree otherwise
 3. pin it to the approved commit -- refuses on a dirty tree, an
@@ -275,12 +279,18 @@ def _crashed_twice(
     """
     try:
         return _crashed(store, request, target, steps, exc)
-    except Exception:  # noqa: BLE001 -- the retry is the handling
+    except Exception as recording_exc:  # noqa: BLE001 -- the retry is the handling
         logger.exception(
             "Recording the deploy crash failed; retrying while the locks are held",
             request_id=request.request_id,
+            exc_info=recording_exc,
         )
-        return _crashed(store, request, target, steps, exc)
+    # The retry runs outside the handler above, so no recording error is
+    # "being handled" while it logs; and _crashed names its exception
+    # explicitly anyway. Each log event carries its own exception: pinned by
+    # tests/unit/test_deploy_runner.py::
+    # test_an_oserror_inside_the_crash_record_is_recorded_while_held.
+    return _crashed(store, request, target, steps, exc)
 
 
 def _crashed(
@@ -297,7 +307,7 @@ def _crashed(
     reap it until an unrelated deploy of the same target happened along.
     A crash has to become a recorded failure, whatever it was.
     """
-    logger.exception("Deploy runner crashed", request_id=request.request_id)
+    logger.exception("Deploy runner crashed", request_id=request.request_id, exc_info=exc)
     return _fail(
         store,
         request,

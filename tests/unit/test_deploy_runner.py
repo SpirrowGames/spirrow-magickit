@@ -1258,10 +1258,32 @@ def test_an_oserror_inside_the_crash_record_is_recorded_while_held(
         return real_fail(*args, **kwargs)
 
     monkeypatch.setattr(runner, "_fail", failing_once)
+    logged: list[tuple[str, object]] = []
+
+    class _RecordingLogger:
+        def exception(self, event, **kw):
+            logged.append((event, kw.get("exc_info")))
+
+        def __getattr__(self, name):
+            return lambda *a, **k: None
+
+    monkeypatch.setattr(runner, "logger", _RecordingLogger())
 
     result = runner.run(_approved(store).request_id, store=store)
 
     assert seen == ["busy", "busy"]
+    # Each log event names its own exception: both "crashed" events carry
+    # the deploy's RuntimeError, the recording event carries the OSError.
+    assert [e for e, _ in logged] == [
+        "Deploy runner crashed",
+        "Recording the deploy crash failed; retrying while the locks are held",
+        "Deploy runner crashed",
+    ]
+    crashes = [x for e, x in logged if e == "Deploy runner crashed"]
+    assert all(isinstance(x, RuntimeError) and str(x) == "odd" for x in crashes)
+    assert crashes[0] is crashes[1]
+    recording = logged[1][1]
+    assert isinstance(recording, OSError) and str(recording) == "disk full while recording"
     assert "failed unexpectedly" in result.error
     # The retry records the deploy's own crash, not the recording error.
     assert "RuntimeError: odd" in result.error

@@ -157,14 +157,20 @@ class DeployTarget:
     #: ``test_a_lock_held_by_the_service_refuses_the_deploy_before_the_pin``
     #: and the ``test_the_lock_is_held_*`` tests.
     #:
-    #: The one exception is a crash whose record cannot be written: the
-    #: runner makes two recording attempts while holding the lock, and if
-    #: both fail the error propagates and the lock is released with the
-    #: request still ``running``. The service's own work can then start
-    #: on whatever tree the crash left, before anything records it; the
-    #: next deploy of the target marks the request ``interrupted``. Pinned
-    #: by ``test_a_crash_that_cannot_be_recorded_is_not_recorded_unlocked``
-    #: and ``test_taking_the_lock_reaps_a_deploy_whose_runner_died``. A
+    #: The guarantee lasts only as long as the runner process does, and
+    #: has two exceptions that leave the same window:
+    #:
+    #: - the runner dies abruptly (``SIGKILL``, OOM, host loss) while
+    #:   holding the lock -- possibly after the switch -- so the kernel
+    #:   releases it and no result is recorded;
+    #: - recording a crash fails on both attempts the runner makes while
+    #:   holding the lock, so the error propagates and the lock is
+    #:   released (``test_a_crash_that_cannot_be_recorded_is_not_recorded_unlocked``).
+    #:
+    #: In both, the request stays ``running`` and the service's own work
+    #: can start on whatever tree the runner left, before anything records
+    #: it; the next deploy of the target marks the request ``interrupted``
+    #: (``test_taking_the_lock_reaps_a_deploy_whose_runner_died``). A
     #: target whose service cannot tolerate that window should not rely
     #: on this lock alone.
     #:
