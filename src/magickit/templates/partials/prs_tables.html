@@ -12,21 +12,25 @@
 {% endfor %}
 
 {#
-  ループの merge 待ち: protected でない (GITHUB_PROTECTED_BASE_BRANCHES 以外の) base 宛てで gate 済のまま
-  open の PR。人の merge 作業ではないので「merge できる」には入れないが、承認された
-  直後から 1 件ずつリンク付きで出す。停滞の閾値を超えたものだけ「要調査」。
-  判定は build_context (LoopMergeItem.stale) が済ませ、ここは読むだけ。
+  保護されていない base 宛ての PR の要対応: GITHUB_PROTECTED_BASE_BRANCHES 以外の base 宛ての
+  open PR を、magickit.core.develop_pr_classify の表 (msg-2722) で分類したもの。担当あり
+  (confirmed) は出さない。分類も停滞判定も build_context (develop_items) が済ませ、ここは読むだけ。
 #}
-{% if loop_merge %}
+{% if develop %}
 <div class="alert alert-warn prs-loop-merge">
-    ループの merge 待ち {{ loop_merge | length }} 件 — protected（<code>{{ protected_label }}</code>）以外の base 宛てで gate 済。merge はループが行います
+    保護されていない base 宛ての PR の要対応（develop など）{{ develop | length }} 件 — protected（<code>{{ protected_label }}</code>）以外の base 宛てで、担当経路を確認できたもの（担当あり）は出しません
     <ul>
-    {% for item in loop_merge %}
+    {% for item in develop %}
         <li>
-            <code>{{ item.row.repo }}</code>
+            <span class="badge badge-neutral prs-develop-kind prs-develop-{{ item.classification.kind }}">{{ develop_labels[item.classification.kind] }}</span>
+            <code>{{ item.row.repo }}</code> → <code>{{ item.base }}</code>
             <a href="{{ item.row.html_url }}" target="_blank" rel="noopener noreferrer">#{{ item.row.number }} {{ item.row.title }}</a>
             <span class="prs-age" title="{{ item.row.updated_at | jst }}">{{ item.row.updated_at | ago }}</span>
-            {% if item.stale %}<strong>{{ stale_label }}以上止まっています — ループが merge できていません。要調査</strong>
+            {% if item.classification.reasons %}<span class="prs-develop-reasons">（{{ item.classification.reasons | join(" / ") }}）</span>{% endif %}
+            {% for label, target in item.classification.links %}
+                {% if target.startswith("http") %}<a href="{{ target }}" target="_blank" rel="noopener noreferrer">{{ label }}</a>{% else %}<span class="prs-develop-link">{{ label }}: <code>{{ target }}</code></span>{% endif %}
+            {% endfor %}
+            {% if item.classification.kind == "merge" and item.stale %}<strong>{{ stale_label }}以上止まっています — ループが merge できていません。要調査</strong>
             <span class="prs-stuck-reason">（{{ item.stuck_reason }}）</span>{% endif %}
         </li>
     {% endfor %}

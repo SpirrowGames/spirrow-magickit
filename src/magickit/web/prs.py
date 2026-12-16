@@ -82,14 +82,20 @@ this" and "a human merges this" cannot disagree. An unknown base is
 fail-closed into gate 済: the dispatcher refuses to merge it too, so it
 stays a human's job.
 
-An approved PR into an unprotected base that is still open means the
-loop has not merged it. It is not dropped: it is listed, with links, in
-one *ループの merge 待ち* alert above the tables (``loop_merge``; drafts
-excluded — the loop does not merge a draft either), from
-the moment it is approved — not only once it is 停滞. A row past
-``prs_stale_hours`` says "要調査" in that alert; the 停滞 table shows it
-as an ordinary row, without a badge, so the two never say different
-things about one PR.
+Every open, non-draft PR into a known, unprotected base is read again and
+classified by :mod:`magickit.core.develop_pr_classify` (thread
+``T-pr-page-splits-loop-and-ownerless-waits``; reads in
+:mod:`magickit.web.develop_prs`): who owns it (``mindwire pr-ownership``),
+the gate's verdict identified by review id, GitHub's rollup and
+mergeability at the current head. All kinds but "owned" are listed in one
+*保護されていない base 宛ての PR の要対応* alert above the tables. An approval
+from anyone counted as "the loop's merge" before; it no longer does.
+
+``loop_merge`` is now the ``merge`` kind only, so the ループ merge 停滞
+card (``prs_stale_hours``, 要調査) states its fixed reason only where it
+holds. In stage 1 no gate review can be identified (the gate's ledger
+records no review id yet), so ``merge`` and ``changes`` are not reached
+and the card does not appear; stage 2 is tracked on the same thread.
 
 Cost is bounded by caching the whole result for ``prs_refresh_seconds``.
 The page polls more often than that; a poll inside the window re-renders
@@ -108,13 +114,14 @@ from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse
 
 from magickit.config import Settings, get_settings
-from magickit.core import pr_watch
+from magickit.core import develop_pr_classify, pr_watch
 # The dispatcher's protected set, read here so "what the AI cannot merge"
 # and "what a human must merge" are one fact (module docstring). Imported
 # at module level so the web -> mcp dependency is visible; github_dispatch
 # imports nothing from magickit.web, so there is no cycle.
 from magickit.mcp.github_dispatch import human_merge_bases
 from magickit.utils.logging import get_logger
+from magickit.web import develop_prs
 from magickit.web.deps import parse_ts, templates
 
 logger = get_logger(__name__)
@@ -181,9 +188,16 @@ class Overview:
     mergeable: set[tuple[str, str, int]] = field(default_factory=set)
     #: Release PRs among ``mergeable``, with their ``head → base`` text.
     release: dict[tuple[str, str, int], str] = field(default_factory=dict)
-    #: Approved PRs into a known, unprotected base (e.g. ``develop``):
-    #: the loop's merge to make, not a human's. Never in ``approved``.
+    #: PRs into a known, unprotected base classified ``merge`` by
+    #: :mod:`magickit.core.develop_pr_classify` (gate APPROVE identified by
+    #: review id, rollup SUCCESS, clean, no owner). Never in ``approved``.
+    #: Empty in stage 1: no gate review can be identified yet.
     loop_merge: set[tuple[str, str, int]] = field(default_factory=set)
+    #: Every non-draft PR into a known, unprotected base, classified.
+    develop: dict[tuple[str, str, int], develop_prs.DevelopRead] = field(default_factory=dict)
+    #: PRs whose base could not be read, so whether they belong in
+    #: ``develop`` is unknown. Counted in a notice, never guessed.
+    develop_base_unread: int = 0
 
 
 @dataclass(frozen=True)
@@ -203,6 +217,30 @@ class LoopMergeItem:
     def stuck_reason(self) -> str:
         """Why the loop has not merged it, as far as the read can say."""
         return LOOP_MERGE_STUCK_REASON
+
+
+@dataclass(frozen=True)
+class DevelopItem:
+    """One row of the 保護されていない base 宛ての PR の要対応 list (view-only)."""
+
+    row: PrRow
+    base: str
+    classification: develop_pr_classify.Classification
+    stale: bool
+
+    @property
+    def stuck_reason(self) -> str:
+        return LOOP_MERGE_STUCK_REASON
+
+
+#: Shown per row kind in the list. ``owned`` never reaches the list.
+DEVELOP_KIND_LABELS = {
+    develop_pr_classify.KIND_HOLD: "hold",
+    develop_pr_classify.KIND_HANDED: "人に引き渡し済み",
+    develop_pr_classify.KIND_CONFLICT: "conflict",
+    develop_pr_classify.KIND_CHANGES: "changes",
+    develop_pr_classify.KIND_MERGE: "merge",
+}
 
 
 #: The 要調査 line's reason, shared by ``/dashboard/prs`` and the inbox's
@@ -398,6 +436,7 @@ async def read_overview(
     search_page: Any = None,
     collect_snapshots: Any = None,
     state: pr_watch.PrWatchState | None = None,
+    develop_reads: Any = None,
 ) -> Overview:
     """One full GitHub read.
 
@@ -432,7 +471,10 @@ async def read_overview(
             notices.append(f"gate の判定を読めません。マージ待ちの表は空ではなく不明です ({exc})")
         else:
             notices.extend(watch_notices)
-            approved, loop_merge = split_approved(snapshots)
+            # split_approved's loop_merge is "anyone's APPROVE at head", the
+            # judgement this list replaces (T-pr-page-splits-loop-and-
+            # ownerless-waits); only its protected half is kept.
+            approved, _any_approve = split_approved(snapshots)
             mergeable = {pr_watch.pr_key(s) for s in snapshots}
             release = release_prs(snapshots, settings.prs_release_heads)
             capped = sum(1 for s in snapshots if s.rate_capped and not s.artifact_approved)
@@ -442,6 +484,27 @@ async def read_overview(
                     "（gate 済でもマージ待ちに載っていない可能性があります）"
                 )
 
+    develop: dict[tuple[str, str, int], develop_prs.DevelopRead] = {}
+    base_unread = 0
+    targets = [(r.owner, r.repo, r.number, r.created_at) for r in rows if not r.draft]
+    if targets:
+        develop_reads = develop_reads or _default_develop_reads
+        try:
+            items, base_unread = await develop_reads(targets, settings)
+        except Exception as exc:  # noqa: BLE001 - 他の表は出す
+            logger.warning("prs: develop reads failed", err=str(exc))
+            notices.append(f"保護されていない base 宛ての PR を読めません ({exc})")
+        else:
+            develop = {i.key: i for i in items}
+        if base_unread:
+            notices.append(
+                f"{base_unread} 件は PR を読めず、保護されていない base 宛てかどうか判定できません"
+            )
+    loop_merge = {
+        k for k, v in develop.items()
+        if v.classification.kind == develop_pr_classify.KIND_MERGE
+    }
+
     return Overview(
         checked_at=datetime.now(timezone.utc),
         rows=rows,
@@ -450,7 +513,27 @@ async def read_overview(
         mergeable=mergeable,
         release=release,
         loop_merge=loop_merge,
+        develop=develop,
+        develop_base_unread=base_unread,
     )
+
+
+async def _default_develop_reads(
+    targets: list[tuple[str, str, int, str]], settings: Settings
+) -> tuple[list[develop_prs.DevelopRead], int]:
+    """The real reads (:mod:`magickit.web.develop_prs`); tests replace this."""
+    from magickit.adapters.chatroom import ChatroomAdapter  # noqa: PLC0415
+
+    adapter = ChatroomAdapter(base_url=settings.conclair_url, timeout=settings.conclair_timeout)
+    try:
+        readers = develop_prs.default_readers(
+            adapter, settings.prs_ownership_command, settings.prs_ownership_projects
+        )
+        return await develop_prs.read_all(
+            targets, readers=readers, protected=human_merge_bases()
+        )
+    finally:
+        await adapter.close()
 
 
 async def get_overview(settings: Settings) -> tuple[Overview | None, list[str]]:
@@ -528,7 +611,7 @@ def build_context(
     if overview is None:
         return {**base, "unavailable": True, "notices": failure_notices,
                 "merge_ready": [], "merge_reasons": {}, "stale": [],
-                "loop_merge": [], "total": 0,
+                "loop_merge": [], "develop": [], "total": 0,
                 "checked_at": None}
 
     cutoff = now - timedelta(hours=settings.prs_stale_hours)
@@ -550,6 +633,7 @@ def build_context(
         key=lambda r: r.updated_at,
     )
     loop_merge = loop_merge_items(overview, cutoff)
+    develop = develop_items(overview, cutoff)
     return {
         **base,
         "unavailable": False,
@@ -558,6 +642,8 @@ def build_context(
         "merge_reasons": reasons,
         "stale": stale,
         "loop_merge": loop_merge,
+        "develop": develop,
+        "develop_labels": DEVELOP_KIND_LABELS,
         "total": len(overview.rows),
         "checked_at": overview.checked_at,
     }
@@ -582,6 +668,23 @@ def loop_merge_items(overview: Overview, cutoff: datetime) -> list[LoopMergeItem
             key=lambda r: r.updated_at,
         )
     ]
+
+
+def develop_items(overview: Overview, cutoff: datetime) -> list[DevelopItem]:
+    """The 要対応 list: every classified PR except ``owned``, oldest first.
+
+    Pinned by ``tests/unit/test_prs_page.py::
+    test_develop_list_shows_every_kind_but_owned``.
+    """
+    out: list[DevelopItem] = []
+    for r in sorted(overview.rows, key=lambda r: r.updated_at):
+        got = overview.develop.get(r.key)
+        if got is None or r.draft or got.classification.kind == develop_pr_classify.KIND_OWNED:
+            continue
+        ts = parse_ts(r.updated_at)
+        out.append(DevelopItem(r, got.base, got.classification,
+                               ts is not None and ts <= cutoff))
+    return out
 
 
 def _hours_label(hours: float) -> str:

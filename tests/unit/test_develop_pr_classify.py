@@ -275,11 +275,3 @@ def test_order_unknown_and_mergeable_unknown_reasons() -> None:
 def test_mergeable_blocked_is_named() -> None:
     got = c.classify(_gh(mergeable="blocked"), _own(), _APPROVE)
     assert got.reasons[-1] == "mergeable が clean でない（blocked）"
-
-
-def test_card_only_for_stale_merge() -> None:
-    merge = Classification(c.KIND_MERGE)
-    assert c.card_eligible(merge, True)
-    assert not c.card_eligible(merge, False)
-    for kind in (c.KIND_HOLD, c.KIND_CHANGES, c.KIND_CONFLICT, c.KIND_HANDED, c.KIND_OWNED):
-        assert not c.card_eligible(Classification(kind), True)

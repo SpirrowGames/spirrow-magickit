@@ -381,19 +381,8 @@ def classify(
     return Classification(KIND_HOLD, tuple(reasons_l))
 
 
-def card_eligible(classification: Classification, stale: bool) -> bool:
-    """Whether the ループ merge 停滞 card may be shown (Obj-1-7).
-
-    Only ``merge`` rows past the stale cutoff: the card's fixed reason
-    ("gate は現在の head を承認済みで conflict もありません") is true of
-    those and of nothing else. Pinned by
-    ``tests/unit/test_develop_pr_classify.py::test_card_only_for_stale_merge``.
-    """
-    return classification.kind == KIND_MERGE and stale
-
-
 __all__: Sequence[str] = (
     "Classification", "Evidence", "GateVerdict", "GithubState", "Ownership",
-    "Read", "card_eligible", "classify", "gate_verdict_at_head", "no_review_id",
+    "Read", "classify", "gate_verdict_at_head", "no_review_id",
     "parse_ownership",
 )
