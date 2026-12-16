@@ -738,8 +738,8 @@ async def post_message(
                     freeform_value=original_freeform,
                     next_participant_value=next_participant,
                     label_input=label_input,
-                    error_message=claim_refusal,
-                    refusal_code=precedent_hints.refusal_code(claim_refusal),
+                    error_message=claim_refusal.notice,
+                    refusal_code=claim_refusal.code,
                 )
         try:
             result = await _post_via_adapter(

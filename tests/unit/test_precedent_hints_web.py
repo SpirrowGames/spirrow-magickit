@@ -585,6 +585,35 @@ async def test_malformed_adoption_while_claim_pending_does_not_post(
 
 
 @pytest.mark.asyncio
+async def test_begin_send_refusal_carries_code(isolated_material_store, stores):
+    """拒否の理由は拒否を作った場所で決まる。文を変えても分類は変わらない。"""
+    _db, _claims = stores
+    msgs = await _r6_card(isolated_material_store)
+    p = await _proposal(msgs)
+
+    async def _send():
+        with patch.object(chatroom_tools, "_adapter", return_value=fake_adapter(msgs)):
+            return await ph.begin_send(
+                PROJECT, THREAD, (p.proposal_id, p.plan_hash),
+                content=SENTINEL, next_participant="", freeform=p.body,
+            )
+
+    first_claim, first_refusal = await _send()
+    assert first_refusal is None and first_claim is not None
+    with patch.object(ph, "ALREADY_CLAIMED_NOTICE", "文を変えた"):
+        claim, refusal = await _send()
+    assert claim is None
+    assert refusal == ph.SendRefusal("文を変えた", ph.REFUSAL_ALREADY_CLAIMED)
+    # 提案が無効のときは理由を付けない (送信済みとは数えない)。
+    claim, refusal = await ph.begin_send(
+        PROJECT, THREAD, ph.MALFORMED_ADOPTION,
+        content=SENTINEL, next_participant="", freeform=p.body,
+    )
+    assert claim is None and refusal == ph.SendRefusal(ph.INVALID_NOTICE)
+    assert refusal.code == ""
+
+
+@pytest.mark.asyncio
 async def test_unsettled_notice_survives_proposal_loss(isolated_material_store, stores):
     """送信が unknown のまま提案が消えても (同じ head)、注意は出し続ける。"""
     _db, claims = stores
