@@ -8,6 +8,8 @@ import yaml
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from magickit.core.tierc_rules_source import DEFAULT_PATH as TIERC_DEFAULT_PATH
+
 
 class ServiceConfig(BaseSettings):
     """Configuration for an external service."""
@@ -87,7 +89,7 @@ class Settings(BaseSettings):
     # core/tierc_rules_source.py.
     tierc_docs_dir: str = Field(default="")
     tierc_docs_ref: str = Field(default="origin/main")
-    tierc_docs_path: str = Field(default="spirrow-mindwire/spec/tierc_rules.toml")
+    tierc_docs_path: str = Field(default=TIERC_DEFAULT_PATH)
 
     # Database
     db_path: str = Field(default="data/magickit.db")

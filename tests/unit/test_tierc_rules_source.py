@@ -23,7 +23,7 @@ from magickit.core.tierc_rules_source import (
     read_rules,
 )
 
-RULES_PATH = "spirrow-mindwire/spec/tierc_rules.toml"
+RULES_PATH = "docs/platform/tierc_rules.toml"
 V1 = "# 六ヶ条 v1\n[[rule]]\nid = \"cost\"\ntext = \"費用\"\n"
 V2 = "# 六ヶ条 v2\n[[rule]]\nid = \"cost\"\ntext = \"費用が変わる\"\n"
 
@@ -448,3 +448,29 @@ def test_promisor_remote_alone_is_refused(docs: Docs) -> None:
 def test_non_promisor_remote_setting_is_served(docs: Docs) -> None:
     _git(docs.checkout, "config", "remote.origin.promisor", "false")
     assert read_rules(docs.source())["content"] == V1
+
+
+# --- default path (msg-2790 §1-2, Obj-4-3) ------------------------------------
+
+CANONICAL_PATH = "docs/platform/tierc_rules.toml"
+
+
+def test_default_path_is_the_canonical_place(monkeypatch: pytest.MonkeyPatch) -> None:
+    """config's default and the source's default are both the literal path.
+
+    Compared to the literal, not only to each other: if both took the same
+    wrong value from one constant, a mutual-agreement check would still pass.
+    """
+    from magickit.config import Settings
+
+    for name in ("MAGICKIT_TIERC_DOCS_DIR", "MAGICKIT_TIERC_DOCS_REF", "MAGICKIT_TIERC_DOCS_PATH"):
+        monkeypatch.delenv(name, raising=False)
+
+    assert src.DEFAULT_PATH == CANONICAL_PATH
+    assert Settings.model_fields["tierc_docs_path"].default == CANONICAL_PATH
+    settings = Settings()
+    assert settings.tierc_docs_path == CANONICAL_PATH
+    assert settings.tierc_docs_path == src.DEFAULT_PATH
+    assert TierCRulesSource.from_settings(
+        settings.model_copy(update={"tierc_docs_dir": "/x"})
+    ).path == CANONICAL_PATH
