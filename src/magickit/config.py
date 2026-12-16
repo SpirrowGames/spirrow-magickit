@@ -373,6 +373,10 @@ class Settings(BaseSettings):
     # notice も出ない)。既定を空にしているのは、``Settings()`` を直に作る
     # テストや開発機が、無いサービスを毎回叩いて「読めない」notice を出さない
     # ため。本番は ``config/magickit_config.yaml`` の ``board.verimend_url`` で入れる。
+    # 同じ値を ``service_health`` の verimend 項目 (``GET /health``) と
+    # ``get_reconciliation_status`` (``GET /runs/latest``) も使う
+    # (``magickit.mcp.tools.verimend``)。空なら health は ``disabled``、
+    # status は ``not_configured``。名前の ``board_`` は設定互換のため残す。
     board_verimend_url: str = Field(default="")
     board_verimend_timeout: float = Field(default=5.0, gt=0)
 

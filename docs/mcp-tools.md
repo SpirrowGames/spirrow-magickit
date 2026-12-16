@@ -1368,14 +1368,34 @@ github(operation="list_issues", arguments={"owner": "SpirrowGames", "repo": "spi
 
 | ツール | 用途 |
 |--------|------|
-| `service_health` | Cognilens / Prismind / Lexora / Conclair / github-mcp の稼働状況を一括チェック |
+| `service_health` | Cognilens / Prismind / Lexora / Conclair / github-mcp / verimend の稼働状況を一括チェック |
 
 ```python
 service_health()
 # -> {"status": "healthy", "services": {
 #      "cognilens": {...}, "prismind": {...}, "lexora": {...}, "conclair": {...},
-#      "github_mcp": {"status": "healthy", "operation_count": 35, ...}}}
+#      "github_mcp": {"status": "healthy", "operation_count": 35, ...},
+#      "verimend": {"status": "healthy", "response_time_ms": 3.1, "url": "..."}}}
 # github_mcp は GITHUB_MCP_PAT 未設定時 status="disabled"（表示はするが健全性比率からは除外）
+# verimend は board.verimend_url の GET /health。200 → healthy、それ以外 → unhealthy、
+# 例外 → error。比率に数える。board.verimend_url が空なら status="disabled"（比率の外）
+```
+
+### verimend の照合状況 (`verimend.py`)
+
+**認証が要る instance にだけある**（tailnet / loop instance と mindwire-readonly には無い）。
+
+| ツール | 用途 |
+|--------|------|
+| `get_reconciliation_status` | verimend の最新 run（`GET {board.verimend_url}/runs/latest`）を読むだけ |
+
+```python
+get_reconciliation_status()
+# 成功:   {"url": "...", "run": {...verimend の本文をそのまま...}}
+# 失敗:   {"error": "not_configured"}                       # board.verimend_url が空
+#         {"error": "malformed", "url": ...}                # 200 だが JSON の object ではない
+#         {"error": "http_status", "status_code": n, "url": ...}  # 404 も含む。404 を「run 0 件」とは読まない
+#         {"error": "unreachable", "url": ...}              # 接続できない・timeout
 ```
 
 ### ホストの調査 (`host.py`)

@@ -1,0 +1,250 @@
+"""verimend の status API を MCP から読む部分 (T-verimend-m4-b-service-health)。
+
+- ``service_health`` の verimend 項目 (``GET /health``)。
+- ``get_reconciliation_status`` (``GET /runs/latest``)。
+- ``get_reconciliation_status`` が認証の要る instance にだけ登録されること。
+  本番の ``create_mcp_server()`` を認証あり・なしの両方で通し、``list_tools()``
+  が返す最終的な名前の集合で確かめる (Einstein msg-2784 Obj-2-2)。
+"""
+
+from __future__ import annotations
+
+import importlib
+import json
+import secrets
+import sys
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import httpx
+import pytest
+from fastmcp import Client
+
+from magickit.config import Settings
+from magickit.mcp.tools import health as health_tools
+from magickit.mcp.tools import verimend as verimend_tools
+
+URL = "http://verimend.test"
+
+
+class FakeVerimend:
+    def __init__(self) -> None:
+        self.status = 200
+        self.content: bytes | None = None
+        self.body: Any = {"status": "ok", "service": "verimend", "version": "0"}
+        self.raise_error: Exception | None = None
+        self.requests: list[httpx.Request] = []
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        if self.raise_error is not None:
+            raise self.raise_error
+        if self.content is not None:
+            return httpx.Response(self.status, content=self.content)
+        return httpx.Response(self.status, json=self.body)
+
+
+@pytest.fixture
+def fake(monkeypatch: pytest.MonkeyPatch) -> FakeVerimend:
+    fake = FakeVerimend()
+    monkeypatch.setattr(verimend_tools, "_transport", httpx.MockTransport(fake.handler))
+    return fake
+
+
+def _settings(**kw: Any) -> Settings:
+    kw.setdefault("board_verimend_url", URL)
+    return Settings(**kw)
+
+
+# --- service_health: the verimend item ------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_health_200_is_healthy(fake: FakeVerimend) -> None:
+    result = await health_tools._check_verimend(_settings())
+    assert result["status"] == "healthy"
+    assert result["url"] == URL
+    assert "response_time_ms" in result
+    assert [r.url.path for r in fake.requests] == ["/health"]
+
+
+@pytest.mark.asyncio
+async def test_health_body_shape_is_not_relied_on(fake: FakeVerimend) -> None:
+    fake.content = b"<html>up</html>"
+    assert (await health_tools._check_verimend(_settings()))["status"] == "healthy"
+
+
+@pytest.mark.asyncio
+async def test_health_503_is_unhealthy(fake: FakeVerimend) -> None:
+    fake.status = 503
+    result = await health_tools._check_verimend(_settings())
+    assert result["status"] == "unhealthy"
+    assert result["error"] == "HTTP 503"
+
+
+@pytest.mark.asyncio
+async def test_health_connect_error_is_error(fake: FakeVerimend) -> None:
+    fake.raise_error = httpx.ConnectError("refused")
+    result = await health_tools._check_verimend(_settings())
+    assert result["status"] == "error"
+    assert result["url"] == URL
+
+
+@pytest.mark.asyncio
+async def test_health_empty_url_is_disabled_and_reads_nothing(fake: FakeVerimend) -> None:
+    result = await health_tools._check_verimend(_settings(board_verimend_url=""))
+    assert result == {"status": "disabled", "reason": "board.verimend_url is empty"}
+    assert fake.requests == []
+
+
+def _registered_service_health() -> Any:
+    registered: dict[str, Any] = {}
+
+    def fake_tool(*args: Any, **kwargs: Any):
+        def decorator(fn):
+            registered[fn.__name__] = fn
+            return fn
+
+        return decorator
+
+    mcp = MagicMock()
+    mcp.tool = fake_tool
+    health_tools.register_tools(mcp, Settings())
+    return registered["service_health"]
+
+
+async def _service_health(verimend_result: dict[str, Any]) -> dict[str, Any]:
+    service_health = _registered_service_health()
+    healthy = AsyncMock(return_value={"status": "healthy"})
+    with (
+        patch.object(health_tools, "_check_cognilens", healthy),
+        patch.object(health_tools, "_check_prismind", healthy),
+        patch.object(health_tools, "_check_lexora", healthy),
+        patch.object(health_tools, "_check_conclair", healthy),
+        patch.object(health_tools, "_check_github_mcp", healthy),
+        patch.object(health_tools, "_check_verimend", AsyncMock(return_value=verimend_result)),
+    ):
+        return await service_health()
+
+
+@pytest.mark.asyncio
+async def test_verimend_down_alone_makes_the_whole_degraded() -> None:
+    result = await _service_health({"status": "error", "error": "refused"})
+    assert result["services"]["verimend"]["status"] == "error"
+    assert result["status"] == "degraded"
+
+
+@pytest.mark.asyncio
+async def test_verimend_disabled_is_outside_the_ratio() -> None:
+    result = await _service_health({"status": "disabled", "reason": "board.verimend_url is empty"})
+    assert result["services"]["verimend"]["status"] == "disabled"
+    assert result["status"] == "healthy"
+
+
+# --- get_reconciliation_status ---------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_status_returns_the_body_unchanged_with_unknown_fields(fake: FakeVerimend) -> None:
+    body = {
+        "id": 7,
+        "status": "succeeded",
+        "liveness": "dead",
+        "abandoned": False,
+        "started_at": "2026-12-15T00:00:00+00:00",
+        "finished_at": "2026-12-15T01:00:00+00:00",
+        "stats_summary": {"crawl": {"pages": 3}},
+        "escalation": None,
+        "a_field_added_later": {"x": 1},
+    }
+    fake.body = body
+    result = await verimend_tools.read_latest_run(_settings())
+    assert result == {"url": URL, "run": body}
+    assert [r.url.path for r in fake.requests] == ["/runs/latest"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "content",
+    [b"", b"<html>oops</html>", b'{"id": 7, "sta', b"null", b"[1, 2]", b'"text"'],
+    ids=["empty", "html", "truncated", "null", "list", "string"],
+)
+async def test_status_200_that_is_not_a_json_object_is_malformed(
+    fake: FakeVerimend, content: bytes
+) -> None:
+    fake.content = content
+    assert await verimend_tools.read_latest_run(_settings()) == {"error": "malformed", "url": URL}
+
+
+@pytest.mark.asyncio
+async def test_status_404_is_http_status_not_zero_runs(fake: FakeVerimend) -> None:
+    fake.status = 404
+    fake.body = {"detail": "no run recorded"}
+    assert await verimend_tools.read_latest_run(_settings()) == {
+        "error": "http_status",
+        "status_code": 404,
+        "url": URL,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "exc",
+    [httpx.ConnectError("refused secret-detail"), httpx.ReadTimeout("timed out secret-detail")],
+    ids=["connect", "timeout"],
+)
+async def test_status_unreachable_carries_no_exception_text(
+    fake: FakeVerimend, exc: Exception
+) -> None:
+    fake.raise_error = exc
+    result = await verimend_tools.read_latest_run(_settings())
+    assert result == {"error": "unreachable", "url": URL}
+    assert "secret-detail" not in json.dumps(result)
+
+
+@pytest.mark.asyncio
+async def test_status_empty_url_is_not_configured(fake: FakeVerimend) -> None:
+    result = await verimend_tools.read_latest_run(_settings(board_verimend_url=""))
+    assert result == {"error": "not_configured"}
+    assert fake.requests == []
+
+
+# --- registration: only on the authenticated instance ----------------------------
+
+
+def _set_auth_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Any, *, authenticated: bool) -> None:
+    monkeypatch.delenv("GITHUB_MCP_PAT", raising=False)
+    if authenticated:
+        monkeypatch.delenv("MAGICKIT_AUTH_DISABLED", raising=False)
+        monkeypatch.setenv("GOOGLE_OAUTH_CLIENT_ID", "client-id")
+        monkeypatch.setenv("GOOGLE_OAUTH_CLIENT_SECRET", "client-secret")
+        monkeypatch.setenv("GOOGLE_OAUTH_BASE_URL", "http://localhost")
+        monkeypatch.setenv("JWT_SIGNING_KEY", secrets.token_hex(32))
+        monkeypatch.setenv("MAGICKIT_OAUTH_STORAGE_DIR", str(tmp_path / "oauth"))
+        monkeypatch.setenv("MAGICKIT_CONCLAIR_PRINCIPAL_SOCKET", "")
+    else:
+        monkeypatch.setenv("MAGICKIT_AUTH_DISABLED", "1")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("authenticated", [True, False], ids=["oauth", "auth_disabled"])
+async def test_tool_exists_only_on_the_authenticated_instance(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, authenticated: bool
+) -> None:
+    """The production ``create_mcp_server()``; the final registered set is what is
+    checked, so a second registration through a shared path would also fail this."""
+    from magickit import config
+
+    _set_auth_env(monkeypatch, tmp_path, authenticated=authenticated)
+    config.get_settings.cache_clear()
+    sys.modules.pop("magickit.mcp_server", None)
+    try:
+        mcp = importlib.import_module("magickit.mcp_server").mcp
+        assert (mcp.auth is not None) is authenticated
+        async with Client(mcp) as c:
+            names = {t.name for t in await c.list_tools()}
+        assert "service_health" in names  # the server did build
+        assert (verimend_tools.TOOL_NAME in names) is authenticated
+    finally:
+        sys.modules.pop("magickit.mcp_server", None)
+        config.get_settings.cache_clear()

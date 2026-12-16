@@ -44,6 +44,7 @@ from magickit.mcp.tools import (
     summon,
     task,
     tierc_rules,
+    verimend,
 )
 from magickit.utils.logging import configure_logging, get_logger
 
@@ -196,6 +197,13 @@ rather than calling individual services separately.""",
     # had to authenticate, like deploy_approve above.
     if not auth_disabled():
         chatroom_relay.register_tools(mcp, settings)
+
+    # T-verimend-m4-b-service-health: get_reconciliation_status returns
+    # verimend's /runs/latest body unchanged, so it exists only where the
+    # caller had to authenticate. Not on the tailnet / loop instance, and not
+    # in mindwire-readonly (that proxy lists tools by name; ADR-2026-12-06-26).
+    if not auth_disabled():
+        verimend.register_tools(mcp, settings)
 
     # Host tasks, step 1 (T-host-task-request-with-human-approval): typed,
     # read-only probes. Registered on both instances: nothing here changes
