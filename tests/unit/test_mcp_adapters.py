@@ -344,7 +344,7 @@ class TestPrismindAdapter:
     @pytest.mark.asyncio
     async def test_search_returns_documents(self):
         """Test search() returns Document objects."""
-        adapter = PrismindAdapter(sse_url="http://localhost:8112")
+        adapter = PrismindAdapter(sse_url="http://localhost:8112", opt_in_categories=[])
         adapter._call_tool_safe = AsyncMock(
             return_value=(
                 True,
