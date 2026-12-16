@@ -71,7 +71,7 @@
         {% endfor %}
         <button type="submit">チェックを付けたものを送る</button>
       </form>
-    {% elif not error %}
+    {% elif not error and not unreadable %}
       <p>前例どおりに送れる判断はありません。</p>
     {% endif %}
   {% endif %}

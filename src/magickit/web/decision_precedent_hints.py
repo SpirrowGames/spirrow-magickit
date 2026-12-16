@@ -63,6 +63,17 @@ ADOPT_STALE_NOTICE = (
 ALREADY_CLAIMED_NOTICE = (
     "この提案はもう送信済みか送信中です。スレッドを確かめてから、必要なら手で送ってください。"
 )
+#: 送信権を取れなかった拒否の機械向けの理由 (表示の文とは別に持つ)。
+REFUSAL_ALREADY_CLAIMED = "already_claimed"
+
+
+def refusal_code(notice: str | None) -> str:
+    """:func:`begin_send` の拒否の文から、機械向けの理由を返す (該当なしは ``""``)。
+
+    文と理由の対応はこのモジュールだけが持つ ∴ 呼び手 (まとめて承認) は表示の文に依存しない。
+    Pinned by tests/unit/test_decision_bulk.py::test_bulk_and_single_send_race_posts_once.
+    """
+    return REFUSAL_ALREADY_CLAIMED if notice == ALREADY_CLAIMED_NOTICE else ""
 
 _INFLIGHT: dict[tuple[str, str, str, str, str], asyncio.Task[dph.Verified]] = {}
 _BACKGROUND: set[asyncio.Task[None]] = set()
@@ -725,6 +736,7 @@ __all__ = [
     "INVALID_NOTICE",
     "MALFORMED_ADOPTION",
     "Proposal",
+    "REFUSAL_ALREADY_CLAIMED",
     "REQUESTED_TIER",
     "SendClaim",
     "UNSETTLED_NOTICE",
@@ -734,6 +746,7 @@ __all__ = [
     "outcome_for",
     "parse_adopted",
     "record_shown",
+    "refusal_code",
     "release_send",
     "schedule_for_material",
     "settle_send",

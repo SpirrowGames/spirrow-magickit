@@ -68,23 +68,34 @@ OUTCOME_LABELS = {
 
 STALE_NOTICE = "表示した後に提案が変わったか、なくなりました。送っていません。"
 UNREADABLE_NOTICE = "スレッドか判断材料を読めませんでした。送っていません。"
+#: 一覧で読めなかったカードがあったとき (``{count}`` 件)。0 件とは言わない。
+LIST_UNREADABLE_NOTICE = (
+    "{count} 件の判断カードを読めませんでした。前例どおりに送れるものが他にもあるかもしれません。"
+    "しばらくしてから開き直してください。"
+)
+
+
+class CardUnreadable(Exception):
+    """カードのスレッドか判断材料を読めなかった (「送れるものが無い」とは別)。"""
 
 
 def sent_text(proposal: ph.Proposal) -> str:
     """この提案を送ったときに投稿される本文。
 
-    ``post_message`` の判断ページ分岐と同じ関数を同じ順に呼ぶ (選択肢は常に
-    「自由記述のみ」∴ 本文は下書き + 宛先の ``NEXT:`` 行)。
-    Pinned by tests/unit/test_decision_bulk.py::test_bulk_send_posts_the_previewed_text.
+    ``post_message`` の判断ページ分岐が呼ぶのと同じ合成関数
+    (:func:`magickit.web.decisions.compose_decision_post`) を、送信と同じ値で呼ぶ。
+    Pinned by tests/unit/test_decision_bulk.py::test_bulk_send_posts_the_previewed_text
+    and tests/unit/test_decision_bulk.py::test_bulk_precedent_card_end_to_end.
     """
-    content = "" if proposal.option_id == decisions._FREEFORM_ONLY_VALUE else proposal.option_id
-    composed = decisions._compose_decision_body(content, proposal.body)
-    return decisions._maybe_append_next(composed, proposal.target)
+    return decisions.compose_decision_post(proposal.option_id, proposal.body, proposal.target)
 
 
 async def load_card_hints(project: str, thread_id: str) -> ph.CardHints | None:
-    """カード 1 枚の今のヒント (Lexora は呼ばない)。読めない・人の番でなければ ``None``。
+    """カード 1 枚の今のヒント (Lexora は呼ばない)。人の番でなければ ``None``。
 
+    スレッドか判断材料を読めなければ :class:`CardUnreadable` を投げる (「送れるものが
+    無い」の ``None`` と混ぜない)。
+    Pinned by tests/unit/test_decision_bulk.py::test_bulk_page_reports_unreadable_cards.
     判断ページと同じ条件 (スレッドが開いている・人の番) で、送信の検証
     (:func:`magickit.web.decision_precedent_hints.begin_send`) と同じ材料から組む。
     """
@@ -97,14 +108,17 @@ async def load_card_hints(project: str, thread_id: str) -> ph.CardHints | None:
     finally:
         await adapter.close()
     if not isinstance(result, dict) or decisions._is_error(result):
-        return None
+        kind = result.get("error_type") if isinstance(result, dict) else None
+        raise CardUnreadable(str(kind or "thread"))
     messages = result.get("messages") or []
     thread_meta = result.get("thread") or {}
     if not messages or decisions._thread_write_state(thread_meta) != "open":
         return None
     if not await decisions._is_waiting_on_the_human(project, thread_id, messages, thread_meta):
         return None
-    material, _ok = await decisions._load_material(project, thread_id)
+    material, material_ok = await decisions._load_material(project, thread_id)
+    if not material_ok:
+        raise CardUnreadable("material")
     choices, *_ = await decisions._participant_choices_registered(
         messages, decisions._parked_author(messages[-1])
     )
@@ -155,10 +169,16 @@ class _Page:
     rows: list[BulkRow] = field(default_factory=list)
     error: str = ""
     notices: list[str] = field(default_factory=list)
+    #: 読めなかったカードの数。0 でなければ「送れる判断はありません」とは言わない。
+    unreadable: int = 0
 
 
 async def collect_rows(settings: Settings) -> _Page:
-    """やることの判断カードから、提案のボタンが出るものを集める。1 件が読めなくても他は出す。"""
+    """やることの判断カードから、提案のボタンが出るものを集める。1 件が読めなくても他は出す。
+
+    読めなかったカードは数えて知らせる (送れるものが無いのとは区別する)。
+    Pinned by tests/unit/test_decision_bulk.py::test_bulk_page_reports_unreadable_cards.
+    """
     try:
         context = await board.collect_cached(settings)
     except Exception as e:  # noqa: BLE001 - 読めないと書く。0 件とは言わない。
@@ -170,16 +190,16 @@ async def collect_rows(settings: Settings) -> _Page:
     ]
     gate = asyncio.Semaphore(_CONCURRENCY)
 
-    async def one(card: Any) -> BulkRow | None:
+    async def one(card: Any) -> BulkRow | None | CardUnreadable:
         async with gate:
             try:
                 hints = await load_card_hints(str(card.project), str(card.thread_id))
-            except Exception as e:  # noqa: BLE001 - その 1 件を出さない
+            except Exception as e:  # noqa: BLE001 - その 1 件は出さず、読めなかったと数える
                 logger.warning(
                     "bulk approval: row unavailable",
                     project=card.project, thread_id=card.thread_id, error=str(e),
                 )
-                return None
+                return e if isinstance(e, CardUnreadable) else CardUnreadable(str(e))
         if hints is None or not hints.buttons or hints.proposal is None:
             return None
         return BulkRow(
@@ -188,17 +208,26 @@ async def collect_rows(settings: Settings) -> _Page:
             hints=hints, text=sent_text(hints.proposal),
         )
 
-    rows = await asyncio.gather(*(one(c) for c in cards))
+    outcomes = await asyncio.gather(*(one(c) for c in cards))
+    unreadable = sum(isinstance(o, CardUnreadable) for o in outcomes)
+    notices = [str(n) for n in context.get("notices") or []]
+    if unreadable:
+        notices.append(LIST_UNREADABLE_NOTICE.format(count=unreadable))
     return _Page(
-        rows=[r for r in rows if r is not None],
-        notices=[str(n) for n in context.get("notices") or []],
+        rows=[o for o in outcomes if isinstance(o, BulkRow)],
+        notices=notices,
+        unreadable=unreadable,
     )
 
 
 def parse_items(form: Any) -> tuple[list[BulkItem], str | None]:
     """チェックを付けた行だけを取り出す。おかしな入力が 1 件でもあれば全体を拒否する。
 
-    Pinned by tests/unit/test_decision_bulk.py::test_bulk_post_rejects_malformed_forms.
+    チェックを付けた行の ``p`` / ``t`` / ``a`` は、それぞれちょうど 1 つの空でない値で
+    なければ拒否する (同じ名前が 2 回来たら、どちらかを黙って選ばない)。
+    チェックの無い行の値は読まない。
+    Pinned by tests/unit/test_decision_bulk.py::test_bulk_post_rejects_malformed_forms
+    and tests/unit/test_decision_bulk.py::test_bulk_sends_only_checked_rows.
     """
     picks = form.getlist("pick")
     if len(picks) > MAX_ITEMS:
@@ -209,10 +238,10 @@ def parse_items(form: Any) -> tuple[list[BulkItem], str | None]:
         if not isinstance(pick, str) or not pick.isdigit() or pick in seen:
             return [], "送る行の指定が読めません。画面を開き直してください。何も送っていません。"
         seen.add(pick)
-        values = [form.get(f"{k}{pick}") for k in ("p", "t", "a")]
-        if not all(isinstance(v, str) and v for v in values):
-            return [], "送る行の中身が欠けています。画面を開き直してください。何も送っていません。"
-        project, thread_id, adopted = (str(v) for v in values)
+        lists = [form.getlist(f"{k}{pick}") for k in ("p", "t", "a")]
+        if not all(len(vs) == 1 and isinstance(vs[0], str) and vs[0] for vs in lists):
+            return [], "送る行の中身が欠けているか重複しています。画面を開き直してください。何も送っていません。"
+        project, thread_id, adopted = (str(vs[0]) for vs in lists)
         if not (decisions._is_addressable_id(project) and decisions._is_addressable_id(thread_id)):
             return [], "送る行の指定が読めません。画面を開き直してください。何も送っていません。"
         if ph.parse_adopted(adopted) in (None, ph.MALFORMED_ADOPTION):
@@ -254,7 +283,7 @@ async def send_one(request: Request, item: BulkItem) -> BulkResult:
         logger.warning("bulk approval: recheck failed", project=item.project, error=str(e))
         return BulkResult(item=item, outcome=OUTCOME_SKIPPED, message=UNREADABLE_NOTICE)
     if hints is None:
-        return BulkResult(item=item, outcome=OUTCOME_SKIPPED, message=UNREADABLE_NOTICE)
+        return BulkResult(item=item, outcome=OUTCOME_SKIPPED, message=STALE_NOTICE)
     if hints.blocked:
         return BulkResult(item=item, outcome=OUTCOME_SKIPPED, message=hints.notice())
     proposal = hints.proposal
@@ -262,6 +291,7 @@ async def send_one(request: Request, item: BulkItem) -> BulkResult:
         return BulkResult(item=item, outcome=OUTCOME_SKIPPED, message=STALE_NOTICE)
     head = hints.head_msg_id
     request.state.decision_error = None
+    request.state.decision_refusal_code = ""
     try:
         response = await chatroom_writes.post_message(
             request,
@@ -290,7 +320,7 @@ async def send_one(request: Request, item: BulkItem) -> BulkResult:
             href=href + (f"#{msg_id}" if msg_id else ""),
         )
     error = getattr(request.state, "decision_error", None)
-    if error == ph.ALREADY_CLAIMED_NOTICE:
+    if getattr(request.state, "decision_refusal_code", "") == ph.REFUSAL_ALREADY_CLAIMED:
         # 送信権を取れなかった (単体の送信か別の一括が先に取った)。この要求は投稿していない。
         return BulkResult(item=item, outcome=OUTCOME_SKIPPED, message=error)
     if await _claim_state(item, head) in dph.CLAIM_BLOCKING:
@@ -311,7 +341,8 @@ def _render(request: Request, context: dict[str, Any], *, status_code: int = 200
         "decision_bulk.html",
         {
             "active_page": "board", "page_path": PAGE_PATH, "max_items": MAX_ITEMS,
-            "rows": [], "error": "", "notices": [], "results": None, **context,
+            "rows": [], "error": "", "notices": [], "results": None, "unreadable": 0,
+            **context,
         },
         status_code=status_code,
         headers={"Cache-Control": _NO_STORE},
@@ -322,7 +353,13 @@ def _render(request: Request, context: dict[str, Any], *, status_code: int = 200
 async def bulk_page(request: Request) -> HTMLResponse:
     """前例どおりに送れる判断を、送る本文つきで並べる。何も書かない。"""
     page = await collect_rows(get_settings())
-    return _render(request, {"rows": page.rows, "error": page.error, "notices": page.notices})
+    return _render(
+        request,
+        {
+            "rows": page.rows, "error": page.error, "notices": page.notices,
+            "unreadable": page.unreadable,
+        },
+    )
 
 
 @router.post(PAGE_PATH, response_class=HTMLResponse)
@@ -356,6 +393,7 @@ __all__ = [
     "BulkItem",
     "BulkResult",
     "BulkRow",
+    "CardUnreadable",
     "collect_rows",
     "load_card_hints",
     "parse_items",

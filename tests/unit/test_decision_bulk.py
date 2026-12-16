@@ -1,17 +1,20 @@
 """まとめて承認 (T-precedent-hints-on-decision-cards D, web/decision_bulk.py).
 
-R6 の定型文のカードで確かめる (LLM も判例も要らない。一括は判例の提案と同じ
-``_adopted_proposal`` の経路を通る)。
+多くは R6 の定型文のカードで確かめる (LLM も判例も要らない)。判例の提案のカードは
+``test_bulk_precedent_card_end_to_end`` が、保存済みの照合結果から一覧・送信・記録まで通す。
 """
 
 from __future__ import annotations
 
 import asyncio
+import html
+import re
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from magickit.config import Settings
 from magickit.core import decision_precedent_hints as core
 from magickit.mcp.tools import chatroom as chatroom_tools
 from magickit.web import board, decisions
@@ -76,12 +79,16 @@ class _Chatroom:
     def __init__(self, threads: dict[str, list[dict[str, Any]]]):
         self.threads = threads
         self.fail: dict[str, Any] = {}
+        #: get_thread が読めない (エラーを返す) スレッド。
+        self.unreadable: set[str] = set()
         self.posted: list[tuple[str, str]] = []
 
     def adapter(self):
         a = AsyncMock()
 
         async def get_thread(*, project, thread_id, mode="full"):
+            if thread_id in self.unreadable:
+                return {"error_type": "ChatroomUnavailable", "error": "down"}
             return thread_result(self.threads[thread_id])
 
         async def post_message(**kw):
@@ -315,6 +322,10 @@ async def test_bulk_guard_refusal_is_refused_and_leaves_no_claim(isolated_materi
         {"pick": ["0", "1"], "p0": PROJECT, "t0": THREAD, "a0": "a b",
          "p1": PROJECT, "t1": THREAD, "a1": "c d"},  # 同じスレッドが 2 回
         {"pick": [str(i) for i in range(bulk.MAX_ITEMS + 1)]},
+        # 同じ名前の hidden が 2 回 (後ろの値を黙って使わない)
+        {"pick": ["0"], "p0": PROJECT, "t0": [THREAD, T2], "a0": "a b"},
+        {"pick": ["0"], "p0": PROJECT, "t0": THREAD, "a0": ["a b", "c d"]},
+        {"pick": ["0"], "p0": [PROJECT, PROJECT], "t0": THREAD, "a0": "a b"},
     ],
 )
 async def test_bulk_post_rejects_malformed_forms(isolated_material_store, claims, data):
@@ -332,3 +343,125 @@ def test_sent_text_appends_next_for_a_target():
         option_id=decisions._FREEFORM_ONLY_VALUE,
     )
     assert bulk.sent_text(p) == "判例どおり進めてください。\n\nNEXT: Bohr"
+
+
+@pytest.mark.asyncio
+async def test_bulk_page_reports_unreadable_cards(isolated_material_store, claims):
+    """読めなかったカードは数えて知らせ、「送れる判断はありません」とは言わない。"""
+    await _r6(isolated_material_store, THREAD)
+    await _r6(isolated_material_store, T2)
+    empty = "前例どおりに送れる判断はありません。"
+    # 全部読めない
+    chat = _Chatroom({THREAD: _msgs(), T2: _msgs()})
+    chat.unreadable = {THREAD, T2}
+    r = await _call(chat, "GET", cards=(THREAD, T2))
+    assert r.status_code == 200
+    assert empty not in r.text
+    assert bulk.LIST_UNREADABLE_NOTICE.format(count=2) in r.text
+    # 一部だけ読めない: 読めたものは出し、読めなかった数を知らせる
+    chat.unreadable = {T2}
+    r = await _call(chat, "GET", cards=(THREAD, T2))
+    assert f'data-bulk-row="{PROJECT}/{THREAD}"' in r.text
+    assert bulk.LIST_UNREADABLE_NOTICE.format(count=1) in r.text
+    # 判断材料の store が読めないのも「読めない」
+    chat.unreadable = set()
+    with patch.object(decisions, "_load_material", AsyncMock(return_value=(None, False))):
+        r = await _call(chat, "GET", cards=(THREAD,))
+    assert empty not in r.text
+    assert bulk.LIST_UNREADABLE_NOTICE.format(count=1) in r.text
+    # 読めて、送れるものが本当に無いときだけ空と言う
+    r = await _call(_Chatroom({"T-none": _msgs()}), "GET", cards=("T-none",))
+    assert empty in r.text and "読めませんでした" not in r.text
+    assert chat.posted == []
+
+
+@pytest.mark.asyncio
+async def test_bulk_sends_only_checked_rows(isolated_material_store, claims):
+    """ブラウザは全行の hidden を送る。チェックを付けた行だけが送られ、送信権を取る。"""
+    await _r6(isolated_material_store, THREAD)
+    await _r6(isolated_material_store, T2)
+    chat = _Chatroom({THREAD: _msgs(), T2: _msgs()})
+    a1 = await _adopted(chat, THREAD)
+    a2 = await _adopted(chat, T2)
+    hidden = {"p0": PROJECT, "t0": THREAD, "a0": a1, "p1": PROJECT, "t1": T2, "a1": a2}
+    # チェックなし: 何も送らない
+    r = await _call(chat, "POST", data=dict(hidden))
+    assert r.status_code == 400 and "何も送っていません" in r.text
+    assert chat.posted == [] and await claims.list_rows() == []
+    # 2 行目だけ
+    r = await _call(chat, "POST", data={**hidden, "pick": ["1"]})
+    assert f'data-bulk-result="sent" data-thread="{PROJECT}/{T2}"' in r.text
+    assert f'data-thread="{PROJECT}/{THREAD}"' not in r.text
+    assert chat.posted == [(T2, R6_BODY)]
+    rows = await claims.list_rows()
+    assert [(x["thread_id"], x["state"]) for x in rows] == [(T2, "sent")]
+
+
+class _Precedents:
+    def __init__(self, rows):
+        self.rows = rows
+
+    async def active_for_project(self, project):
+        return list(self.rows)
+
+
+def _prec(pid: str, kind: str) -> dict[str, Any]:
+    return {
+        "precedent_id": pid, "version": 1, "kind": kind, "narrows": None,
+        "principle": f"{pid} の原則：細かい実装の選択は担当が決める",
+        "applies_when": [f"{pid} 当たる条件"],
+        "does_not_apply_when": [f"{pid} 除外条件"],
+        "source_project": PROJECT, "source_thread_id": "T-x", "source_msg_id": "msg-1",
+        "status": "active", "projects": [PROJECT],
+    }
+
+
+@pytest.mark.asyncio
+async def test_bulk_precedent_card_end_to_end(isolated_material_store, claims, tmp_path, monkeypatch):
+    """保存済みの判例の照合 (宛先あり) を、一覧 → 送信 → 記録まで通す。一括は計算しない。"""
+    hint_store = core.DecisionPrecedentHintStore(db_path=str(tmp_path / "h.sqlite"))
+    monkeypatch.setattr(ph, "_hint_store", lambda settings: hint_store)
+    monkeypatch.setattr(ph, "_precedent_store", lambda settings: _Precedents([_prec("P-1", "no_ask")]))
+    monkeypatch.setattr(ph, "get_settings", lambda: Settings(decision_precedent_hint_enabled=True))
+    calls = {"n": 0}
+
+    async def fake_infer(material, precedents, *, settings):
+        calls["n"] += 1
+        return core.Verified(matches=(core.Match(
+            precedent_id="P-1", version=1, kind="no_ask", quote="P-1 当たる条件",
+            source_msg=f"{PROJECT}/T-x#msg-1"),))
+
+    monkeypatch.setattr(ph, "infer", fake_infer)
+    await isolated_material_store().put_material(
+        project=PROJECT, thread_id=THREAD, head_msg_id="msg-2", signature=None,
+        question="q?", options=None, recommendation=None, recommendation_reason=None,
+        unknowns=None, stop_reason="human",
+    )
+    msgs = [m("msg-1", "Bohr", "x\n\nNEXT: Einstein"), esc("msg-2", "Einstein")]
+    # 照合を 1 回計算して保存する (カード単体の画面が開かれたときに相当)
+    material = await decisions._get_material_store().get_material(project=PROJECT, thread_id=THREAD)
+    seeded = await ph.card_hints(
+        PROJECT, THREAD, material, msgs, {"last_msg_id": "msg-2"},
+        ["Bohr", "Heisenberg", "Einstein"], wait_seconds=5,
+    )
+    assert seeded.proposal is not None and seeded.proposal.target == "Einstein"
+    assert calls["n"] == 1
+    expected = core.draft_body("no_ask", seeded.decision.basis) + "\n\nNEXT: Einstein"
+
+    chat = _Chatroom({THREAD: msgs})
+    page = await _call(chat, "GET", cards=(THREAD,))
+    assert f'data-bulk-row="{PROJECT}/{THREAD}"' in page.text
+    assert "判例 P-1@1" in page.text and "P-1 当たる条件" in page.text
+    assert "宛先 Einstein" in page.text
+    assert f"<pre data-bulk-text>{expected}</pre>" in page.text
+    # 画面のフォームから値を取って送る
+    adopted = re.search(r'name="a0" value="([^"]+)"', page.text)
+    assert adopted is not None
+    r = await _call(chat, "POST", data=_form((0, THREAD, html.unescape(adopted.group(1)))))
+    assert 'data-bulk-result="sent"' in r.text, r.text
+    assert chat.posted == [(THREAD, expected)]
+    row = await claims.get(project=PROJECT, thread_id=THREAD, head_msg_id="msg-2")
+    assert row["state"] == "sent" and row["outcome"] == "as_suggested"
+    assert row["subject"] == "precedent:no_ask"
+    # 一覧も送信前の確かめ直しも、Lexora を呼ばない
+    assert calls["n"] == 1
