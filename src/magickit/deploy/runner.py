@@ -18,17 +18,11 @@ before anything that changes state:
    (:mod:`magickit.deploy.exclusive`) without waiting. It is held to the
    end -- diagnosis and the recording of a failure or a crash included
    -- so the service's own work cannot start on a half-deployed tree
-   while the runner is alive. Two cases release it before the result is
-   recorded, and both leave the same window: (a) the runner process dies
-   abruptly (``SIGKILL``, OOM, host loss) while holding it and before
-   the result is recorded -- the kernel releases the lock; (b) recording
-   a crash fails on both of the attempts made while it is held -- the
-   error propagates and the lock is released. Either way the request is
-   left ``running`` until the next deploy of the target reaps it as
-   ``interrupted``, and between those two moments the service's own work
-   can start on whatever tree the runner left. A runner that dies after
-   the result is recorded but before the lock is released leaves that
-   recorded result as it is; there is nothing ``running`` to reap
+   while the runner is alive. The guarantee does not outlive the runner
+   process: the cases that release the lock before the result is
+   recorded, the window they leave, and how the next deploy recovers
+   are stated once, in the ``exclusive_lock`` field comment of
+   :class:`magickit.deploy.registry.DeployTarget`
 2. pick the directory to work in -- the *standby* slot for a two-slot
    target (:mod:`magickit.deploy.releases`), the live tree otherwise
 3. pin it to the approved commit -- refuses on a dirty tree, an
