@@ -157,22 +157,25 @@ class DeployTarget:
     #: ``test_a_lock_held_by_the_service_refuses_the_deploy_before_the_pin``
     #: and the ``test_the_lock_is_held_*`` tests.
     #:
-    #: The guarantee lasts only as long as the runner process does, and
-    #: has two exceptions that leave the same window:
+    #: The guarantee lasts only as long as the runner process does. Two
+    #: cases release the lock *before the result is recorded*, and both
+    #: leave the same window:
     #:
     #: - the runner dies abruptly (``SIGKILL``, OOM, host loss) while
-    #:   holding the lock -- possibly after the switch -- so the kernel
-    #:   releases it and no result is recorded;
+    #:   holding the lock and before the result is recorded -- possibly
+    #:   after the switch -- so the kernel releases it;
     #: - recording a crash fails on both attempts the runner makes while
     #:   holding the lock, so the error propagates and the lock is
     #:   released (``test_a_crash_that_cannot_be_recorded_is_not_recorded_unlocked``).
     #:
-    #: In both, the request stays ``running`` and the service's own work
+    #: In both, the request is left ``running`` and the service's own work
     #: can start on whatever tree the runner left, before anything records
-    #: it; the next deploy of the target marks the request ``interrupted``
-    #: (``test_taking_the_lock_reaps_a_deploy_whose_runner_died``). A
-    #: target whose service cannot tolerate that window should not rely
-    #: on this lock alone.
+    #: it; the next deploy of the target marks a request left ``running``
+    #: as ``interrupted`` (``test_taking_the_lock_reaps_a_deploy_whose_runner_died``).
+    #: A runner that dies after the result is recorded but before the lock
+    #: is released leaves that recorded result as it is: nothing is
+    #: ``running``, so there is nothing to reap. A target whose service
+    #: cannot tolerate the window above should not rely on this lock alone.
     #:
     #: The file is the service's: the runner never creates or writes it.
     #: Setting this asserts an installation invariant the runner cannot
