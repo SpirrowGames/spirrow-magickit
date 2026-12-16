@@ -190,6 +190,21 @@ async def test_an_unknown_reason_is_shown_verbatim(temp_db_path, fake):
 
 
 @pytest.mark.asyncio
+async def test_a_precision_gate_episode_is_labelled_and_the_rest_still_read(temp_db_path, fake):
+    """spirrow-verimend msg-769 Obj-26-5: ``precision_gate`` gets a Japanese title,
+    and a response carrying it next to known reasons is not dropped all-or-nothing."""
+    assert board_verimend.reason_label("precision_gate") == "精度ゲートで停止（基準未満 / 判定不能）"
+    fake.open = [ep("precision_gate", 20), ep("run_status", 21)]
+    ctx = await _collect(temp_db_path)
+    assert board_verimend.UNREADABLE_NOTICE not in ctx["notices"]
+    titles = {c.key: c.title for c in _verimend_cards(ctx)}
+    assert titles == {
+        "verimend:precision_gate:20": "verimend: 精度ゲートで停止（基準未満 / 判定不能）",
+        "verimend:run_status:21": "verimend: run が失敗 / 一部失敗",
+    }
+
+
+@pytest.mark.asyncio
 async def test_the_lane_survives_while_the_episode_stays_open(temp_db_path, fake):
     """msg-502: inside an episode the fingerprint does not move, so the lane holds."""
     fake.open = [ep("run_status", 11)]
