@@ -262,18 +262,26 @@ class LedgerReader:
             else:
                 items = opened.get("items") if not _is_error(opened) else None
                 total = opened.get("total") if isinstance(opened, dict) else None
-                # Complete only on an int ``total`` the page covers: a
-                # missing or malformed total proves nothing (pinned by
-                # ``tests/unit/test_develop_prs.py::
-                # test_ledger_open_listing_without_trustworthy_total_fails``).
+                # Complete only when every entry is a dict and an int
+                # ``total`` equals the page length: a missing, malformed,
+                # negative or contradictory total, or a malformed entry,
+                # proves nothing (pinned by ``tests/unit/test_develop_prs.py::
+                # test_ledger_open_listing_without_trustworthy_total_fails``
+                # and ``::test_ledger_open_listing_inconsistent_fails``).
                 complete = (
                     isinstance(items, list)
+                    and all(isinstance(t, dict) for t in items)
                     and isinstance(total, int)
                     and not isinstance(total, bool)
-                    and total <= len(items)
+                    and total == len(items)
                 )
-                if complete and not _is_error(closed) and isinstance(closed.get("items"), list):
-                    got = ([t for t in items if isinstance(t, dict)], closed)
+                closed_items = closed.get("items") if not _is_error(closed) else None
+                if (
+                    complete
+                    and isinstance(closed_items, list)
+                    and all(isinstance(t, dict) for t in closed_items)
+                ):
+                    got = (list(items), closed)
             self._lists[project] = got
             return got
 
@@ -283,7 +291,7 @@ class LedgerReader:
         if listing is None:
             return Read.failed()
         opened, closed = listing
-        closed_items = [t for t in closed["items"] if isinstance(t, dict)]
+        closed_items = list(closed["items"])
         found = pr_watch.find_ledger_in_page(pr, opened) or pr_watch.find_ledger_in_page(
             pr, closed_items
         )

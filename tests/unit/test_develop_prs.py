@@ -219,6 +219,26 @@ async def test_ledger_open_listing_without_trustworthy_total_fails(total: Any) -
     assert await d.LedgerReader(a).messages(_ref()) == Read.failed()
 
 
+@pytest.mark.parametrize(
+    ("opened", "closed"),
+    [
+        ({"items": [], "total": -1}, {"items": [], "total": 0}),
+        ({"items": [None], "total": 1}, {"items": [], "total": 0}),
+        ({"items": [_LEDGER, "x"], "total": 2}, {"items": [], "total": 0}),
+        ({"items": [_LEDGER], "total": 0}, {"items": [], "total": 0}),
+        ({"items": [], "total": 0}, {"items": [None], "total": 1}),
+    ],
+    ids=["negative-total", "null-entry", "str-entry", "total-below-len", "closed-null-entry"],
+)
+async def test_ledger_open_listing_inconsistent_fails(
+    opened: dict[str, Any], closed: dict[str, Any]
+) -> None:
+    # An impossible count or a malformed entry cannot prove absence
+    # (PR #182 gate round 2): the read fails, never Read.of(None).
+    a = FakeAdapter(opened, closed)
+    assert await d.LedgerReader(a).messages(_ref()) == Read.failed()
+
+
 async def test_ledger_thread_read_failure_is_failed() -> None:
     a = FakeAdapter({"items": [_LEDGER], "total": 1}, {"items": []}, {"error_type": "NotFound"})
     assert await d.LedgerReader(a).messages(_ref()) == Read.failed()
