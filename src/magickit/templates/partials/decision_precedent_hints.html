@@ -1,0 +1,46 @@
+{#
+  判例のヒント (T-precedent-hints-on-decision-cards 設計 v3 C / v4 C / v5 Obj-4-4).
+  context: ``ph_`` = web/decision_precedent_hints.CardHints.
+  - 提案 (判例の根拠 or 仕組みの停止の定型文) があり, 送信権が無ければボタンを 2 つ出す.
+  - 送信権が pending / unknown なら, ボタンを出さずに v5 の文面を出す.
+  - 参考の判例は表示だけ (ボタンを出さない).
+  ラジオを選択済みにはしない (常に「自由記述のみ」, 設計 v3 Obj-2-2).
+#}
+<div class="decision-precedent-hints" data-precedent-hints>
+  {% if ph_.blocked %}
+    <p class="decision-precedent-notice">{{ ph_.notice() }}</p>
+  {% endif %}
+  {% if ph_.proposal %}
+    {% if ph_.template %}
+      <div class="decision-precedent-head"><strong>定型の下書き</strong>（仕組みの停止: {{ ph_.template.route }}）</div>
+    {% else %}
+      {% for mt in ph_.decision.basis %}
+        <div class="decision-precedent-basis">
+          <strong>判例 {{ mt.precedent_id }}@{{ mt.version }}</strong>：
+          {%- if mt.kind == "no_ask" %}担当の裁量で決めてよい種類{% elif mt.kind == "no_human_task" %}人手の作業は要らない{% else %}{{ mt.kind }}{% endif %}
+          {%- if mt.source_msg %}（元の裁定 {{ mt.source_msg }}）{% endif %}
+          <blockquote class="pre-wrap">{{ mt.quote }}</blockquote>
+        </div>
+      {% endfor %}
+    {% endif %}
+    <div class="decision-precedent-draft">
+      <div>下書き（自由記述のみ・宛先 {{ ph_.proposal.target or "なし" }}）</div>
+      <pre class="pre-wrap">{{ ph_.proposal.body }}</pre>
+    </div>
+    {% if ph_.buttons %}
+      <button type="submit" form="precedent-send-form" class="decision-precedent-send">前例どおり送る</button>
+      <a class="decision-precedent-draft-button" data-precedent-draft
+         href="/dashboard/decisions/{{ project|urlencode }}/{{ thread_id|urlencode }}?adopt={{ ph_.proposal.proposal_id|urlencode }}">提案を下書きに使う</a>
+    {% endif %}
+  {% endif %}
+  {% if ph_.decision.reference %}
+    <div class="decision-precedent-reference">
+      <div>参考の判例（提案の根拠にはしていない）</div>
+      <ul>
+        {% for mt in ph_.decision.reference %}
+          <li>{{ mt.precedent_id }}@{{ mt.version }}（{{ mt.kind }}）{% if mt.source_msg %} — {{ mt.source_msg }}{% endif %}：<span class="pre-wrap">{{ mt.quote }}</span></li>
+        {% endfor %}
+      </ul>
+    </div>
+  {% endif %}
+</div>

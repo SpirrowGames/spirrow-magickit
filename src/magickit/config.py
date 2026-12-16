@@ -8,6 +8,8 @@ import yaml
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from magickit.core.tierc_rules_source import DEFAULT_PATH as TIERC_DEFAULT_PATH
+
 
 class ServiceConfig(BaseSettings):
     """Configuration for an external service."""
@@ -87,7 +89,7 @@ class Settings(BaseSettings):
     # core/tierc_rules_source.py.
     tierc_docs_dir: str = Field(default="")
     tierc_docs_ref: str = Field(default="origin/main")
-    tierc_docs_path: str = Field(default="spirrow-mindwire/spec/tierc_rules.toml")
+    tierc_docs_path: str = Field(default=TIERC_DEFAULT_PATH)
 
     # Database
     db_path: str = Field(default="data/magickit.db")
@@ -229,6 +231,13 @@ class Settings(BaseSettings):
     # 推定がまだ無い材料を画面で開いたとき、推定を待つ上限。超えたら推定は裏で
     # 続け、今回は下の fallback で描く (次に開いたときには入っている)。
     decision_next_hint_wait_seconds: float = Field(default=6.0, ge=0)
+    # 判例のヒント (web/decision_precedent_hints.py、T-precedent-hints-on-
+    # decision-cards)。Lexora light で判例を照合する。**既定は false**: 設計
+    # v2〜v4 の「light の評価」に通った PR で true にする。定型文 (R6 /
+    # absent_next) は LLM を使わないので、この設定に関係なく出る。
+    decision_precedent_hint_enabled: bool = Field(default=False)
+    decision_precedent_hint_timeout_seconds: float = Field(default=30.0, gt=0)
+    decision_precedent_hint_wait_seconds: float = Field(default=6.0, ge=0)
     # 推定の候補と、モデルに渡す役割の説明。**Prismind の persona_description は
     # 使えない** (Heisenberg は "Heisenberg persona" としか書いていない)。
     # Fermi と human を入れないのは、`NEXT: Fermi` / `NEXT: human` はループを
@@ -373,6 +382,10 @@ class Settings(BaseSettings):
     # notice も出ない)。既定を空にしているのは、``Settings()`` を直に作る
     # テストや開発機が、無いサービスを毎回叩いて「読めない」notice を出さない
     # ため。本番は ``config/magickit_config.yaml`` の ``board.verimend_url`` で入れる。
+    # 同じ値を ``service_health`` の verimend 項目 (``GET /health``) と
+    # ``get_reconciliation_status`` (``GET /runs/latest``) も使う
+    # (``magickit.mcp.tools.verimend``)。空なら health は ``disabled``、
+    # status は ``not_configured``。名前の ``board_`` は設定互換のため残す。
     board_verimend_url: str = Field(default="")
     board_verimend_timeout: float = Field(default=5.0, gt=0)
 
@@ -858,6 +871,9 @@ class Settings(BaseSettings):
                 ("next_hint_enabled", "decision_next_hint_enabled"),
                 ("next_hint_timeout_seconds", "decision_next_hint_timeout_seconds"),
                 ("next_hint_wait_seconds", "decision_next_hint_wait_seconds"),
+                ("precedent_hint_enabled", "decision_precedent_hint_enabled"),
+                ("precedent_hint_timeout_seconds", "decision_precedent_hint_timeout_seconds"),
+                ("precedent_hint_wait_seconds", "decision_precedent_hint_wait_seconds"),
             ):
                 if yaml_key in decisions_cfg:
                     flat_config[field] = decisions_cfg.get(yaml_key)

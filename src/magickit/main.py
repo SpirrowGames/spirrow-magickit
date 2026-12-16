@@ -55,6 +55,7 @@ from magickit.web import (
     stops_view_router,
 )
 from magickit.web import router as chatroom_ui_router
+from magickit.web.decision_bulk import router as decision_bulk_router
 from magickit.web.label_stats import router as label_stats_router
 from magickit.web.tierc_rules import router as tierc_rules_router
 from magickit.web.precedents_view import router as precedents_view_router
@@ -352,6 +353,9 @@ def create_app() -> FastAPI:
     # セグメントで param を持たない ∴ 判断ページ (2) とも板とも衝突しない)。
     # T-human-work-labels-and-discretion-precedents A2。
     app.include_router(label_stats_router)
+    # まとめて承認 (`/dashboard/decisions/bulk`、1 セグメントで param を持たない
+    # ∴ 判断ページ (2) とも板とも衝突しない)。T-precedent-hints-on-decision-cards D。
+    app.include_router(decision_bulk_router)
     # 六ヶ条の配布口 (`GET /api/tierc-rules`、T-tierc-rules-served-by-magickit
     # rev.2 §2)。認証必須、PUBLIC_PATHS には入れない。
     app.include_router(tierc_rules_router)
