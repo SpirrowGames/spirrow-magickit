@@ -341,6 +341,7 @@ async def test_service_health_carries_ledger_proof_outside_the_ratio(
         patch.object(health_tools, "_check_prismind", healthy),
         patch.object(health_tools, "_check_lexora", healthy),
         patch.object(health_tools, "_check_conclair", healthy),
+        patch.object(health_tools, "_check_verimend", healthy),
     ):
         result = await registered["service_health"]()
 
