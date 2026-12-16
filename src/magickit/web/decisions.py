@@ -1240,6 +1240,7 @@ async def _render_decision_page(
     thread_id: str,
     submitted: dict[str, Any] | None = None,
     post_error_message: str | None = None,
+    adopt_proposal_id: str = "",
 ) -> Response:
     """R-9 (msg-186 §2): single source of truth for the decision page render.
 
@@ -1406,6 +1407,7 @@ async def _render_decision_page(
         submitted_next_participant_value=submitted_next_participant_value,
         submitted_label=submitted_label,
         submitted_ack_target=submitted_ack_target,
+        adopt_proposal_id=adopt_proposal_id,
     )
 
 
@@ -1521,6 +1523,7 @@ async def build_judgement_context(
     submitted_next_participant_value: str = "",
     submitted_label: Any = None,
     submitted_ack_target: str = "",
+    adopt_proposal_id: str = "",
 ) -> dict[str, Any]:
     """``mode="judgement"`` の描画 context を組む。
 
@@ -1661,6 +1664,31 @@ async def build_judgement_context(
             fallback=next_fallback,
         )
 
+    # 「提案を下書きに使う」(T-precedent-hints-on-decision-cards 設計 v4 C)。
+    # GET ``?adopt=<proposal_id>`` で来たとき、今の提案と同じ id なら、
+    # 自由記述のみ・下書き・宛先をフォームに入れ、hidden ``_adopted_proposal``
+    # を有効にして描く。入れるのはこの分岐だけ (JS は使わない)。id が合わない・
+    # 提案が無い・送信権がある → 入れずに無効の文を出す。
+    # Pinned by tests/unit/test_precedent_hints_web.py::test_draft_adoption_prefills_form.
+    adopted_value = ""
+    if adopt_proposal_id and not is_post_rerender:
+        from magickit.web import decision_precedent_hints as _dph_web
+
+        ph_proposal = precedent_hints.proposal if precedent_hints is not None else None
+        if (
+            precedent_hints is not None
+            and precedent_hints.buttons
+            and ph_proposal is not None
+            and ph_proposal.proposal_id == adopt_proposal_id
+        ):
+            checked_choice_value = ph_proposal.option_id
+            content_value = ph_proposal.option_id
+            freeform_value = ph_proposal.body
+            selected_target = ph_proposal.target
+            adopted_value = ph_proposal.adopted_value
+        else:
+            post_error_message = _dph_web.ADOPT_STALE_NOTICE
+
     spawn_ctx = spawnability_context(
         material, participant_choices, selected_target, submitted_ack_target,
         body=_compose_decision_body(
@@ -1687,7 +1715,8 @@ async def build_judgement_context(
         "next_hints": next_hints,
         "next_fallback": next_fallback,
         # 入力を保ったまま再描画したときは、select も人の入力として扱う。
-        "next_touched": is_post_rerender,
+        "next_touched": is_post_rerender or bool(adopted_value),
+        "adopted_value": adopted_value,
         "next_reselect": next_reselect,
         "error_message": post_error_message,
         "material_state": material_state,
@@ -1731,6 +1760,7 @@ async def _render_judgement_view(
     submitted_next_participant_value: str,
     submitted_label: Any = None,
     submitted_ack_target: str = "",
+    adopt_proposal_id: str = "",
 ) -> Response:
     """Render the ``mode="judgement"`` branch for both GET and POST re-render.
 
@@ -1750,6 +1780,7 @@ async def _render_judgement_view(
         submitted_next_participant_value=submitted_next_participant_value,
         submitted_label=submitted_label,
         submitted_ack_target=submitted_ack_target,
+        adopt_proposal_id=adopt_proposal_id,
     )
     return templates.TemplateResponse(
         request,
@@ -1977,7 +2008,7 @@ async def _render_decision_error_page(
 
 @router.get("/dashboard/decisions/{project}/{thread_id}", response_class=HTMLResponse)
 async def decision_page(
-    request: Request, project: str, thread_id: str
+    request: Request, project: str, thread_id: str, adopt: str = ""
 ) -> Response:
     """D-26' の 4 分岐で判断ページを返す (spec §1)。
 
@@ -2002,6 +2033,7 @@ async def decision_page(
         thread_id=thread_id,
         submitted=None,
         post_error_message=None,
+        adopt_proposal_id=adopt,
     )
 
 

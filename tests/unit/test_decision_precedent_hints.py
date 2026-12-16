@@ -167,6 +167,59 @@ def test_verify_ask_broken_suppresses(ask_el) -> None:
     assert [m.ref() for m in d.reference] == ["P-1@1"]
 
 
+def _drop(el: dict, field: str) -> dict:
+    return {k: v for k, v in el.items() if k != field}
+
+
+@pytest.mark.parametrize(
+    "ask_el",
+    [
+        # PR #179 gate round 1 の例: 版が文字列、excluded_by が欠ける
+        {"precedent_id": "P-2", "version": "1", "applies": False, "quote": ""},
+        _drop(_el("P-2", applies=False), "excluded_by"),
+        _drop(_el("P-2", applies=False), "quote"),
+        _drop(_el("P-2", applies=False), "applies"),
+        _el("P-2", version=True, applies=False),  # bool は int ではない
+        {**_el("P-2", applies=False), "version": 1.0},
+        {**_el("P-2", applies=False), "precedent_id": 2},
+    ],
+)
+def test_verify_ask_with_string_version_or_missing_field_is_broken(ask_el) -> None:
+    ps = [_p("P-1", "no_ask"), _p("P-2", "ask")]
+    v = h.verify_response({"results": [_el("P-1"), ask_el]}, ps)
+    assert v.ask_broken is True
+    assert not h.decide(v, h.GATE_MATCH_DECISION).proposes
+
+
+def test_verify_ask_with_extra_field_is_broken() -> None:
+    """欄が 5 つちょうどでない (余分がある) ``ask`` は形の崩れ (PR #179 gate round 2)。"""
+    ps = [_p("P-1", "no_ask"), _p("P-2", "ask")]
+    extra = {**_el("P-2", applies=False), "unexpected": True}
+    v = h.verify_response({"results": [_el("P-1"), extra]}, ps)
+    assert v.ask_broken is True
+    assert not h.decide(v, h.GATE_MATCH_DECISION).proposes
+    # ask 以外なら、その要素だけを捨てる
+    v2 = h.verify_response({"results": [{**_el("P-1"), "unexpected": 1}]}, [_p("P-1", "no_ask")])
+    assert v2.matches == () and not v2.ask_broken
+
+
+def test_verify_contradictory_applies_with_exclusion_is_malformed() -> None:
+    """``applies=true`` と除外条件の添字が並ぶ要素は形の崩れ (引用を見る前に)。"""
+    ps = [_p("P-1", "no_ask"), _p("P-2", "ask")]
+    bad_ask = _el("P-2", applies=True, excluded_by=0, quote="作った引用")
+    v = h.verify_response({"results": [_el("P-1"), bad_ask]}, ps)
+    assert v.ask_broken is True
+    assert not h.decide(v, h.GATE_MATCH_DECISION).proposes
+    # ask 以外では、その要素だけを捨てる
+    v = h.verify_response(
+        {"results": [_el("P-1", applies=True, excluded_by=0)]}, [_p("P-1", "no_ask")]
+    )
+    assert v.matches == () and not v.ask_broken
+    # applies=false と除外条件の添字は矛盾しない
+    v = h.verify_response({"results": [_el("P-1"), _el("P-2", applies=False, excluded_by=0)]}, ps)
+    assert not v.ask_broken and h.decide(v, h.GATE_MATCH_DECISION).proposes
+
+
 def test_verify_ask_not_applying_is_fine() -> None:
     ps = [_p("P-1", "no_ask"), _p("P-2", "ask")]
     v = h.verify_response({"results": [_el("P-1"), _el("P-2", applies=False)]}, ps)
@@ -182,9 +235,22 @@ def test_verify_non_ask_missing_only_drops_that_element() -> None:
 
 def test_verify_garbage_payload() -> None:
     ps = [_p("P-1", "no_ask")]
-    assert h.verify_response("nope", ps).matches == ()
-    assert h.verify_response({"results": "x"}, ps).matches == ()
-    assert h.verify_response({"results": "x"}, [_p("P-2", "ask")]).ask_broken
+    # 外側の形が崩れた応答は「当たらない」ではなく照合の失敗 (置かない)
+    for payload in (
+        "nope", None, {"results": "x"}, {}, [], [{"results": []}],
+        {"results": [], "error": "inference incomplete"},
+    ):
+        v = h.verify_response(payload, ps)
+        assert v.matches == () and v.error == h.MALFORMED_RESPONSE
+    v = h.verify_response({"results": "x"}, [_p("P-2", "ask")])
+    assert v.error == h.MALFORMED_RESPONSE
+    assert not h.decide(v, h.GATE_MATCH_DECISION).proposes
+    # 当たる要素が正しくても、外側に余分な欄があれば応答ごと失敗 (Obj-3-2)
+    assert [m.ref() for m in h.verify_response({"results": [_el("P-1")]}, ps).matches] == ["P-1@1"]
+    v = h.verify_response({"results": [_el("P-1")], "error": "x"}, ps)
+    assert v.matches == () and v.error == h.MALFORMED_RESPONSE
+    # results が空の配列は正しい形 (どれも当たらない)
+    assert h.verify_response({"results": []}, ps).error is None
 
 
 # --- decide ----------------------------------------------------------------------

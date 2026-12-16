@@ -104,7 +104,7 @@
 {# 判例のヒントの「前例どおり送る」(T-precedent-hints-on-decision-cards 設計 v4 C).
    提案の計画そのものを送る別の form. ボタンは下の判断 form の中にあり,
    ``form=`` 属性でこの form を送る (form は入れ子にできない).
-   ``_adopted_proposal`` を入れるのは, この form と「提案を下書きに使う」だけ. #}
+   ``_adopted_proposal`` を入れるのは, この form と「提案を下書きに使う」(サーバ描画) だけ. #}
 {% set ph_ = precedent_hints %}
 {% if ph_ and ph_.buttons %}
 <form method="post" id="precedent-send-form"
@@ -142,9 +142,10 @@
      受け付ける値は chatroom_writes._safe_return_to が決める. 右ペインでは
      inbox.js が送信の直前に今のタブ・絞り込みへ書き換える. #}
   <input type="hidden" name="_return_to" value="{{ return_to }}">
-  {# 「提案を下書きに使う」を押したときだけ decision.js が有効にして値を入れる.
+  {# 「提案を下書きに使う」(GET ?adopt=) で描いたときだけ, サーバが値を入れて有効にする.
      disabled の間は送られない (= 通常の手動の送信). #}
-  <input type="hidden" name="_adopted_proposal" value="" disabled data-adopted-proposal>
+  <input type="hidden" name="_adopted_proposal" value="{{ adopted_value or '' }}"
+         {% if not adopted_value %}disabled{% endif %} data-adopted-proposal>
 
   {# J-fresh の choice_options + I-12 sentinel radio.
      全て `name="content"` の radio group で, 単一 submit で送る.
