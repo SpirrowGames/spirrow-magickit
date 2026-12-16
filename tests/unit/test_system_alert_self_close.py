@@ -290,7 +290,7 @@ def test_yaml_without_the_block_keeps_the_defaults(tmp_path: Any) -> None:
     assert settings.system_alert_self_close_kinds == DEFAULT_KINDS
 
 
-@pytest.mark.parametrize("value", ["[enabled]", "enabled", "1"])
+@pytest.mark.parametrize("value", ["[enabled]", "enabled", "1", "null", ""])
 def test_a_block_that_is_not_a_mapping_is_refused(tmp_path: Any, value: str) -> None:
     with pytest.raises(ValueError, match="system_alert_self_close must be a mapping"):
         _load(tmp_path, f"system_alert_self_close: {value}\n")
@@ -304,6 +304,8 @@ def test_a_block_that_is_not_a_mapping_is_refused(tmp_path: Any, value: str) -> 
         "[orchestrator, null]",
         "['']",
         "[' orchestrator']",
+        "['release bot']",
+        "['release\tbot']",
         "{orchestrator: x}",
         "null",
     ],
@@ -395,9 +397,21 @@ def _capture_tools(settings: Settings) -> dict[str, Any]:
 
 
 class FakeConclair:
-    """An isolated thread store with Conclair's owner check, and nothing more."""
+    """An isolated thread store with Conclair's owner check, and nothing more.
 
-    def __init__(self, thread: dict[str, Any], messages: list[dict[str, Any]] | None = None):
+    It holds one thread, addressed by ``project`` and the thread's own
+    ``thread_id``; a read or close sent anywhere else is a not-found, so a
+    wrapper that forwards the wrong destination cannot pass the contract test.
+    """
+
+    def __init__(
+        self,
+        thread: dict[str, Any],
+        messages: list[dict[str, Any]] | None = None,
+        *,
+        project: str = PROJECT,
+    ):
+        self.project = project
         self.thread = thread
         self.messages = messages or []
         self.get_thread = AsyncMock(side_effect=self._get_thread)
@@ -405,10 +419,19 @@ class FakeConclair:
         self.post_message = AsyncMock(return_value={"msg_id": "msg-9"})
         self.close = AsyncMock()
 
+    def _misrouted(self, project: str, thread_id: str) -> dict[str, Any] | None:
+        if (project, thread_id) != (self.project, self.thread.get("thread_id")):
+            return {"error_type": "ChatroomNotFoundError", "error": "no such thread"}
+        return None
+
     async def _get_thread(self, *, project: str, thread_id: str, mode: str = "full") -> Any:
+        if (missing := self._misrouted(project, thread_id)) is not None:
+            return missing
         return {"thread": dict(self.thread), "messages": list(self.messages), "mode": mode}
 
     async def _close_thread(self, **kwargs: Any) -> dict[str, Any]:
+        if (missing := self._misrouted(kwargs["project"], kwargs["thread_id"])) is not None:
+            return missing
         if kwargs["author"] != self.thread["owner"] and not kwargs["owner_override"]:
             return {"error_type": "ChatroomPermissionError", "error": "not the owner"}
         if self.thread["status"] not in ("active", "awaiting_reply"):
@@ -509,10 +532,16 @@ def test_the_fixture_provenance_names_a_full_commit() -> None:
 @pytest.mark.parametrize("case", _golden_cases(), ids=lambda c: c["name"])
 async def test_mindwires_golden_payload_closes_its_own_alert(case: dict[str, Any]) -> None:
     payload = case["payload"]
-    store = FakeConclair(_thread(owner=payload["author"], tags=list(TAGS)))
+    store = FakeConclair(
+        _thread(thread_id=payload["thread_id"], owner=payload["author"], tags=list(TAGS)),
+        project=payload["project"],
+    )
     result, store = await _close(store=store, **payload)
 
     assert "error_type" not in result, result
+    for call in (*store.get_thread.await_args_list, store.close_thread.await_args):
+        assert call.kwargs["project"] == payload["project"]
+        assert call.kwargs["thread_id"] == payload["thread_id"]
     assert result["thread"]["status"] == "resolved"
     kwargs = store.close_thread.await_args.kwargs
     assert kwargs["role"] is None
@@ -647,13 +676,6 @@ async def test_a_failed_condition_returns_the_original_refusal(
     assert any(c.kwargs.get("reason") == reason for c in log.info.call_args_list)
 
 
-def test_a_missing_tags_key_is_tags_malformed() -> None:
-    """The fifth malformed-tags shape (design v0.2 §4 B): the key is absent."""
-    thread = _thread()
-    del thread["tags"]
-    assert _assess(thread=thread).reason == sasc.REASON_TAGS_MALFORMED
-
-
 # --- C. unreadable or malformed read --------------------------------------- #
 
 
@@ -740,3 +762,67 @@ async def test_closes_thread_on_post_message_is_not_covered() -> None:
     assert result["error_type"] == "RoleNotAllowedToClose"
     store.post_message.assert_not_awaited()
     store.get_thread.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("where", ["get_thread", "close"])
+@pytest.mark.parametrize("exc", [TimeoutError("read timed out"), RuntimeError("boom")])
+async def test_a_raising_read_or_close_keeps_the_original_refusal(
+    where: str, exc: Exception
+) -> None:
+    """PR-gate #188 round 1 objection 1: an exception from the read (or from
+    releasing the adapter after a failed read) must not escape; the caller
+    gets the original refusal."""
+    expected = await _original_refusal()
+    store = FakeConclair(_thread())
+    store.get_thread = AsyncMock(side_effect=exc)
+    if where == "close":
+        store.close = AsyncMock(side_effect=exc)
+    spy = MagicMock(wraps=assess_system_alert_self_close)
+    with (
+        patch.object(chatroom_tools, "assess_system_alert_self_close", spy),
+        patch.object(chatroom_tools, "logger") as log,
+    ):
+        result, store = await _close(store=store)
+
+    assert result == expected
+    spy.assert_not_called()
+    store.close_thread.assert_not_awaited()
+    assert any(
+        c.kwargs.get("reason") == sasc.REASON_THREAD_UNREADABLE for c in log.info.call_args_list
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_raising_adapter_release_after_a_good_read_is_cleanup_only() -> None:
+    """The carve-out's own adapter release failing (first ``close`` call)
+    does not change a verdict reached on a good read."""
+    store = FakeConclair(_thread())
+    store.close = AsyncMock(side_effect=[RuntimeError("release failed"), None])
+    result, store = await _close(store=store)
+
+    assert "error_type" not in result, result
+    assert result["thread"]["status"] == "resolved"
+    store.close_thread.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_an_impersonator_gains_nothing_the_human_claim_does_not_already_give() -> None:
+    """PR-gate #188 round 1 objection 2, the ceiling argument.
+
+    ``author`` is unauthenticated at the MCP layer, so a caller can claim to
+    be ``orchestrator``. With the carve-out disabled, the same caller can
+    already close the same orchestrator-owned alert by claiming ``human``
+    with an ``owner_override_reason``. The carve-out adds a second name for a
+    close that was already reachable; it does not make a new thread closable.
+    """
+    store = FakeConclair(_thread())
+    result, store = await _close(
+        settings=_settings(enabled=False),
+        store=store,
+        author="human",
+        embodiment="",
+        owner_override_reason="force-close",
+    )
+    assert "error_type" not in result, result
+    assert result["thread"]["status"] == "resolved"

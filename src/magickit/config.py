@@ -209,11 +209,14 @@ class Settings(BaseSettings):
                 f"not {type(value).__name__}."
             )
         for name in value:
-            if type(name) is not str or not name or name != name.strip():
+            # Any whitespace, not only surrounding: the trailer's author is a
+            # non-whitespace token, so a spaced name could never match it
+            # (PR-gate #188 round 1 objection 4).
+            if type(name) is not str or not name or any(c.isspace() for c in name):
                 raise ValueError(
                     f"system_alert_self_close.closers entry {name!r} is not a "
-                    "non-blank name without surrounding whitespace; it would "
-                    "never match an author."
+                    "non-empty name without whitespace; the trailer could never "
+                    "carry it, so it would never match an author."
                 )
         return value
 
@@ -869,7 +872,11 @@ class Settings(BaseSettings):
         # present key with a bad value is a load error, never a silent fallback
         # to the default. Values are passed as they are, so a scalar reaches
         # the validators and is refused there rather than split into characters.
-        if (self_close := yaml_config.get("system_alert_self_close")) is not None:
+        # Presence is tested on the key, not on the value: a present
+        # ``system_alert_self_close: null`` (or an empty block) is a bad value
+        # and is refused, not read as absent (PR-gate #188 round 1 obj. 3).
+        if "system_alert_self_close" in yaml_config:
+            self_close = yaml_config.get("system_alert_self_close")
             if not isinstance(self_close, dict):
                 raise ValueError(
                     "system_alert_self_close must be a mapping with enabled / "

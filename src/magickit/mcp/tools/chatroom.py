@@ -2123,10 +2123,18 @@ async def _system_alert_self_close_admits(
     tests/unit/test_system_alert_self_close.py::test_outside_its_preconditions_the_original_refusal_is_returned_unread
     and ``::test_lookup_outage_and_role_claim_refusals_are_not_evaluated``.
 
-    A failed read, or a read that does not carry a thread mapping, is
-    ``thread_unreadable``: the predicate is not called and False is returned.
-    Pinned by
-    tests/unit/test_system_alert_self_close.py::test_an_unreadable_thread_keeps_the_original_refusal.
+    A failed read (an error envelope or a raised exception), or a read that
+    does not carry a thread mapping, is ``thread_unreadable``: the predicate
+    is not called and False is returned. Pinned by
+    tests/unit/test_system_alert_self_close.py::test_an_unreadable_thread_keeps_the_original_refusal
+    and ``::test_a_raising_read_or_close_keeps_the_original_refusal``.
+
+    What this does not add (PR-gate #188 round 1 objection 2): ``author`` is
+    not authenticated here, so a caller can claim to be a configured closer.
+    That does not raise the ceiling on who can close such a thread: the same
+    caller can already claim the identity ``human`` and force-close it with
+    an ``owner_override_reason`` (ADR-2026-06-04-19 D-5 path above). Pinned
+    by ``::test_an_impersonator_gains_nothing_the_human_claim_does_not_already_give``.
     """
     if gate_error.get("error_type") != "RoleNotAllowedToClose":
         return False
@@ -2137,20 +2145,40 @@ async def _system_alert_self_close_admits(
     if _settings is None or _settings.system_alert_self_close_enabled is not True:
         return False
 
+    # Fail-closed on every way the read can go wrong, a raised exception
+    # included: the caller must get the original refusal, never a traceback
+    # (PR-gate #188 round 1 objection 1). A failure to release the adapter is
+    # cleanup only and does not change the verdict.
+    view: Any = None
+    read_error: str | None = None
     adapter = _adapter()
     try:
         view = await adapter.get_thread(project=project, thread_id=thread_id, mode="full")
+    except Exception as exc:  # noqa: BLE001 -- any read failure is "unreadable"
+        read_error = type(exc).__name__
     finally:
-        await adapter.close()
+        try:
+            await adapter.close()
+        except Exception as exc:  # noqa: BLE001 -- cleanup must not leak
+            logger.warning(
+                "system-alert self-close: adapter close failed",
+                error=type(exc).__name__,
+                project=project,
+                thread_id=thread_id,
+            )
     thread = view.get("thread") if isinstance(view, dict) and "error_type" not in view else None
-    if not isinstance(thread, dict):
+    if read_error is not None or not isinstance(thread, dict):
         logger.info(
             "system-alert self-close not applied",
             reason=REASON_SYSTEM_ALERT_THREAD_UNREADABLE,
             project=project,
             thread_id=thread_id,
             author=author,
-            upstream_error_type=view.get("error_type") if isinstance(view, dict) else None,
+            upstream_error_type=(
+                read_error
+                if read_error is not None
+                else view.get("error_type") if isinstance(view, dict) else None
+            ),
         )
         return False
 

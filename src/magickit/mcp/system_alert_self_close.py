@@ -72,7 +72,9 @@ SYSTEM_ALERT_TAG = "system-alert"
 TRAILER_MARKER = "[system-alert-self-close]"
 
 _TRAILER_RE = re.compile(
-    r"^\[system-alert-self-close\] author=(\S+) kind=(\S+) verdict=(\S+) "
+    "^"
+    + re.escape(TRAILER_MARKER)
+    + r" author=(\S+) kind=(\S+) verdict=(\S+) "
     r"ref=(\S+) sha=([0-9a-f]{40})$"
 )
 
