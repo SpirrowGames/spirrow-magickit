@@ -417,6 +417,13 @@ class Settings(BaseSettings):
     # queue this page is belongs to the deployment, not to the code.
     prs_release_heads: list[str] = Field(default_factory=lambda: ["develop"])
     prs_merge_assignees: list[str] = Field(default_factory=list)
+    # Who owns an open PR into an unprotected base (web/develop_prs.py).
+    # `prs_ownership_command` is the argv of mindwire's `pr-ownership`
+    # (no shell; `--pr` / `--projects` are appended), `prs_ownership_projects`
+    # the chatroom projects it searches. Either empty -> every such PR reads
+    # as 読み取り失敗 (fail-closed), never as "nobody owns it".
+    prs_ownership_command: list[str] = Field(default_factory=list)
+    prs_ownership_projects: list[str] = Field(default_factory=list)
 
     # knowledge_add / knowledge_delete (mcp/tools/knowledge.py) may touch
     # only these Prismind categories. The rest are records that Magickit's
@@ -933,6 +940,8 @@ class Settings(BaseSettings):
                 ("exclude_repos", "prs_exclude_repos"),
                 ("release_heads", "prs_release_heads"),
                 ("merge_assignees", "prs_merge_assignees"),
+                ("ownership_command", "prs_ownership_command"),
+                ("ownership_projects", "prs_ownership_projects"),
             ):
                 if yaml_key in prs:
                     raw = prs.get(yaml_key)
