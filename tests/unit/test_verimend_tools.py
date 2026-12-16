@@ -134,17 +134,47 @@ async def test_reported_url_drops_userinfo_query_and_fragment(
     for out in (health, run):
         dumped = json.dumps(out)
         assert "pw" not in dumped and "user" not in dumped and "token" not in dumped
-    # both requests were made, to the configured host and port, and the configured
-    # userinfo still reaches verimend as Basic auth: only the reported URL is
-    # sanitized. (Request paths are pinned by test_health_200_is_healthy and
-    # test_status_returns_the_body_unchanged_with_unknown_fields.)
+    # both requests were made, to the configured host and port: only the reported
+    # URL is sanitized. (Paths, query and the Basic auth value are pinned by
+    # test_requests_go_to_endpoint_path_and_keep_query_and_auth.)
     configured_parts = httpx.URL(configured)
     assert len(fake.requests) == 2
     for r in fake.requests:
         assert r.url.host == configured_parts.host
         assert r.url.port == configured_parts.port
-    if configured_parts.userinfo:
-        assert all("authorization" in r.headers for r in fake.requests)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("configured", "prefix", "query", "auth"),
+    [
+        ("https://verimend.test/api?token=abc", "/api", b"token=abc", None),
+        ("https://verimend.test/api/?token=a/b#frag", "/api", b"token=a/b", None),
+        ("https://verimend.test?token=abc", "", b"token=abc", None),
+        ("http://user:pw@verimend.test:8118/base/?t=1", "/base", b"t=1", ("user", "pw")),
+        ("http://verimend.test:8118", "", b"", None),
+    ],
+    ids=["path_query", "trailing_slash_query_fragment", "query_only", "userinfo", "bare"],
+)
+async def test_requests_go_to_endpoint_path_and_keep_query_and_auth(
+    fake: FakeVerimend,
+    configured: str,
+    prefix: str,
+    query: bytes,
+    auth: tuple[str, str] | None,
+) -> None:
+    """The endpoint goes on the path, not into the query (PR #184 gate round 3 Obj-1)."""
+    await health_tools._check_verimend(_settings(board_verimend_url=configured))
+    await verimend_tools.read_latest_run(_settings(board_verimend_url=configured))
+    assert [r.url.path for r in fake.requests] == [f"{prefix}/health", f"{prefix}/runs/latest"]
+    assert [r.url.query for r in fake.requests] == [query, query]
+    assert all(r.url.fragment == "" for r in fake.requests)
+    if auth is None:
+        assert all("authorization" not in r.headers for r in fake.requests)
+    else:
+        expected = httpx.BasicAuth(*auth).auth_flow(httpx.Request("GET", "http://x")).__next__()
+        for r in fake.requests:
+            assert r.headers["authorization"] == expected.headers["authorization"]
 
 
 @pytest.mark.asyncio

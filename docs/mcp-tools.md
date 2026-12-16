@@ -1380,6 +1380,7 @@ service_health()
 # verimend は board.verimend_url の GET /health。200 → healthy、それ以外 → unhealthy、
 # 例外 → error。比率に数える。board.verimend_url が空なら status="disabled"（比率の外）
 # verimend の url は userinfo・query・fragment を落として返す（認証の無い instance にも出るため）。
+# 実際に読む URL は設定値の path の後ろに /health（/runs/latest）を足したもの。設定値の query は残し、fragment は送らない。
 # scheme が http / https でない、または host が空の設定値は url="<unparseable>" にする。
 # error の形は status で分かれる:
 #   status="unhealthy" → error="HTTP <status_code>"（例: "HTTP 503"）

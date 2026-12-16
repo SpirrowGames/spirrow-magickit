@@ -39,7 +39,23 @@ _transport: httpx.AsyncBaseTransport | None = None
 
 
 def _base_url(settings: Settings) -> str:
-    return (settings.board_verimend_url or "").strip().rstrip("/")
+    # 末尾の "/" はここで落とさない。query の中の "/" まで削ってしまうため。
+    # path の末尾の "/" は _endpoint_url / _display_url が path だけを見て落とす。
+    return (settings.board_verimend_url or "").strip()
+
+
+def _endpoint_url(base: str, endpoint: str) -> str:
+    """設定の URL の path にだけ ``endpoint`` を足した、実際に読む URL。
+
+    httpx の ``base_url`` に相対 URL を渡すと、設定値に query があるとき endpoint が
+    query の後ろに付き、path が変わらない (PR #184 gate round 3 Obj-1)。そのため
+    path と query を分けて組み立てる。query はそのまま残し、fragment は送らない。
+    userinfo も netloc に残すので、httpx がそれを Basic auth として送る。
+    tests/unit/test_verimend_tools.py::test_requests_go_to_endpoint_path_and_keep_query_and_auth
+    """
+    parts = urlsplit(base)
+    path = parts.path.rstrip("/") + endpoint
+    return urlunsplit((parts.scheme, parts.netloc, path, parts.query, ""))
 
 
 def _display_url(url: str) -> str:
@@ -66,7 +82,7 @@ def _display_url(url: str) -> str:
         netloc = f"{host}:{parts.port}" if parts.port is not None else host
     except ValueError:
         return "<unparseable>"
-    return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+    return urlunsplit((parts.scheme, netloc, parts.path.rstrip("/"), "", ""))
 
 
 def _error_category(e: Exception) -> str:
@@ -112,9 +128,9 @@ async def check_health(settings: Settings) -> dict[str, Any]:
     start = loop.time()
     try:
         async with httpx.AsyncClient(
-            base_url=base, timeout=settings.board_verimend_timeout, transport=_transport
+            timeout=settings.board_verimend_timeout, transport=_transport
         ) as client:
-            response = await client.get("/health")
+            response = await client.get(_endpoint_url(base, "/health"))
         elapsed = loop.time() - start
         out: dict[str, Any] = {
             "status": "healthy" if response.status_code == 200 else "unhealthy",
@@ -143,9 +159,9 @@ async def read_latest_run(settings: Settings) -> dict[str, Any]:
     url = _display_url(base)
     try:
         async with httpx.AsyncClient(
-            base_url=base, timeout=settings.board_verimend_timeout, transport=_transport
+            timeout=settings.board_verimend_timeout, transport=_transport
         ) as client:
-            response = await client.get("/runs/latest")
+            response = await client.get(_endpoint_url(base, "/runs/latest"))
     except Exception as e:  # noqa: BLE001 - 届かないことは応答で返す
         logger.warning("verimend: /runs/latest unreachable", url=url, error=str(e))
         return {"error": "unreachable", "url": url}
