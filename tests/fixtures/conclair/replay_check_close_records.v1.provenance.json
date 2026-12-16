@@ -1,0 +1,7 @@
+{
+  "source_repo": "spirrow-conclair",
+  "source_path": "contracts/replay_check_close_records.v1.json",
+  "source_commit": "37950a623f07d76743d7d1f82ba6a02c6d00423b",
+  "source_pr": 46,
+  "sha256_lf_text": "2b856180bffeedbb0b9fd5e797f6446139027740af348e3b43424e23eb7238c6"
+}
