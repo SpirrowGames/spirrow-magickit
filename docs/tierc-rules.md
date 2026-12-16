@@ -91,6 +91,6 @@
 
 - checkout を同期するのは Prismind のプロセスではなく、services ホストの `spirrow-docs-sync.timer` → `spirrow-docs-sync.service`（oneshot）で、`git pull --ff-only` を打つ（Fermi の確認 msg-2652、2026-12-14）。
 - timer の設定は `OnBootSec=3min`、`OnUnitActiveSec=5min`、`AccuracySec=30s`。つまり**同期を試すのはおよそ 5 分おき**。`AccuracySec=30s` は systemd が起動をまとめる精度の幅の設定で、実際の起動がその幅に収まる保証ではない（負荷や遅延でさらに遅れうる）。
-- spirrow-docs の main に入った変更がこの口に出るのは、**読む ref（既定 `origin/main`）が進んだ後**。ref が進むかどうかは同期サービスの成否と一致しない：`git pull --ff-only` は fetch で `origin/main` を進めた後、ローカルブランチが分岐していると統合で失敗しうるので、同期が失敗扱いでも新しい条文が出ることがある。逆に fetch 自体が失敗すれば（通信障害など）次に fetch が通るまで持ち越され、git の実行時間も別にかかる。**反映までの時間に上限の保証はない**（msg-2789 Obj-4-1）。
+- spirrow-docs の main に入った変更がこの口に出るのは、**読む ref（既定 `origin/main`）が進んだ後**。ref が進むかどうかは同期サービスの成否と一致しない：`git pull --ff-only` は fetch で `origin/main` を進めた後、ローカルブランチが分岐していると統合で失敗しうるので、同期が失敗扱いでも新しい条文が出ることがある。逆に fetch が読む ref を更新できなければ（通信障害など）、次にその ref が更新されるまで持ち越され（fetch の終了状態とも一致しない）、git の実行時間も別にかかる。**反映までの時間に上限の保証はない**（msg-2789 Obj-4-1）。
 - 版の鮮度の目安は応答の `fetch_head_mtime`（最後に fetch した時刻の目安。同期した時刻・ref が更新された時刻そのものではない。§2）。
 - checkout の場所は `MAGICKIT_TIERC_DOCS_DIR` で設定する。実際の値は [[platform:infra-registry]] を正本とし、ここには書かない。
