@@ -106,6 +106,26 @@
     {% endfor %}
   </table>
   {% endif %}
+  {# 決定カードの判例のヒント (T-precedent-hints-on-decision-cards 設計 v3 / v4)。
+     一致率は提案ごとに数える。判例ごとには表示した件数だけ。 #}
+  {% set hs = hint_stats %}
+  <h2>決定カードの提案（判例・定型文）</h2>
+  {% if not hs or not hs.proposals %}<p>提案の記録はまだありません。</p>{% else %}
+  <table>
+    <tr><th>提案の種類</th><th>提案を出した件数</th><th>提案を使って送った件数</th><th>提案どおり送った件数</th><th>送ったか分からない件数</th></tr>
+    {% for g, r in hs.proposals | dictsort %}
+      <tr><td><code>{{ g }}</code></td><td>{{ r.shown }}</td><td>{{ r.sent }}</td><td>{{ r.as_suggested }}</td><td>{{ r.unsettled }}</td></tr>
+    {% endfor %}
+  </table>
+  {% endif %}
+  {% if hs and hs.precedents %}
+  <table>
+    <tr><th>判例</th><th>根拠として表示</th><th>参考として表示</th></tr>
+    {% for ref, r in hs.precedents | dictsort %}
+      <tr><td><code>{{ ref }}</code></td><td>{{ r.basis }}</td><td>{{ r.reference }}</td></tr>
+    {% endfor %}
+  </table>
+  {% endif %}
   <h2>週ごとの cause=discretion と「判例があったのに聞かれた」件数</h2>
   <table>
     <tr><th>週 (カードが届いた時刻)</th><th>cause=discretion</th><th>判例があったのに聞かれた</th></tr>

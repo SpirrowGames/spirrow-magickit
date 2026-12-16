@@ -34,6 +34,7 @@ from fastapi.responses import HTMLResponse
 from magickit.adapters.chatroom import ChatroomAdapter
 from magickit.mcp.tools import chatroom as chatroom_tools
 from magickit.utils.logging import get_logger
+from magickit.web import decision_precedent_hints as precedent_hints
 from magickit.web.identity import dashboard_principal
 
 # 判断ページ (S5 増分 2) 由来の POST は decision-page 特化の helper に委譲する。
@@ -368,6 +369,11 @@ def _with_posted(
     return f"{location}{sep}{urlencode(params)}"
 
 
+async def _post_via_adapter(adapter: Any, **kwargs: Any) -> dict[str, Any]:
+    """``adapter.post_message`` を呼ぶ境 (判例のヒントの送信権が状態を分ける点)。"""
+    return await adapter.post_message(**kwargs)
+
+
 @router.post("/ui/projects/{project}/threads/{thread_id}/messages")
 async def post_message(
     request: Request,
@@ -448,6 +454,11 @@ async def post_message(
     # msg-2074 Obj-1-1)。値は確認した実効宛先の正規化キー。判断ページ由来の
     # 分岐の中でだけ読む (G-1)。
     ack_unspawnable: Annotated[str | None, Form(alias="_ack_unspawnable")] = None,
+    # 判例のヒントの提案を採用した送信 (T-precedent-hints-on-decision-cards
+    # 設計 v4 C)。値は ``<proposal_id> <plan_hash>``。入れるのはカードの
+    # 「前例どおり送る」「提案を下書きに使う」だけ。判断ページ由来の分岐の
+    # 中でだけ読む (G-1)。
+    adopted_proposal: Annotated[str | None, Form(alias="_adopted_proposal")] = None,
 ) -> Response:
     """Post a message from the browser, through every gate that applies.
 
@@ -700,8 +711,35 @@ async def post_message(
             # count exists to give (msg-221 §2).
             resolved_close_sanction = decision.get("close_sanction")
 
-        result = await adapter.post_message(
-            project=project,
+        # 採用した提案の送信権 (設計 v4 / v5)。magickit のガードをすべて通った
+        # 後、``adapter.post_message`` の直前に取る。取れない・提案が無効なら
+        # 送らずに入力を残して画面を返す (``_adopted_proposal`` は戻さない ∴
+        # そのまま送り直すと通常の手動の送信になる)。
+        send_claim = None
+        adopted = (
+            precedent_hints.parse_adopted(adopted_proposal) if is_decision_post else None
+        )
+        if adopted is not None:
+            send_claim, claim_refusal = await precedent_hints.begin_send(
+                project, thread_id, adopted,
+                content=original_content,
+                next_participant=next_participant,
+                freeform=original_freeform,
+            )
+            if claim_refusal is not None:
+                return await _render_decision_error(
+                    request,
+                    project=project, thread_id=thread_id,
+                    content_value=original_content,
+                    freeform_value=original_freeform,
+                    next_participant_value=next_participant,
+                    label_input=label_input,
+                    error_message=claim_refusal,
+                )
+        try:
+            result = await _post_via_adapter(
+                adapter,
+                project=project,
             thread_id=thread_id,
             type=type,
             author=author,
@@ -719,7 +757,25 @@ async def post_message(
             close_sanction=resolved_close_sanction,
             next_participant=next_participant or None,
             authenticated_principal=dashboard_principal(request),
-        )
+            )
+        except Exception:
+            # 呼んだ後は、成功以外はすべて unknown (設計 v5 Obj-4-1)。
+            if send_claim is not None:
+                await precedent_hints.settle_send(send_claim, None)
+                return await _render_decision_error(
+                    request,
+                    project=project, thread_id=thread_id,
+                    content_value=original_content,
+                    freeform_value=original_freeform,
+                    next_participant_value=next_participant,
+                    label_input=label_input,
+                    error_message=precedent_hints.UNSETTLED_NOTICE.format(
+                        claimed_at="—"
+                    ),
+                )
+            raise
+        if send_claim is not None:
+            await precedent_hints.settle_send(send_claim, result)
     finally:
         await adapter.close()
 

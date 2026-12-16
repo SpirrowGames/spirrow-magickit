@@ -277,3 +277,25 @@ def isolate_decision_next_hints(monkeypatch, tmp_path):
     _decision_next_module._INFLIGHT.clear()
     _decision_next_module._LATEST.clear()
     _decision_next_module._STORE_LOCKS.clear()
+
+
+@pytest.fixture(autouse=True)
+def isolated_precedent_hint_stores(monkeypatch, tmp_path):
+    """Redirect the decision-card precedent hint stores to a per-test file.
+
+    T-precedent-hints-on-decision-cards: ``build_judgement_context`` now
+    reads the send claims and records ``shown`` rows for template cards, and
+    the label-stats page reads both tables. Unpatched, those would write
+    into the repo's ``data/`` (same reason as ``isolated_label_store``).
+    Tests that want their own file patch the same attributes again.
+    """
+    from magickit.core import discretion_precedents as dp
+    from magickit.core import decision_precedent_hints as dph
+    from magickit.web import decision_precedent_hints as ph
+
+    db = str(tmp_path / "precedent_hints.sqlite")
+    monkeypatch.setattr(ph, "claim_store", lambda settings=None: dph.DecisionProposalClaimStore(db))
+    monkeypatch.setattr(ph, "shown_store", lambda settings=None: dph.DecisionPrecedentShownStore(db))
+    monkeypatch.setattr(ph, "_hint_store", lambda settings: dph.DecisionPrecedentHintStore(db))
+    monkeypatch.setattr(ph, "_precedent_store", lambda settings: dp.DiscretionPrecedentStore(db))
+    yield db
