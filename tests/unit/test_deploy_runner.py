@@ -1062,3 +1062,206 @@ def test_lexora_declares_its_codex_recovery_hooks():
     lexora = resolve_target("spirrow-lexora")
     assert lexora.pre_restart_script == Path("scripts/pre_restart.sh")
     assert lexora.post_restart_script == Path("scripts/post_restart.sh")
+
+
+# ── the target's own exclusive lock ──────────────────────────────
+#
+# Lock state is judged from another process (tests/unit/_flock_probe.py);
+# none of these opens a FIFO, so a regression in hold()'s O_NONBLOCK
+# cannot hang the suite here -- that case lives in a child process in
+# test_deploy_exclusive.py.
+
+
+@pytest.fixture
+def locked_target(monkeypatch, target, tmp_path) -> DeployTarget:
+    lock = tmp_path / "svc-state" / "svc.lock"
+    lock.parent.mkdir()
+    lock.write_text("")
+    locked = dataclasses.replace(target, exclusive_lock=lock)
+    monkeypatch.setattr(runner, "resolve_target", lambda name: locked)
+    return locked
+
+
+def _probe_into(seen: list[str], lock: Path, result=None):
+    from ._flock_probe import probe
+
+    def _stub(*args, **kwargs):
+        seen.append(probe(lock))
+        return result
+
+    return _stub
+
+
+def test_a_target_without_an_exclusive_lock_records_no_such_step(store, wiring):
+    result = runner.run(_approved(store).request_id, store=store)
+
+    assert result.ok is True
+    assert "exclusive-lock" not in [s["name"] for s in result.steps]
+
+
+@requires_real_flock
+def test_a_lock_held_by_the_service_refuses_the_deploy_before_the_pin(
+    store, wiring, locked_target
+):
+    from ._flock_probe import Holder
+
+    with Holder(locked_target.exclusive_lock):
+        result = runner.run(_approved(store).request_id, store=store)
+
+    assert result.ok is False
+    assert "Nothing was changed" in result.error
+    step = [s for s in result.steps if s["name"] == "exclusive-lock"][0]
+    assert step["ok"] is False
+    wiring.pin_mod.pin.assert_not_called()
+    wiring._restart.assert_not_called()
+    assert store.load(result.request_id).status == STATUS_FAILED
+
+
+def test_a_refused_exclusive_lock_stops_before_the_pin(store, wiring, locked_target, monkeypatch):
+    """The wiring alone, with the refusal injected: runs on any host."""
+
+    @contextmanager
+    def refused(path):
+        raise runner.exclusive.ExclusiveLockError(f"{path} is not a regular file")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(runner.exclusive, "hold", refused)
+    result = runner.run(_approved(store).request_id, store=store)
+
+    assert result.ok is False
+    assert "Nothing was changed" in result.error
+    wiring.pin_mod.pin.assert_not_called()
+
+
+@requires_real_flock
+def test_the_lock_is_held_through_a_clean_deploy_and_released_after(
+    store, wiring, locked_target, monkeypatch
+):
+    seen: list[str] = []
+    monkeypatch.setattr(
+        runner, "_restart", _probe_into(seen, locked_target.exclusive_lock, (True, "ok"))
+    )
+    from ._flock_probe import probe
+
+    result = runner.run(_approved(store).request_id, store=store)
+
+    assert result.ok is True
+    assert seen == ["busy"]
+    names = [s["name"] for s in result.steps]
+    assert names.index("exclusive-lock") < names.index("pin")
+    assert probe(locked_target.exclusive_lock) == "free"
+
+
+@requires_real_flock
+def test_the_lock_is_held_through_a_failed_restart_and_its_diagnosis(
+    store, wiring, locked_target, monkeypatch
+):
+    lock = locked_target.exclusive_lock
+    seen: list[str] = []
+    monkeypatch.setattr(runner, "_restart", _probe_into(seen, lock, (False, "unit failed")))
+    monkeypatch.setattr(runner, "_is_active", lambda unit: False)
+    monkeypatch.setattr(runner, "_diagnose", _probe_into(seen, lock, "diagnosis"))
+    from ._flock_probe import probe
+
+    result = runner.run(_approved(store).request_id, store=store)
+
+    assert result.ok is False
+    assert seen and set(seen) == {"busy"}
+    assert probe(lock) == "free"
+
+
+@requires_real_flock
+def test_the_lock_is_held_through_a_failed_verify_and_its_diagnosis(
+    store, wiring, locked_target, monkeypatch
+):
+    lock = locked_target.exclusive_lock
+    seen: list[str] = []
+    monkeypatch.setattr(runner, "_poll_health", lambda url, grace_s: (False, "503"))
+    monkeypatch.setattr(runner, "_diagnose", _probe_into(seen, lock, "diagnosis"))
+    from ._flock_probe import probe
+
+    result = runner.run(_approved(store).request_id, store=store)
+
+    assert result.ok is False
+    assert seen == ["busy"]
+    assert probe(lock) == "free"
+
+
+@requires_real_flock
+def test_the_lock_is_held_while_a_crash_after_the_switch_is_recorded(
+    store, wiring, locked_target, monkeypatch
+):
+    lock = locked_target.exclusive_lock
+    seen: list[str] = []
+    monkeypatch.setattr(runner, "_restart", MagicMock(side_effect=RuntimeError("odd")))
+    real_fail = runner._fail
+    from ._flock_probe import probe
+
+    def watching_fail(*args, **kwargs):
+        if "failed unexpectedly" in kwargs.get("error", ""):
+            seen.append(probe(lock))
+        return real_fail(*args, **kwargs)
+
+    monkeypatch.setattr(runner, "_fail", watching_fail)
+
+    result = runner.run(_approved(store).request_id, store=store)
+
+    assert "failed unexpectedly" in result.error
+    assert seen == ["busy"]
+    assert probe(lock) == "free"
+
+
+@requires_real_flock
+def test_an_oserror_while_held_is_a_crash_not_a_lock_refusal(
+    store, wiring, locked_target, monkeypatch
+):
+    from ._flock_probe import probe
+
+    monkeypatch.setattr(runner, "_restart", MagicMock(side_effect=OSError("disk full")))
+
+    result = runner.run(_approved(store).request_id, store=store)
+
+    assert "failed unexpectedly" in result.error
+    assert "Nothing was changed" not in result.error
+    assert [s["ok"] for s in result.steps if s["name"] == "exclusive-lock"] == [True]
+    assert store.load(result.request_id).status == STATUS_FAILED
+    assert probe(locked_target.exclusive_lock) == "free"
+
+
+@requires_real_flock
+def test_an_oserror_inside_the_crash_record_is_not_a_lock_refusal(
+    store, wiring, locked_target, monkeypatch
+):
+    from ._flock_probe import probe
+
+    monkeypatch.setattr(runner, "_restart", MagicMock(side_effect=RuntimeError("odd")))
+    real_fail = runner._fail
+    raised: list[bool] = []
+
+    def failing_once(*args, **kwargs):
+        if "failed unexpectedly" in kwargs.get("error", "") and not raised:
+            raised.append(True)
+            raise OSError("disk full while recording")
+        return real_fail(*args, **kwargs)
+
+    monkeypatch.setattr(runner, "_fail", failing_once)
+
+    result = runner.run(_approved(store).request_id, store=store)
+
+    assert raised == [True]
+    assert "failed unexpectedly" in result.error
+    assert "Nothing was changed" not in result.error
+    assert [s["ok"] for s in result.steps if s["name"] == "exclusive-lock"] == [True]
+    assert store.load(result.request_id).status == STATUS_FAILED
+    assert probe(locked_target.exclusive_lock) == "free"
+
+
+def test_no_registered_target_declares_an_exclusive_lock_yet():
+    """Registering one asserts an installation invariant (registry
+    docstring); that is a per-target decision, not part of the mechanism."""
+    from magickit.deploy.registry import resolve_target, target_names
+
+    assert DeployTarget(
+        name="x", repo_path=Path("/x"), services=(), health_url=None
+    ).exclusive_lock is None
+    assert all(resolve_target(n).exclusive_lock is None for n in target_names())

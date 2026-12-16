@@ -147,6 +147,23 @@ class DeployTarget:
     #: and restart. Both are supported on purpose, so targets can be
     #: converted one at a time rather than in one move.
     releases_root: Path | None = None
+    #: Absolute path of a lock file the *service itself* uses to keep its
+    #: own work from overlapping a deploy. When set, the runner takes it
+    #: with :func:`magickit.deploy.exclusive.hold` -- non-blocking -- right
+    #: after the per-target deploy lock and before anything is pinned,
+    #: and holds it until the result is recorded, failures and crashes
+    #: included. If it cannot be taken the deploy fails having changed
+    #: nothing. Pinned by ``tests/unit/test_deploy_runner.py``:
+    #: ``test_a_lock_held_by_the_service_refuses_the_deploy_before_the_pin``
+    #: and the ``test_the_lock_is_held_*`` tests.
+    #:
+    #: The file is the service's: the runner never creates or writes it.
+    #: Setting this asserts an installation invariant the runner cannot
+    #: check: every ancestor of the path and the lock's own directory are
+    #: writable only by principals the service already trusts (see
+    #: :mod:`magickit.deploy.exclusive`). ``None`` -- every target today --
+    #: means no such lock and no change in behaviour.
+    exclusive_lock: Path | None = None
 
     @property
     def uses_releases(self) -> bool:
