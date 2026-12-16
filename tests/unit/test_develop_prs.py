@@ -235,8 +235,22 @@ async def test_ledger_open_listing_inconsistent_fails(
 ) -> None:
     # An impossible count or a malformed entry cannot prove absence
     # (PR #182 gate round 2): the read fails, never Read.of(None).
-    a = FakeAdapter(opened, closed)
+    # The thread response is readable, so a listing that were wrongly
+    # accepted would reach get_thread and return Read.of([]) instead of
+    # failing for an unrelated reason (PR #182 gate round 3 advisory).
+    a = FakeAdapter(opened, closed, _READABLE_THREAD)
     assert await d.LedgerReader(a).messages(_ref()) == Read.failed()
+
+
+_READABLE_THREAD: dict[str, Any] = {"thread": _LEDGER, "messages": []}
+
+
+async def test_ledger_inconsistent_cases_control_thread_is_readable() -> None:
+    # Control for test_ledger_open_listing_inconsistent_fails: the same
+    # thread response with a consistent listing reads successfully.
+    a = FakeAdapter({"items": [_LEDGER], "total": 1}, {"items": [], "total": 0},
+                    _READABLE_THREAD)
+    assert await d.LedgerReader(a).messages(_ref()) == Read.of([])
 
 
 async def test_ledger_thread_read_failure_is_failed() -> None:
