@@ -136,6 +136,11 @@ def test_gate_unreadable_submitted_at_is_order_unknown() -> None:
         {"unread": False, "evidence": [{"thread": "T", "route": "confirmed", "evidence_head": "xyz"}]},
         {"unread": False, "evidence": [{"thread": "T", "route": "confirmed"}]},
         {"unread": False, "evidence": ["T"]},
+        # PR #182 gate round 1: unhashable routes, a SHA with a trailing newline.
+        {"unread": False, "evidence": [{"thread": "T", "route": [], "evidence_head": None}]},
+        {"unread": False, "evidence": [{"thread": "T", "route": {}, "evidence_head": None}]},
+        {"unread": False, "evidence": [{"thread": "T", "route": "confirmed",
+                                        "evidence_head": "abcdef0\n"}]},
     ],
 )
 def test_ownership_contract_violations_are_unread(payload: object) -> None:

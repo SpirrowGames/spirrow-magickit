@@ -205,7 +205,7 @@ ROUTE_CONFIRMED = "confirmed"
 ROUTE_REVIEWING = "reviewing"
 ROUTE_HANDED = "handed_to_human"
 _ROUTES = frozenset({ROUTE_CONFIRMED, ROUTE_REVIEWING, ROUTE_HANDED})
-_SHA = re.compile(r"^[0-9a-fA-F]{7,40}$")
+_SHA = re.compile(r"[0-9a-fA-F]{7,40}")  # used with fullmatch only
 
 
 @dataclass(frozen=True)
@@ -251,9 +251,9 @@ def parse_ownership(payload: Any) -> Ownership:
         head = row.get("evidence_head")
         if not isinstance(thread, str) or not thread.strip():
             return OWNERSHIP_UNREAD
-        if route not in _ROUTES:
+        if not isinstance(route, str) or route not in _ROUTES:
             return OWNERSHIP_UNREAD
-        if head is not None and (not isinstance(head, str) or not _SHA.match(head)):
+        if head is not None and (not isinstance(head, str) or not _SHA.fullmatch(head)):
             return OWNERSHIP_UNREAD
         out.append(Evidence(thread, route, head))
     return Ownership(unread=unread, evidence=tuple(out))

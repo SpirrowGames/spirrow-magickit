@@ -136,6 +136,13 @@ def test_parse_rollup() -> None:
     assert d.parse_rollup({"data": {"repository": None}}) is None
 
 
+def test_rollup_missing_key_is_not_explicit_null() -> None:
+    missing = {"data": {"repository": {"pullRequest": {"commits": {"nodes": [
+        {"commit": {"oid": H}}]}}}}}
+    assert d.parse_rollup(missing) is None
+    assert d.parse_rollup(_gql(H, None)) == (H, None)
+
+
 # --- ledger ---------------------------------------------------------------
 
 _LEDGER = {"thread_id": "T-pr-review-r-1", "owner": "orchestrator",
@@ -199,6 +206,19 @@ async def test_ledger_incomplete_open_listing_is_failed() -> None:
     assert await d.LedgerReader(a).messages(_ref()) == Read.failed()
 
 
+@pytest.mark.parametrize("total", [None, "500", True])
+async def test_ledger_open_listing_without_trustworthy_total_fails(total: Any) -> None:
+    # A full page with a missing or malformed total proves nothing: the
+    # ledger may be item 201 (PR #182 gate round 1).
+    others = [{"thread_id": f"T-x-{i}", "owner": "orchestrator", "title": f"x {i}"}
+              for i in range(200)]
+    opened: dict[str, Any] = {"items": others}
+    if total is not None:
+        opened["total"] = total
+    a = FakeAdapter(opened, {"items": [], "total": 0})
+    assert await d.LedgerReader(a).messages(_ref()) == Read.failed()
+
+
 async def test_ledger_thread_read_failure_is_failed() -> None:
     a = FakeAdapter({"items": [_LEDGER], "total": 1}, {"items": []}, {"error_type": "NotFound"})
     assert await d.LedgerReader(a).messages(_ref()) == Read.failed()
@@ -215,13 +235,19 @@ async def test_ledger_listing_is_read_once_per_project() -> None:
 # --- one PR -----------------------------------------------------------------
 
 
-def _pr(head: str = H, base: str = "develop", mergeable: str = "clean") -> dict:
-    return {"head": {"sha": head}, "base": {"ref": base}, "mergeable_state": mergeable}
+_DROP = object()
+
+
+def _pr(head: str = H, base: str = "develop", mergeable: Any = "clean") -> dict:
+    pr: dict[str, Any] = {"head": {"sha": head}, "base": {"ref": base}}
+    if mergeable is not _DROP:
+        pr["mergeable_state"] = mergeable
+    return pr
 
 
 def _readers(*, prs: list, reviews: Any = (), rollup: Any = (H, "SUCCESS"),
              ledger: Read = Read.of(None), ownership: Read = Read.of(Ownership(False)),
-             log: list | None = None) -> d.Readers:
+             log: list | None = None, ownership_ready: bool = True) -> d.Readers:
     seq = list(prs)
     log = log if log is not None else []
 
@@ -245,7 +271,8 @@ def _readers(*, prs: list, reviews: Any = (), rollup: Any = (H, "SUCCESS"),
         log.append("ownership")
         return ownership
 
-    return d.Readers(get_pr, get_reviews, get_rollup, get_ledger, get_ownership)
+    return d.Readers(get_pr, get_reviews, get_rollup, get_ledger, get_ownership,
+                     ownership_ready=ownership_ready)
 
 
 _PROT = frozenset({"main"})
@@ -298,6 +325,59 @@ async def test_confirmed_at_head_is_owned_and_conflict_is_conflict() -> None:
                            readers=_readers(prs=[_pr(mergeable="dirty"), _pr()]),
                            protected=_PROT)
     assert got.classification.kind == c.KIND_CONFLICT
+
+
+_OWN_H = Read.of(Ownership(False, (Evidence("T", "confirmed", H),)))
+
+
+@pytest.mark.parametrize("mergeable", [_DROP, None, "", 3])
+async def test_missing_mergeable_is_read_failure_not_owned(mergeable: Any) -> None:
+    # Current-head confirmed must not hide a PR whose mergeability was
+    # not read (PR #182 gate round 1).
+    got = await d.read_one("o", "r", 1, "",
+                           readers=_readers(prs=[_pr(mergeable=mergeable), _pr()],
+                                            ownership=_OWN_H),
+                           protected=_PROT)
+    assert got.classification == c.Classification(c.KIND_HOLD, (c.R_READ_FAILED,))
+
+
+async def test_explicit_unknown_mergeable_is_a_read() -> None:
+    got = await d.read_one("o", "r", 1, "",
+                           readers=_readers(prs=[_pr(mergeable="unknown"), _pr()],
+                                            ownership=_OWN_H),
+                           protected=_PROT)
+    assert got.classification.kind == c.KIND_OWNED
+
+
+async def test_retarget_to_protected_base_without_push_is_not_listed() -> None:
+    got = await d.read_one("o", "r", 1, "",
+                           readers=_readers(prs=[_pr(mergeable="dirty"), _pr(base="main")]),
+                           protected=_PROT)
+    assert got is None
+
+
+@pytest.mark.parametrize("after", [_pr(base="feature/x"), {"head": {"sha": H}}])
+async def test_changed_or_unreadable_second_base_is_read_failure(after: dict) -> None:
+    got = await d.read_one("o", "r", 1, "",
+                           readers=_readers(prs=[_pr(), after], ownership=_OWN_H),
+                           protected=_PROT)
+    assert got.base == "develop"
+    assert got.classification == c.Classification(c.KIND_HOLD, (c.R_READ_FAILED,))
+
+
+async def test_unconfigured_ownership_skips_other_reads() -> None:
+    log: list = []
+    got = await d.read_one("o", "r", 1, "",
+                           readers=_readers(prs=[_pr()], log=log, ownership_ready=False),
+                           protected=_PROT)
+    assert log == ["get"]
+    assert got.classification == c.Classification(c.KIND_HOLD, (c.R_READ_FAILED,))
+
+
+def test_default_readers_ready_only_with_command_and_projects() -> None:
+    assert d.default_readers(None, ["m"], ["a"]).ownership_ready
+    assert not d.default_readers(None, [], ["a"]).ownership_ready
+    assert not d.default_readers(None, ["m"], [" "]).ownership_ready
 
 
 async def test_read_all_counts_unreadable_and_survives_one_error() -> None:

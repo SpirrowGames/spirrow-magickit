@@ -116,7 +116,6 @@ def _overview(rows: list[prs.PrRow], loop_merge: set | None = None) -> prs.Overv
         rows=rows,
         approved=set(),
         notices=[],
-        loop_merge=merge_keys,
         develop={k: develop_prs.DevelopRead(k, "develop", dpc.Classification(dpc.KIND_MERGE))
                  for k in merge_keys},
     )

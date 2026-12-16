@@ -188,16 +188,23 @@ class Overview:
     mergeable: set[tuple[str, str, int]] = field(default_factory=set)
     #: Release PRs among ``mergeable``, with their ``head → base`` text.
     release: dict[tuple[str, str, int], str] = field(default_factory=dict)
-    #: PRs into a known, unprotected base classified ``merge`` by
-    #: :mod:`magickit.core.develop_pr_classify` (gate APPROVE identified by
-    #: review id, rollup SUCCESS, clean, no owner). Never in ``approved``.
-    #: Empty in stage 1: no gate review can be identified yet.
-    loop_merge: set[tuple[str, str, int]] = field(default_factory=set)
     #: Every non-draft PR into a known, unprotected base, classified.
     develop: dict[tuple[str, str, int], develop_prs.DevelopRead] = field(default_factory=dict)
     #: PRs whose base could not be read, so whether they belong in
     #: ``develop`` is unknown. Counted in a notice, never guessed.
     develop_base_unread: int = 0
+
+    @property
+    def loop_merge(self) -> set[tuple[str, str, int]]:
+        """PRs into a known, unprotected base classified ``merge`` by
+        :mod:`magickit.core.develop_pr_classify` (gate APPROVE identified by
+        review id, rollup SUCCESS, clean, no owner). Derived from
+        ``develop``, so the list and the stuck card share one source.
+        Empty in stage 1: no gate review can be identified yet."""
+        return {
+            k for k, v in self.develop.items()
+            if v.classification.kind == develop_pr_classify.KIND_MERGE
+        }
 
 
 @dataclass(frozen=True)
@@ -457,7 +464,6 @@ async def read_overview(
 
     repos = sorted({(r.owner, r.repo) for r in rows if not r.draft})
     approved: set[tuple[str, str, int]] = set()
-    loop_merge: set[tuple[str, str, int]] = set()
     mergeable: set[tuple[str, str, int]] = set()
     release: dict[tuple[str, str, int], str] = {}
     if repos:
@@ -500,11 +506,6 @@ async def read_overview(
             notices.append(
                 f"{base_unread} 件は PR を読めず、保護されていない base 宛てかどうか判定できません"
             )
-    loop_merge = {
-        k for k, v in develop.items()
-        if v.classification.kind == develop_pr_classify.KIND_MERGE
-    }
-
     return Overview(
         checked_at=datetime.now(timezone.utc),
         rows=rows,
@@ -512,7 +513,6 @@ async def read_overview(
         notices=notices,
         mergeable=mergeable,
         release=release,
-        loop_merge=loop_merge,
         develop=develop,
         develop_base_unread=base_unread,
     )

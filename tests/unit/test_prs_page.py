@@ -701,7 +701,6 @@ def _overview(
         notices=[],
         mergeable=set(mergeable) | set(approved) | set(loop_merge),
         release=dict(release or {}),
-        loop_merge=set(loop_merge),
         develop={k: develop_prs.DevelopRead(k, "develop", dpc.Classification(dpc.KIND_MERGE))
                  for k in loop_merge},
     )

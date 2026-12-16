@@ -190,7 +190,9 @@ def parse_rollup(data: Any) -> tuple[str, str | None] | None:
     """The GraphQL answer → ``(oid, state)``; ``None`` when it is not one.
 
     A commit with no checks has ``statusCheckRollup: null``: that is a
-    read (state ``None``, "CI が SUCCESS でない"), not a failure.
+    read (state ``None``, "CI が SUCCESS でない"), not a failure. The key
+    being absent is a malformed answer, not that null: ``None`` (pinned by
+    ``tests/unit/test_develop_prs.py::test_rollup_missing_key_is_not_explicit_null``).
     """
     try:
         if data.get("errors"):
@@ -198,7 +200,7 @@ def parse_rollup(data: Any) -> tuple[str, str | None] | None:
         nodes = data["data"]["repository"]["pullRequest"]["commits"]["nodes"]
         commit = nodes[-1]["commit"]
         oid = commit["oid"]
-        rollup = commit.get("statusCheckRollup")
+        rollup = commit["statusCheckRollup"]
     except (AttributeError, KeyError, IndexError, TypeError):
         return None
     if not isinstance(oid, str) or not oid:
@@ -260,8 +262,15 @@ class LedgerReader:
             else:
                 items = opened.get("items") if not _is_error(opened) else None
                 total = opened.get("total") if isinstance(opened, dict) else None
-                complete = isinstance(items, list) and (
-                    not isinstance(total, int) or total <= len(items)
+                # Complete only on an int ``total`` the page covers: a
+                # missing or malformed total proves nothing (pinned by
+                # ``tests/unit/test_develop_prs.py::
+                # test_ledger_open_listing_without_trustworthy_total_fails``).
+                complete = (
+                    isinstance(items, list)
+                    and isinstance(total, int)
+                    and not isinstance(total, bool)
+                    and total <= len(items)
                 )
                 if complete and not _is_error(closed) and isinstance(closed.get("items"), list):
                     got = ([t for t in items if isinstance(t, dict)], closed)
@@ -318,6 +327,10 @@ class Readers:
     get_rollup: Callable[[str, str, int], Awaitable[tuple[str, str | None] | None]]
     ledger: Callable[[_PrRef], Awaitable[Read[list[dict[str, Any]] | None]]]
     ownership: Callable[[str], Awaitable[Read[Ownership]]]
+    #: ``False`` when the ownership command or projects are unset: every
+    #: listed PR is then a read failure, so the other reads are skipped
+    #: (``tests/unit/test_develop_prs.py::test_unconfigured_ownership_skips_other_reads``).
+    ownership_ready: bool = True
 
 
 @dataclass(frozen=True)
@@ -337,6 +350,24 @@ def _opt(value: Any) -> Read[Any]:
     return Read.failed() if value is None else Read.of(value)
 
 
+def _base_of(pr: dict[str, Any] | None) -> str | None:
+    base = pr.get("base") if isinstance(pr, dict) else None
+    ref = base.get("ref") if isinstance(base, dict) else None
+    return ref if isinstance(ref, str) and ref else None
+
+
+def _mergeable_of(pr: dict[str, Any] | None) -> Read[str]:
+    """``mergeable_state`` as read: GitHub's own ``"unknown"`` is a read
+    (未確定); absent, empty or not a string is a failed read (pinned by
+    ``tests/unit/test_develop_prs.py::test_missing_mergeable_is_read_failure_not_owned``
+    and ``::test_explicit_unknown_mergeable_is_a_read``)."""
+    raw = pr.get("mergeable_state") if isinstance(pr, dict) else None
+    return Read.of(raw) if isinstance(raw, str) and raw else Read.failed()
+
+
+_ALL_FAILED = Read.failed()
+
+
 def _head_of(pr: dict[str, Any] | None) -> str | None:
     head = pr.get("head") if isinstance(pr, dict) else None
     sha = head.get("sha") if isinstance(head, dict) else None
@@ -350,23 +381,36 @@ async def read_one(
     """One PR: ``None`` when it is not on the list, :data:`BASE_UNREAD`
     when its base could not be read, else its :class:`DevelopRead`."""
     pr = await readers.get_pr(owner, repo, number)
-    base_obj = pr.get("base") if isinstance(pr, dict) else None
-    base = base_obj.get("ref") if isinstance(base_obj, dict) else None
+    base = _base_of(pr)
     head = _head_of(pr)
-    if not isinstance(base, str) or not base or head is None:
+    if base is None or head is None:
         return BASE_UNREAD
     if base in protected:
         return None
     key = (owner, repo, number)
-    mergeable_raw = pr.get("mergeable_state") if isinstance(pr, dict) else None
-    mergeable = mergeable_raw if isinstance(mergeable_raw, str) else ""
+    if not readers.ownership_ready:
+        gh = GithubState(head, _ALL_FAILED, _ALL_FAILED, _ALL_FAILED)
+        return DevelopRead(
+            key, base, classify(gh, _ALL_FAILED, gate_verdict_at_head(_ALL_FAILED, _ALL_FAILED, head))
+        )
+    mergeable = _mergeable_of(pr)
     reviews = _opt(await readers.get_reviews(owner, repo, number))
     rollup = _opt(await readers.get_rollup(owner, repo, number))
     ledger = await readers.ledger(_PrRef(owner, repo, number, created_at))
     ownership = await readers.ownership(f"{owner}/{repo}#{number}")
-    head_after = _opt(_head_of(await readers.get_pr(owner, repo, number)))
+    after = await readers.get_pr(owner, repo, number)
+    base_after = _base_of(after)
+    if base_after is not None and base_after != base and base_after in protected:
+        # Retargeted to a protected base: not on this list (pinned by
+        # ``tests/unit/test_develop_prs.py::
+        # test_retarget_to_protected_base_without_push_is_not_listed``).
+        return None
+    # A base that changed or can no longer be read makes the whole read
+    # unstable: it counts as a failed head re-read (read failure; pinned
+    # by ``::test_changed_or_unreadable_second_base_is_read_failure``).
+    head_after = _opt(_head_of(after)) if base_after == base else Read.failed()
     gate = gate_verdict_at_head(reviews, ledger, head)
-    gh = GithubState(head, rollup, Read.of(mergeable), head_after)
+    gh = GithubState(head, rollup, mergeable, head_after)
     return DevelopRead(key, base, classify(gh, ownership, gate))
 
 
@@ -408,5 +452,6 @@ def default_readers(adapter: Any, command: Sequence[str], projects: Sequence[str
         get_rollup=_get_rollup,
         ledger=ledger.messages,
         ownership=ownership,
+        ownership_ready=bool(cmd and proj),
     )
 
