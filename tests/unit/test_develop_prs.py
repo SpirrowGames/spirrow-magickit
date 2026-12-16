@@ -235,9 +235,12 @@ async def test_ledger_open_listing_inconsistent_fails(
 ) -> None:
     # An impossible count or a malformed entry cannot prove absence
     # (PR #182 gate round 2): the read fails, never Read.of(None).
-    # The thread response is readable, so a listing that were wrongly
-    # accepted would reach get_thread and return Read.of([]) instead of
+    # The thread response is readable. For the two cases whose listing
+    # contains _LEDGER (str-entry, total-below-len), a wrongly accepted
+    # listing would reach get_thread and return Read.of([]) instead of
     # failing for an unrelated reason (PR #182 gate round 3 advisory).
+    # The other three cases contain no matching ledger and do not
+    # exercise that path (PR #182 gate round 4 advisory).
     a = FakeAdapter(opened, closed, _READABLE_THREAD)
     assert await d.LedgerReader(a).messages(_ref()) == Read.failed()
 
