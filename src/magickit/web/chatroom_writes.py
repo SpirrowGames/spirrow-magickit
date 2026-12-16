@@ -46,9 +46,8 @@ from magickit.web.decisions import (
     _FREEFORM_ONLY_VALUE,
     POSTED_HINT_PARAM,
     STOP_DONE_OPEN_HINT_VALUE,
-    _compose_decision_body,
     _load_material,
-    _maybe_append_next,
+    compose_decision_post,
     no_target_refusal,
     spawn_blocked_of,
     unspawnable_ack_refusal,
@@ -137,6 +136,7 @@ async def _render_decision_error(
     error_message: str,
     label_input: Any = None,
     ack_target: str = "",
+    refusal_code: str = "",
 ) -> HTMLResponse:
     """D-31: 判断ページを入力保持のまま再描画する。
 
@@ -148,6 +148,10 @@ async def _render_decision_error(
     # に備え、モジュールロード時の相互依存を作らない。
     from magickit.web.decisions import _render_decision_error_page
 
+    # まとめて承認 (web/decision_bulk.py) が 1 件ごとの理由として読む (表示用の文)。
+    # 結果の分類には文ではなく ``refusal_code`` を使う。
+    request.state.decision_error = error_message
+    request.state.decision_refusal_code = refusal_code
     return await _render_decision_error_page(
         request,
         project=project,
@@ -537,9 +541,9 @@ async def post_message(
         # **opt-in が真のときだけ正規化する** — 既存 `/ui` compose form から
         # 偶然この文字列が来ても手を付けない (C-2 / G-1 の「新コードを 1 行も
         # 通さない」であって「新コードが無害に振る舞う」ではない、msg-103 §3)。
-        working_content = "" if content == _FREEFORM_ONLY_SENTINEL else content
-        composed = _compose_decision_body(working_content, original_freeform)
-        composed = _maybe_append_next(composed, next_participant)
+        # 正規化・連結・宛先の追記は ``compose_decision_post`` 1 箇所に集約
+        # (まとめて承認のプレビューも同じ関数を呼ぶ)。
+        composed = compose_decision_post(content, original_freeform, next_participant)
         # ★ content 自体を差し替える。以降のコード (embodiment / role gate /
         # `_enforce_close_policies` の生 `content` 引数 / adapter.post_message の
         # body_content) はすべて合成後を見る。
@@ -734,7 +738,8 @@ async def post_message(
                     freeform_value=original_freeform,
                     next_participant_value=next_participant,
                     label_input=label_input,
-                    error_message=claim_refusal,
+                    error_message=claim_refusal.notice,
+                    refusal_code=claim_refusal.code,
                 )
         try:
             result = await _post_via_adapter(

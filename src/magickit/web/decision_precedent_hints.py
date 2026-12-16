@@ -63,6 +63,22 @@ ADOPT_STALE_NOTICE = (
 ALREADY_CLAIMED_NOTICE = (
     "この提案はもう送信済みか送信中です。スレッドを確かめてから、必要なら手で送ってください。"
 )
+#: 送信権を取れなかった拒否の機械向けの理由 (表示の文とは別に持つ)。
+REFUSAL_ALREADY_CLAIMED = "already_claimed"
+
+
+@dataclass(frozen=True)
+class SendRefusal:
+    """:func:`begin_send` の拒否。``notice`` は人に見せる文、``code`` は機械向けの理由。
+
+    理由は拒否を作った場所で決めて運ぶ ∴ 呼び手 (まとめて承認) は文を比べない。
+    文を変えても分類は変わらない。
+    Pinned by tests/unit/test_precedent_hints_web.py::test_begin_send_refusal_carries_code
+    and tests/unit/test_decision_bulk.py::test_bulk_and_single_send_race_posts_once.
+    """
+
+    notice: str
+    code: str = ""
 
 _INFLIGHT: dict[tuple[str, str, str, str, str], asyncio.Task[dph.Verified]] = {}
 _BACKGROUND: set[asyncio.Task[None]] = set()
@@ -611,18 +627,18 @@ async def begin_send(
     content: str,
     next_participant: str,
     freeform: str,
-) -> tuple[SendClaim | None, str | None]:
+) -> tuple[SendClaim | None, SendRefusal | None]:
     """送信権を取ってから、読み直した材料とスレッドで提案が今も有効かを確かめる。
     ``(claim, refusal)``。
 
     ``adapter.post_message`` を呼ぶ**前**に呼ぶ。無効なら送信権を消して
-    (``pending`` のときだけ) 拒否の文を返す。
+    (``pending`` のときだけ) 拒否 (:class:`SendRefusal`) を返す。
     """
     from magickit.mcp.tools import chatroom as chatroom_tools
     from magickit.web.decisions import _load_material, _parked_author, _participant_choices_registered
 
     if adopted == MALFORMED_ADOPTION:
-        return None, INVALID_NOTICE
+        return None, SendRefusal(INVALID_NOTICE)
 
     async def _snapshot() -> tuple[list[dict[str, Any]], dict[str, Any], Any, str] | None:
         adapter = chatroom_tools._adapter()
@@ -645,14 +661,14 @@ async def begin_send(
     first_material, _ok = await _load_material(project, thread_id)
     head = str((first_material or {}).get("head_msg_id") or "")
     if not head:
-        return None, INVALID_NOTICE
+        return None, SendRefusal(INVALID_NOTICE)
     claims = claim_store()
     pid, phash = adopted
     if not await claims.claim(
         project=project, thread_id=thread_id, head_msg_id=head, proposal_id=pid,
         subject="pending", plan_hash=phash,
     ):
-        return None, ALREADY_CLAIMED_NOTICE
+        return None, SendRefusal(ALREADY_CLAIMED_NOTICE, REFUSAL_ALREADY_CLAIMED)
     # 送信権を取った**後**に読み直し、その中身で提案を作り直す。取るのを待つ間に
     # 材料が差し替わっても (同じ head の PUT)、古い中身では検証しない。
     # Pinned by tests/unit/test_precedent_hints_web.py::test_send_revalidates_after_claim.
@@ -674,11 +690,11 @@ async def begin_send(
         raise
     if hints is None or hints.head_msg_id != head:
         await claims.release(project=project, thread_id=thread_id, head_msg_id=head)
-        return None, INVALID_NOTICE
+        return None, SendRefusal(INVALID_NOTICE)
     proposal = hints.proposal
     if proposal is None or proposal.proposal_id != pid or proposal.plan_hash != phash:
         await claims.release(project=project, thread_id=thread_id, head_msg_id=head)
-        return None, INVALID_NOTICE
+        return None, SendRefusal(INVALID_NOTICE)
     await claims.set_subject(
         project=project, thread_id=thread_id, head_msg_id=head, subject=proposal.group
     )
@@ -725,6 +741,8 @@ __all__ = [
     "INVALID_NOTICE",
     "MALFORMED_ADOPTION",
     "Proposal",
+    "REFUSAL_ALREADY_CLAIMED",
+    "SendRefusal",
     "REQUESTED_TIER",
     "SendClaim",
     "UNSETTLED_NOTICE",

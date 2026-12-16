@@ -509,6 +509,19 @@ def _maybe_append_next(body: str, next_participant: str) -> str:
     return f"{body}\n\n{_NEXT_KEYWORD} {next_participant}"
 
 
+def compose_decision_post(content: str, freeform: str, next_participant: str) -> str:
+    """判断ページ由来の POST が実際に投稿する本文 (``post_message`` の合成をこの 1 関数で行う)。
+
+    「自由記述のみ」の選択肢 (``_FREEFORM_ONLY_VALUE``) を空へ戻し、
+    :func:`_compose_decision_body` で連結し、:func:`_maybe_append_next` で宛先を足す。
+    カード単体の送信 (``chatroom_writes.post_message``) とまとめて承認のプレビュー
+    (``decision_bulk.sent_text``) が共に呼ぶ ∴ 順序と正規化は 1 箇所にしかない。
+    Pinned by tests/unit/test_decision_bulk.py::test_bulk_precedent_card_end_to_end.
+    """
+    working = "" if content == _FREEFORM_ONLY_VALUE else content
+    return _maybe_append_next(_compose_decision_body(working, freeform), next_participant)
+
+
 def _is_parked_to_human(last_msg: dict[str, Any]) -> bool:
     """最終 msg が human 宛の駐機を表しているか。
 
@@ -2706,6 +2719,7 @@ __all__ = [
     # D-35 + D-31 exhaustive fallback (Einstein msg-147 §3)
     "_pick_checked_choice",
     "_FREEFORM_ONLY_VALUE",
+    "compose_decision_post",
     # N-1〜N-8: 「判断待ちではありません」の 3 状態分類 (msg-137)
     "_classify_not_waiting",
     "_is_human_decide",
