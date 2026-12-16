@@ -246,10 +246,20 @@ def test_a_failing_close_does_not_replace_what_the_body_did(lock, monkeypatch):
     """close() releases the descriptor and then reports an error: the body's
     own outcome -- a normal exit, or its exception -- is what the caller sees."""
     real_close = os.close
+    lock_st = os.stat(lock)
+    failed: list[int] = []
 
     def close_then_fail(fd):
+        # Only the descriptor open on the lock file fails.
+        try:
+            st = os.fstat(fd)
+            is_lock = (st.st_dev, st.st_ino) == (lock_st.st_dev, lock_st.st_ino)
+        except OSError:
+            is_lock = False
         real_close(fd)
-        raise OSError(5, "close reported an error")
+        if is_lock:
+            failed.append(fd)
+            raise OSError(5, "close reported an error")
 
     monkeypatch.setattr(exclusive.os, "close", close_then_fail)
 
@@ -261,4 +271,5 @@ def test_a_failing_close_does_not_replace_what_the_body_did(lock, monkeypatch):
             raise ValueError("the body's own error")
 
     monkeypatch.undo()
+    assert len(failed) == 2
     assert probe(lock) == "free"

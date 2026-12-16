@@ -1263,6 +1263,12 @@ def test_an_oserror_inside_the_crash_record_is_recorded_while_held(
 
     assert seen == ["busy", "busy"]
     assert "failed unexpectedly" in result.error
+    # The retry records the deploy's own crash, not the recording error.
+    assert "RuntimeError: odd" in result.error
+    assert "disk full while recording" not in result.error
+    persisted = store.load(result.request_id).result["error"]
+    assert "RuntimeError: odd" in persisted
+    assert "disk full while recording" not in persisted
     assert "Nothing was changed" not in result.error
     assert [s["ok"] for s in result.steps if s["name"] == "exclusive-lock"] == [True]
     assert store.load(result.request_id).status == STATUS_FAILED
@@ -1329,10 +1335,17 @@ def test_a_failing_close_keeps_a_recorded_success(store, wiring, locked_target, 
     from ._flock_probe import probe
 
     real_close = os.close
+    lock_id = _inode(locked_target.exclusive_lock)
+    failed: list[int] = []
 
     def close_then_fail(fd):
+        # Only the descriptor open on the lock file fails; every other
+        # close in the process behaves normally.
+        is_lock = _fd_inode(fd) == lock_id
         real_close(fd)
-        raise OSError(5, "close reported an error")
+        if is_lock:
+            failed.append(fd)
+            raise OSError(5, "close reported an error")
 
     monkeypatch.setattr(runner.exclusive.os, "close", close_then_fail)
     request = _approved(store)
@@ -1340,9 +1353,23 @@ def test_a_failing_close_keeps_a_recorded_success(store, wiring, locked_target, 
     result = runner.run(request.request_id, store=store)
     monkeypatch.undo()
 
+    assert len(failed) == 1
     assert result.ok is True
     assert store.load(request.request_id).status == STATUS_SUCCEEDED
     assert probe(locked_target.exclusive_lock) == "free"
+
+
+def _inode(path) -> tuple[int, int]:
+    st = os.stat(path)
+    return (st.st_dev, st.st_ino)
+
+
+def _fd_inode(fd: int) -> tuple[int, int] | None:
+    try:
+        st = os.fstat(fd)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino)
 
 
 def test_no_registered_target_declares_an_exclusive_lock_yet():

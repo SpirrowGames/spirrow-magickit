@@ -157,6 +157,17 @@ class DeployTarget:
     #: ``test_a_lock_held_by_the_service_refuses_the_deploy_before_the_pin``
     #: and the ``test_the_lock_is_held_*`` tests.
     #:
+    #: The one exception is a crash whose record cannot be written: the
+    #: runner makes two recording attempts while holding the lock, and if
+    #: both fail the error propagates and the lock is released with the
+    #: request still ``running``. The service's own work can then start
+    #: on whatever tree the crash left, before anything records it; the
+    #: next deploy of the target marks the request ``interrupted``. Pinned
+    #: by ``test_a_crash_that_cannot_be_recorded_is_not_recorded_unlocked``
+    #: and ``test_taking_the_lock_reaps_a_deploy_whose_runner_died``. A
+    #: target whose service cannot tolerate that window should not rely
+    #: on this lock alone.
+    #:
     #: The file is the service's: the runner never creates or writes it.
     #: Setting this asserts an installation invariant the runner cannot
     #: check: every ancestor of the path and the lock's own directory are

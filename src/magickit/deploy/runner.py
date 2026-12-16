@@ -17,7 +17,12 @@ before anything that changes state:
    one, take the service's own exclusive lock
    (:mod:`magickit.deploy.exclusive`) without waiting. It is held to the
    end -- diagnosis and the recording of a failure or a crash included
-   -- so the service's own work cannot start on a half-deployed tree
+   -- so the service's own work cannot start on a half-deployed tree.
+   One exception: if recording a crash fails on both of the attempts made
+   while it is held, the error propagates, the lock is released, and the
+   request stays ``running`` until the next deploy of the target reaps it
+   as ``interrupted``. Between those two moments the service's own work
+   can start on whatever tree the crash left
 2. pick the directory to work in -- the *standby* slot for a two-slot
    target (:mod:`magickit.deploy.releases`), the live tree otherwise
 3. pin it to the approved commit -- refuses on a dirty tree, an
@@ -262,12 +267,20 @@ def _crashed_twice(
     """:func:`_crashed`, retried once if recording the crash itself fails.
 
     Called while the locks are still held, so both attempts happen before
-    anything else may touch the target. A second failure propagates.
+    anything else may touch the target. The retry records the *original*
+    crash, ``exc``: the recording error is logged on its own and never
+    stands in for the deploy's diagnosis (tests/unit/test_deploy_runner.py::
+    test_an_oserror_inside_the_crash_record_is_recorded_while_held). A
+    second failure propagates.
     """
     try:
         return _crashed(store, request, target, steps, exc)
-    except Exception as again:  # noqa: BLE001 -- the retry is the handling
-        return _crashed(store, request, target, steps, again)
+    except Exception:  # noqa: BLE001 -- the retry is the handling
+        logger.exception(
+            "Recording the deploy crash failed; retrying while the locks are held",
+            request_id=request.request_id,
+        )
+        return _crashed(store, request, target, steps, exc)
 
 
 def _crashed(
