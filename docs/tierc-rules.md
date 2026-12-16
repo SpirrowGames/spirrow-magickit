@@ -60,7 +60,10 @@
 |---|---|---|
 | `MAGICKIT_TIERC_DOCS_DIR` | （なし） | checkout の場所。空なら `not_configured` |
 | `MAGICKIT_TIERC_DOCS_REF` | `origin/main` | 読む ref |
-| `MAGICKIT_TIERC_DOCS_PATH` | `spirrow-mindwire/spec/tierc_rules.toml` | repo 内のパス（相対・`..` なし） |
+| `MAGICKIT_TIERC_DOCS_PATH` | `docs/platform/tierc_rules.toml` | repo 内のパス（相対・`..` なし） |
+
+- 既定のパスは mindwire 側の既定と同じ（対のスレッド msg-12397 (b)）。config と `core/tierc_rules_source.py` の既定が両方この値であることを `tests/unit/test_tierc_rules_source.py::test_default_path_is_the_canonical_place` で固定している。
+- **移行の注意**：`MAGICKIT_TIERC_DOCS_PATH` を設定している環境では、その値が既定より優先される。値が `docs/platform/tierc_rules.toml` でなければ、設定を消すか、この値に直す。
 
 ## 3.5 判断材料との版の照合（msg-2476 §3）
 
@@ -84,6 +87,10 @@
 - 確かめ方：services ホストで `tests/host/test_tierc_rules_in_service_sandbox.py` を、実際に設定する `MAGICKIT_TIERC_DOCS_DIR` / `_REF` で走らせる（`MAGICKIT_HOST_TESTS=1`）。
 - 読めなかった場合（dubious ownership を含む）は、sandbox に穴を開ける・マウントを足す・`safe.directory`・グループ変更を**ここではしない**。security の判断として別に出す。
 
-## 5. 未記録
+## 5. 同期と鮮度
 
-- Prismind の spirrow-docs 同期間隔（mindwire rev.2 Obj-1-6 の反映時間の記述に要る）は、この repo からは読めない。services ホストで Prismind の設定を確かめて追記する。
+- checkout を同期するのは Prismind のプロセスではなく、services ホストの `spirrow-docs-sync.timer` → `spirrow-docs-sync.service`（oneshot）で、`git pull --ff-only` を打つ（Fermi の確認 msg-2652、2026-12-14）。
+- timer の設定は `OnBootSec=3min`、`OnUnitActiveSec=5min`、`AccuracySec=30s`。つまり**同期を試すのはおよそ 5 分おき**。`AccuracySec=30s` は systemd が起動をまとめる精度の幅の設定で、実際の起動がその幅に収まる保証ではない（負荷や遅延でさらに遅れうる）。
+- spirrow-docs の main に入った変更がこの口に出るのは、**読む ref（既定 `origin/main`）が進んだ後**。ref が進むかどうかは同期サービスの成否と一致しない：`git pull --ff-only` は fetch で `origin/main` を進めた後、ローカルブランチが分岐していると統合で失敗しうるので、同期が失敗扱いでも新しい条文が出ることがある。逆に fetch が読む ref を更新できなければ（通信障害など）、次にその ref が更新されるまで持ち越され（fetch の終了状態とも一致しない）、git の実行時間も別にかかる。**反映までの時間に上限の保証はない**（msg-2789 Obj-4-1）。
+- 版の鮮度の目安は応答の `fetch_head_mtime`（最後に fetch した時刻の目安。同期した時刻・ref が更新された時刻そのものではない。§2）。
+- checkout の場所は `MAGICKIT_TIERC_DOCS_DIR` で設定する。実際の値は [[platform:infra-registry]] を正本とし、ここには書かない。

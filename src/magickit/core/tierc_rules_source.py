@@ -40,9 +40,14 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-#: Default ref and path (msg-2476 §1; the path matches mindwire rev.2 Obj-1-7).
+#: Default ref and path (msg-2476 §1). The path is the canonical file's place
+#: in spirrow-docs, the same default mindwire uses (spirrow-mindwire
+#: T-tierc-rules-source-in-spirrow-docs msg-12397 (b); this thread msg-2790).
+#: ``magickit.config.Settings.tierc_docs_path`` takes its default from here;
+#: both are pinned to the literal by
+#: tests/unit/test_tierc_rules_source.py::test_default_path_is_the_canonical_place.
 DEFAULT_REF = "origin/main"
-DEFAULT_PATH = "spirrow-mindwire/spec/tierc_rules.toml"
+DEFAULT_PATH = "docs/platform/tierc_rules.toml"
 
 #: Per git invocation. Pinned by
 #: tests/unit/test_tierc_rules_source.py::test_git_timeout_is_unavailable.
