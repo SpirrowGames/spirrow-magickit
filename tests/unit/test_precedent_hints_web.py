@@ -870,8 +870,9 @@ async def test_infer_malformed_response(monkeypatch, reply):
     inst = _patch_lexora(monkeypatch, reply=reply)
     v = await ph.infer({"question": "q?"}, precs, settings=_infer_settings())
     assert v.matches == ()
-    # JSON が無い・壊れている・results が配列でない → 照合の失敗 (置かれない)
-    assert v.error is not None
+    # JSON が無い・壊れている・results が配列でない → 照合の失敗 (置かれない)。
+    # 偶然の例外名ではなく、形の不正として弾かれたことを確かめる。
+    assert v.error == core.MALFORMED_RESPONSE
     assert inst[0].closed
 
 
