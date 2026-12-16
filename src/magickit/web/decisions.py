@@ -217,6 +217,13 @@ _NEXT_TARGET_RE = re.compile(
 _HUMAN_IDENTITIES = frozenset(chatroom_tools.HUMAN_IDENTITY_NAMES)
 
 
+def _short_str_or_none(value: Any, limit: int = 200) -> str | None:
+    """空でない ``limit`` 字以下の文字列ならそのまま、それ以外は ``None``。"""
+    if isinstance(value, str) and value.strip() and len(value) <= limit:
+        return value.strip()
+    return None
+
+
 def _is_error(result: dict[str, Any]) -> bool:
     """Conclair は failure を error envelope で返す (success flag ではない)。
 
@@ -1233,6 +1240,7 @@ async def _render_decision_page(
     thread_id: str,
     submitted: dict[str, Any] | None = None,
     post_error_message: str | None = None,
+    adopt_proposal_id: str = "",
 ) -> Response:
     """R-9 (msg-186 §2): single source of truth for the decision page render.
 
@@ -1399,6 +1407,7 @@ async def _render_decision_page(
         submitted_next_participant_value=submitted_next_participant_value,
         submitted_label=submitted_label,
         submitted_ack_target=submitted_ack_target,
+        adopt_proposal_id=adopt_proposal_id,
     )
 
 
@@ -1514,6 +1523,7 @@ async def build_judgement_context(
     submitted_next_participant_value: str = "",
     submitted_label: Any = None,
     submitted_ack_target: str = "",
+    adopt_proposal_id: str = "",
 ) -> dict[str, Any]:
     """``mode="judgement"`` の描画 context を組む。
 
@@ -1594,6 +1604,26 @@ async def build_judgement_context(
             submitted=submitted_label if is_post_rerender else None,
         )
 
+    # 判例のヒント (T-precedent-hints-on-decision-cards 設計 v4 C)。新鮮な材料で、
+    # 書けるスレッドのときだけ。提案・参考・定型文・送信権の状態を 1 つの関数
+    # (web/decision_precedent_hints.card_hints) が組む ∴ 送信前の検証と同じ
+    # 中身になる。失敗しても画面は止めない (ヒント無しで出す)。
+    precedent_hints = None
+    if material_state == "fresh" and thread_write_state == "open":
+        from magickit.web import decision_precedent_hints as _dph_web
+
+        try:
+            precedent_hints = await _dph_web.card_hints(
+                project, thread_id, material, messages, thread_meta, participant_choices
+            )
+            await _dph_web.record_shown(project, thread_id, precedent_hints)
+        except Exception as e:  # noqa: BLE001 - ヒントは上乗せ
+            logger.warning(
+                "precedent hints unavailable", project=project, thread_id=thread_id,
+                error=str(e),
+            )
+            precedent_hints = None
+
     recommendation = (material_for_render or {}).get("recommendation") or None
     # 送られた宛先が候補に無かったとき、その名前 (選び直しを促す 1 行に使う)。
     next_reselect = ""
@@ -1634,6 +1664,31 @@ async def build_judgement_context(
             fallback=next_fallback,
         )
 
+    # 「提案を下書きに使う」(T-precedent-hints-on-decision-cards 設計 v4 C)。
+    # GET ``?adopt=<proposal_id>`` で来たとき、今の提案と同じ id なら、
+    # 自由記述のみ・下書き・宛先をフォームに入れ、hidden ``_adopted_proposal``
+    # を有効にして描く。入れるのはこの分岐だけ (JS は使わない)。id が合わない・
+    # 提案が無い・送信権がある → 入れずに無効の文を出す。
+    # Pinned by tests/unit/test_precedent_hints_web.py::test_draft_adoption_prefills_form.
+    adopted_value = ""
+    if adopt_proposal_id and not is_post_rerender:
+        from magickit.web import decision_precedent_hints as _dph_web
+
+        ph_proposal = precedent_hints.proposal if precedent_hints is not None else None
+        if (
+            precedent_hints is not None
+            and precedent_hints.buttons
+            and ph_proposal is not None
+            and ph_proposal.proposal_id == adopt_proposal_id
+        ):
+            checked_choice_value = ph_proposal.option_id
+            content_value = ph_proposal.option_id
+            freeform_value = ph_proposal.body
+            selected_target = ph_proposal.target
+            adopted_value = ph_proposal.adopted_value
+        else:
+            post_error_message = _dph_web.ADOPT_STALE_NOTICE
+
     spawn_ctx = spawnability_context(
         material, participant_choices, selected_target, submitted_ack_target,
         body=_compose_decision_body(
@@ -1660,7 +1715,8 @@ async def build_judgement_context(
         "next_hints": next_hints,
         "next_fallback": next_fallback,
         # 入力を保ったまま再描画したときは、select も人の入力として扱う。
-        "next_touched": is_post_rerender,
+        "next_touched": is_post_rerender or bool(adopted_value),
+        "adopted_value": adopted_value,
         "next_reselect": next_reselect,
         "error_message": post_error_message,
         "material_state": material_state,
@@ -1678,6 +1734,7 @@ async def build_judgement_context(
         "thread_write_state": thread_write_state,
         "thread_status": str(thread_meta.get("status") or ""),
         "esc": esc_fields,
+        "precedent_hints": precedent_hints,
         # 送信が成功したあとの着地先。やることに戻る (スレッドへは飛ばない)。
         # やることの右ペインでは inbox.js が今のタブ・絞り込みに書き換える。
         "return_to": RETURN_TO_INBOX,
@@ -1703,6 +1760,7 @@ async def _render_judgement_view(
     submitted_next_participant_value: str,
     submitted_label: Any = None,
     submitted_ack_target: str = "",
+    adopt_proposal_id: str = "",
 ) -> Response:
     """Render the ``mode="judgement"`` branch for both GET and POST re-render.
 
@@ -1722,6 +1780,7 @@ async def _render_judgement_view(
         submitted_next_participant_value=submitted_next_participant_value,
         submitted_label=submitted_label,
         submitted_ack_target=submitted_ack_target,
+        adopt_proposal_id=adopt_proposal_id,
     )
     return templates.TemplateResponse(
         request,
@@ -1949,7 +2008,7 @@ async def _render_decision_error_page(
 
 @router.get("/dashboard/decisions/{project}/{thread_id}", response_class=HTMLResponse)
 async def decision_page(
-    request: Request, project: str, thread_id: str
+    request: Request, project: str, thread_id: str, adopt: str = ""
 ) -> Response:
     """D-26' の 4 分岐で判断ページを返す (spec §1)。
 
@@ -1974,6 +2033,7 @@ async def decision_page(
         thread_id=thread_id,
         submitted=None,
         post_error_message=None,
+        adopt_proposal_id=adopt,
     )
 
 
@@ -2285,6 +2345,13 @@ async def put_decision_material(
             "InvalidMaterialPayload",
             "precedents_hash must match ^pv1:[0-9a-f]{64}$ when present",
         )
+    # mindwire #684 の ``human_stop`` / ``human_stop_pr_ref`` (T-precedent-
+    # hints-on-decision-cards)。任意。短い文字列だけを受け、それ以外の型は
+    # 送られなかったのと同じに扱う (400 にしない: 知らないキーを無視して
+    # きた従来の挙動を崩さない)。値の解釈は判例のヒントの側
+    # (core/decision_precedent_hints.template_for) が行う。
+    human_stop = _short_str_or_none(body.get("human_stop"))
+    human_stop_pr_ref = _short_str_or_none(body.get("human_stop_pr_ref"))
     # PUT のたびにこの PUT の値で照合し直す。``rules_commit`` が無ければ
     # NULL (前の PUT の結果を持ち越さない、msg-2476 Obj-1-3)。照合は保存を
     # 止めない (fail-open、mindwire D-34 に合わせる)。``verify_rules_commit``
@@ -2318,6 +2385,8 @@ async def put_decision_material(
             rules=rules,
             spawn_blocked=spawn_blocked,
             precedents_hash=precedents_hash,
+            human_stop=human_stop,
+            human_stop_pr_ref=human_stop_pr_ref,
             rules_commit=rules_commit,
             rules_verified=rules_verified,
             question=question,
@@ -2363,6 +2432,19 @@ async def put_decision_material(
         project,
         thread_id,
         {"head_msg_id": head_msg_id, "question": question, "options": options},
+    )
+    # 判例の照合も裏で始める (設定が有効なときだけ、web/decision_precedent_hints.py)。
+    from magickit.web import decision_precedent_hints
+
+    decision_precedent_hints.schedule_for_material(
+        project,
+        thread_id,
+        {
+            "head_msg_id": head_msg_id, "question": question, "options": options,
+            "stop_reason": stop_reason, "parked_lane": parked_lane,
+            "protocol_violation": protocol_violation, "human_stop": human_stop,
+            "human_stop_pr_ref": human_stop_pr_ref, "spawn_blocked": spawn_blocked,
+        },
     )
 
     return JSONResponse(status_code=200, content=result)

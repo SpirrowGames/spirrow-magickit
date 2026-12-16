@@ -66,6 +66,11 @@ _LATE_COLUMNS = (
     # discretion-precedents B-6、設計 v1 msg-2312)。mindwire が送るまで NULL。
     # 形だけを HTTP 層で確かめ、magickit は値を解釈しない。
     ("precedents_hash", "TEXT"),
+    # mindwire #684 の停止の分類 (``already_reviewed`` / ``guard_i_redirect``)
+    # と R6 の PR 参照 (T-precedent-hints-on-decision-cards 設計 v2〜v5)。
+    # 送られるまで NULL。PUT のたびに上書きし、前の値を持ち越さない。
+    ("human_stop", "TEXT"),
+    ("human_stop_pr_ref", "TEXT"),
 )
 
 #: ``decision_material_heads`` に後から足した列 (同じ guarded ADD COLUMN)。
@@ -297,6 +302,8 @@ class DecisionMaterialStore:
         rules_commit: str | None = None,
         rules_verified: str | None = None,
         precedents_hash: str | None = None,
+        human_stop: str | None = None,
+        human_stop_pr_ref: str | None = None,
         options: list[dict[str, Any]] | None,
         recommendation: str | None,
         recommendation_reason: str | None,
@@ -388,8 +395,9 @@ class DecisionMaterialStore:
                     parked_lane, operator_task, protocol_violation, jev_json,
                     rules_hash, spawn_blocked_json, precedents_hash, question,
                     options_json, recommendation, recommendation_reason,
-                    unknowns_json, stored_at, rules_commit, rules_verified
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    unknowns_json, stored_at, rules_commit, rules_verified,
+                    human_stop, human_stop_pr_ref
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     project,
@@ -412,6 +420,8 @@ class DecisionMaterialStore:
                     stored_at,
                     rules_commit,
                     rules_verified,
+                    human_stop,
+                    human_stop_pr_ref,
                 ),
             )
             await conn.commit()
@@ -540,7 +550,8 @@ class DecisionMaterialStore:
                        parked_lane, operator_task, protocol_violation, jev_json,
                        rules_hash, spawn_blocked_json, precedents_hash, question,
                        options_json, recommendation, recommendation_reason,
-                       unknowns_json, stored_at, rules_commit, rules_verified
+                       unknowns_json, stored_at, rules_commit, rules_verified,
+                       human_stop, human_stop_pr_ref
                 FROM decision_materials
                 WHERE project = ? AND thread_id = ?
                 """,
@@ -567,6 +578,8 @@ class DecisionMaterialStore:
             "rules_commit": row["rules_commit"],
             "rules_verified": row["rules_verified"],
             "precedents_hash": row["precedents_hash"],
+            "human_stop": row["human_stop"],
+            "human_stop_pr_ref": row["human_stop_pr_ref"],
             "spawn_blocked": (
                 json.loads(row["spawn_blocked_json"])
                 if row["spawn_blocked_json"]
