@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -230,7 +231,10 @@ def _load_conclair_contract(
     copy matches the hash in its provenance file (taken over the text with
     line endings normalised to LF, as ``test_identity_normalize_port.py``
     does), and every case is well formed -- every field present, every input
-    and replay value of the type the contract names, no key twice. The
+    and replay value of the type the contract names, a ``stored`` case with
+    a null ``refused`` and a ``refused`` case with an object carrying an int
+    ``status`` and a str ``error`` (their values are Conclair's), no key
+    twice. The
     rejections are pinned by
     ``tests/unit/test_close_authority.py::test_a_malformed_conclair_contract_is_refused``.
 
@@ -259,7 +263,7 @@ def _load_conclair_contract(
         where = f"cases[{index}]"
         case = _required(entry, "case", where)
         outcome = _required(entry, "outcome", where)
-        _required(entry, "refused", where)
+        refusal = _required(entry, "refused", where)
         replay = _required(entry, "replay", where)
         relation = _required(case, "owner_relation", f"{where}.case")
         override = _required(case, "owner_override", f"{where}.case")
@@ -271,6 +275,8 @@ def _load_conclair_contract(
         if not _is_str_or_none(sanction_kind):
             pytest.fail(f"Conclair contract: {where}.case.sanction_kind is {sanction_kind!r}")
         if outcome == "stored":
+            if refusal is not None:
+                pytest.fail(f"Conclair contract: {where} is stored but has a refusal {refusal!r}")
             stored_override = _required(replay, "owner_override", f"{where}.replay")
             stored_kind = _required(replay, "close_sanction_kind", f"{where}.replay")
             if not _is_bool(stored_override):
@@ -284,6 +290,14 @@ def _load_conclair_contract(
         elif outcome == "refused":
             if replay is not None:
                 pytest.fail(f"Conclair contract: {where} is refused but has a replay {replay!r}")
+            # The shape only (PR #181 gate round 1, Obj-2): which status and
+            # error Conclair answers with is Conclair's contract to keep.
+            status = _required(refusal, "status", f"{where}.refused")
+            error = _required(refusal, "error", f"{where}.refused")
+            if type(status) is not int:
+                pytest.fail(f"Conclair contract: {where}.refused.status is {status!r}")
+            if type(error) is not str:
+                pytest.fail(f"Conclair contract: {where}.refused.error is {error!r}")
         else:
             pytest.fail(f"Conclair contract: {where}.outcome is {outcome!r}")
         key: ConclairKey = (relation, override, sanction_kind)
@@ -291,6 +305,25 @@ def _load_conclair_contract(
             pytest.fail(f"Conclair contract: {where} repeats the key {key!r}")
         out[key] = entry
     return out
+
+
+def _producer_key(author: str, thread: dict[str, Any], result: dict[str, Any]) -> ConclairKey:
+    """The contract key for what ``_enforce_close_policies`` sends Conclair.
+
+    Its values are held to the same types the loader holds the fixture to
+    (PR #181 gate round 1, Obj-1): an ``owner_override`` of 1 / 0 would
+    otherwise hash equal to the fixture's ``true`` / ``false`` and pass the
+    lookup. Pinned by
+    ``tests/unit/test_close_authority.py::test_a_producer_value_outside_the_contract_types_is_refused``.
+    """
+    override = result["owner_override"]
+    if not _is_bool(override):
+        pytest.fail(f"producer owner_override is {override!r}, not a boolean")
+    sanction = result["close_sanction"]
+    kind = None if sanction is None else sanction["kind"]
+    if not _is_str_or_none(kind):
+        pytest.fail(f"producer close_sanction kind is {kind!r}, not a string or null")
+    return ("author" if author == thread["owner"] else "other", override, kind)
 
 
 def _write_contract(tmp_path: Path, data: Any) -> tuple[Path, Path]:
@@ -307,42 +340,73 @@ def _good_contract() -> dict[str, Any]:
     return json.loads(_CONCLAIR_CONTRACT.read_text(encoding="utf-8"))
 
 
+def _stored(data: dict[str, Any]) -> dict[str, Any]:
+    # Picked by outcome, not position: case order is not part of the contract.
+    return next(c for c in data["cases"] if c["outcome"] == "stored")
+
+
+def _refused(data: dict[str, Any]) -> dict[str, Any]:
+    return next(c for c in data["cases"] if c["outcome"] == "refused")
+
+
 def _break_int_override(data: dict[str, Any]) -> None:
-    data["cases"][0]["case"]["owner_override"] = 0
+    _stored(data)["case"]["owner_override"] = 0
 
 
 def _break_missing_replay(data: dict[str, Any]) -> None:
-    refused = next(c for c in data["cases"] if c["outcome"] == "refused")
-    del refused["replay"]
+    del _refused(data)["replay"]
 
 
 def _break_missing_sanction_kind(data: dict[str, Any]) -> None:
-    del data["cases"][0]["case"]["sanction_kind"]
+    del _stored(data)["case"]["sanction_kind"]
 
 
 def _break_missing_stored_kind(data: dict[str, Any]) -> None:
-    del data["cases"][0]["replay"]["close_sanction_kind"]
+    del _stored(data)["replay"]["close_sanction_kind"]
 
 
 def _break_relation(data: dict[str, Any]) -> None:
-    data["cases"][0]["case"]["owner_relation"] = "none"
+    _stored(data)["case"]["owner_relation"] = "none"
 
 
 def _break_outcome(data: dict[str, Any]) -> None:
-    data["cases"][0]["outcome"] = "accepted"
+    _stored(data)["outcome"] = "accepted"
 
 
 def _break_int_stored_override(data: dict[str, Any]) -> None:
-    data["cases"][0]["replay"]["owner_override"] = 1
+    _stored(data)["replay"]["owner_override"] = 1
 
 
 def _break_refused_with_replay(data: dict[str, Any]) -> None:
-    refused = next(c for c in data["cases"] if c["outcome"] == "refused")
-    refused["replay"] = {"owner_override": False, "close_sanction_kind": None}
+    _refused(data)["replay"] = {"owner_override": False, "close_sanction_kind": None}
+
+
+def _break_refused_without_refusal(data: dict[str, Any]) -> None:
+    _refused(data)["refused"] = None
+
+
+def _break_refusal_missing_status(data: dict[str, Any]) -> None:
+    del _refused(data)["refused"]["status"]
+
+
+def _break_refusal_missing_error(data: dict[str, Any]) -> None:
+    del _refused(data)["refused"]["error"]
+
+
+def _break_refusal_status_type(data: dict[str, Any]) -> None:
+    _refused(data)["refused"]["status"] = "409"
+
+
+def _break_refusal_error_type(data: dict[str, Any]) -> None:
+    _refused(data)["refused"]["error"] = None
+
+
+def _break_stored_with_refusal(data: dict[str, Any]) -> None:
+    _stored(data)["refused"] = {"status": 409, "error": "ChatroomIntegrityError"}
 
 
 def _break_duplicate(data: dict[str, Any]) -> None:
-    data["cases"].append(json.loads(json.dumps(data["cases"][0])))
+    data["cases"].append(json.loads(json.dumps(_stored(data))))
 
 
 def _break_schema(data: dict[str, Any]) -> None:
@@ -360,6 +424,12 @@ def _break_schema(data: dict[str, Any]) -> None:
         (_break_outcome, "outcome is 'accepted'"),
         (_break_int_stored_override, "replay.owner_override is 1"),
         (_break_refused_with_replay, "is refused but has a replay"),
+        (_break_refused_without_refusal, "refused is not an object"),
+        (_break_refusal_missing_status, "has no field 'status'"),
+        (_break_refusal_missing_error, "has no field 'error'"),
+        (_break_refusal_status_type, "refused.status is '409'"),
+        (_break_refusal_error_type, "refused.error is None"),
+        (_break_stored_with_refusal, "is stored but has a refusal"),
         (_break_duplicate, "repeats the key"),
         (_break_schema, "schema"),
     ],
@@ -382,12 +452,32 @@ def test_a_conclair_contract_edited_after_copying_is_refused(tmp_path: Path) -> 
         _load_conclair_contract(contract, provenance)
 
 
+@pytest.mark.parametrize("override", [1, 0])
+def test_a_producer_value_outside_the_contract_types_is_refused(override: int) -> None:
+    """An int override must not look up the fixture's boolean case."""
+    thread = {"owner": "human"}
+    result = {"owner_override": override, "close_sanction": None}
+    with pytest.raises(pytest.fail.Exception, match=f"owner_override is {override}"):
+        _producer_key("human", thread, result)
+
+
+def test_a_producer_sanction_kind_outside_the_contract_types_is_refused() -> None:
+    result = {"owner_override": True, "close_sanction": {"kind": 3}}
+    with pytest.raises(pytest.fail.Exception, match="kind is 3"):
+        _producer_key("human", {"owner": "human"}, result)
+
+
 def test_the_conclair_contract_copy_names_its_source() -> None:
+    """The provenance says where the copy came from. Which commit that is
+    lives in the provenance file alone (PR #181 gate round 1, Obj-5): a
+    refresh edits that file and the fixture, not this test. The hash ties the
+    copy to the provenance; that the bytes are the named commit's was checked
+    when copying (``git show <commit>:<path>``) and is not re-checked here."""
     provenance = json.loads(_CONCLAIR_PROVENANCE.read_text(encoding="utf-8"))
     assert provenance["source_repo"] == "spirrow-conclair"
     assert provenance["source_path"] == "contracts/replay_check_close_records.v1.json"
-    assert provenance["source_commit"] == "37950a623f07d76743d7d1f82ba6a02c6d00423b"
-    assert provenance["source_pr"] == 46
+    assert re.fullmatch(r"[0-9a-f]{40}", provenance["source_commit"])
+    assert type(provenance["source_pr"]) is int
     assert _load_conclair_contract()
 
 
@@ -405,7 +495,9 @@ async def test_it_agrees_with_the_close_policies_on_every_allowed_close() -> Non
     not checked, and both are counted:
 
     - the ones the contract marks ``refused`` (a non-owner with no override):
-      Conclair stores nothing, so there is nothing to replay;
+      Conclair stores nothing, so there is nothing to replay. The matrix does
+      reach them (1905 rows, measured at e444009 on 2026-12-16), and
+      ``refused > 0`` keeps that path from silently disappearing;
     - the ``owner_none`` rows: ``threads.owner`` is NOT NULL in Conclair, so
       a close on an ownerless thread is never stored (msg-2740 §4). Only that
       golden kind may be ownerless; any other ownerless proceed row fails.
@@ -435,12 +527,7 @@ async def test_it_agrees_with_the_close_policies_on_every_allowed_close() -> Non
                     )
                 ownerless += 1
                 continue
-            sanction = result["close_sanction"]
-            key: ConclairKey = (
-                "author" if author == thread["owner"] else "other",
-                result["owner_override"],
-                None if sanction is None else sanction["kind"],
-            )
+            key = _producer_key(author, thread, result)
             if key not in contract:
                 pytest.fail(
                     f"no Conclair contract case for key {key!r} "
@@ -464,6 +551,7 @@ async def test_it_agrees_with_the_close_policies_on_every_allowed_close() -> Non
     assert checked > 0
     assert unclaimed > 0
     assert ownerless > 0
+    assert refused > 0
 
 
 async def test_the_human_replay_passes_even_after_the_owner_changes() -> None:
