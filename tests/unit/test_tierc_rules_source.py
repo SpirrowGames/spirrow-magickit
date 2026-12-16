@@ -452,11 +452,11 @@ def test_non_promisor_remote_setting_is_served(docs: Docs) -> None:
 
 # --- default path (msg-2790 §1-2, Obj-4-3) ------------------------------------
 
-CANONICAL_PATH = "docs/platform/tierc_rules.toml"
-
-
 def test_default_path_is_the_canonical_place(monkeypatch: pytest.MonkeyPatch) -> None:
     """config's default and the source's default are both the literal path.
+
+    ``RULES_PATH`` is this module's own literal, independent of production
+    constants.
 
     Compared to the literal, not only to each other: if both took the same
     wrong value from one constant, a mutual-agreement check would still pass.
@@ -466,11 +466,11 @@ def test_default_path_is_the_canonical_place(monkeypatch: pytest.MonkeyPatch) ->
     for name in ("MAGICKIT_TIERC_DOCS_DIR", "MAGICKIT_TIERC_DOCS_REF", "MAGICKIT_TIERC_DOCS_PATH"):
         monkeypatch.delenv(name, raising=False)
 
-    assert src.DEFAULT_PATH == CANONICAL_PATH
-    assert Settings.model_fields["tierc_docs_path"].default == CANONICAL_PATH
+    assert src.DEFAULT_PATH == RULES_PATH
+    assert Settings.model_fields["tierc_docs_path"].default == RULES_PATH
     settings = Settings()
-    assert settings.tierc_docs_path == CANONICAL_PATH
+    assert settings.tierc_docs_path == RULES_PATH
     assert settings.tierc_docs_path == src.DEFAULT_PATH
     assert TierCRulesSource.from_settings(
         settings.model_copy(update={"tierc_docs_dir": "/x"})
-    ).path == CANONICAL_PATH
+    ).path == RULES_PATH
