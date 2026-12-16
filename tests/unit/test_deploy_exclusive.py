@@ -1,8 +1,7 @@
 """``exclusive.hold``: non-blocking, fail-closed, and never leaks the lock.
 
-Lock state is always judged from another process (``_flock_probe``):
-flock is per open file description, so asking from inside the process
-under test would not tell a held lock from a leaked descriptor.
+Lock state is judged from another process (``_flock_probe``), which is
+what the service is: another program locking the same file.
 """
 
 from __future__ import annotations
@@ -10,6 +9,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -18,7 +18,7 @@ from magickit.deploy import exclusive
 from magickit.deploy.exclusive import ExclusiveLockError, hold
 
 from ._deploy_marks import requires_real_flock
-from ._flock_probe import Holder, probe
+from ._flock_probe import HOLDER_LIFETIME_S, Holder, probe
 
 requires_mkfifo = pytest.mark.skipif(
     not hasattr(os, "mkfifo"), reason="FIFOs are a POSIX filesystem object"
@@ -66,10 +66,14 @@ def test_the_lock_is_held_inside_the_block_and_free_after(lock):
 
 @requires_real_flock
 def test_a_lock_held_by_the_service_is_refused_without_waiting(lock):
+    # Bounded by the holder's lifetime: a hold() that waited would get the
+    # lock once the holder gave up, run the body, and fail here.
     with Holder(lock):
+        started = time.monotonic()
         with pytest.raises(ExclusiveLockError, match="held by another process"):
             with hold(lock):
                 pytest.fail("the body must not run")
+        assert time.monotonic() - started < HOLDER_LIFETIME_S / 2
     assert probe(lock) == "free"
 
 
@@ -233,5 +237,28 @@ def test_every_failure_while_taking_closes_the_descriptor(lock, monkeypatch, clo
         with hold(lock):
             pass
     assert opened and closed == opened
+    monkeypatch.undo()
+    assert probe(lock) == "free"
+
+
+@requires_real_flock
+def test_a_failing_close_does_not_replace_what_the_body_did(lock, monkeypatch):
+    """close() releases the descriptor and then reports an error: the body's
+    own outcome -- a normal exit, or its exception -- is what the caller sees."""
+    real_close = os.close
+
+    def close_then_fail(fd):
+        real_close(fd)
+        raise OSError(5, "close reported an error")
+
+    monkeypatch.setattr(exclusive.os, "close", close_then_fail)
+
+    with hold(lock):
+        pass
+
+    with pytest.raises(ValueError, match="the body's own"):
+        with hold(lock):
+            raise ValueError("the body's own error")
+
     monkeypatch.undo()
     assert probe(lock) == "free"

@@ -1,8 +1,10 @@
 """Ask a *separate process* whether a file's flock is free.
 
-flock is per open file description, so the only answer that means "the
-runner still holds it" or "the runner let go of it" is one taken from
-outside the process under test. Used by the exclusive-lock tests.
+flock is per open file description, so an independent open in the same
+process would conflict too; a separate process is used because it is
+what the service is -- another program locking the same file -- and it
+cannot share anything with the runner by accident. Used by the
+exclusive-lock tests.
 """
 
 from __future__ import annotations
@@ -22,15 +24,21 @@ else:
     print("free")
 """
 
+#: How long a :class:`Holder` keeps the lock at most. Bounded on purpose:
+#: if the code under test ever waited for the lock instead of refusing
+#: it, the holder lets go after this long, the waiter gets the lock, and
+#: the test fails on that -- rather than both sides waiting forever.
+HOLDER_LIFETIME_S = 15.0
+
 #: The holder mimics the service side: opens read-write, as a service's
 #: own run lock would, takes the flock, says so, and keeps it until its
-#: stdin closes.
+#: stdin closes or HOLDER_LIFETIME_S passes, whichever is first.
 _HOLDER = """
-import fcntl, os, sys
+import fcntl, os, select, sys
 fd = os.open(sys.argv[1], os.O_RDWR | os.O_CLOEXEC)
 fcntl.flock(fd, fcntl.LOCK_EX)
 print("held", flush=True)
-sys.stdin.read()
+select.select([sys.stdin], [], [], float(sys.argv[2]))
 """
 
 
@@ -55,7 +63,7 @@ class Holder:
 
     def __enter__(self) -> Holder:
         self.proc = subprocess.Popen(
-            [sys.executable, "-I", "-c", _HOLDER, str(self.path)],
+            [sys.executable, "-I", "-c", _HOLDER, str(self.path), str(HOLDER_LIFETIME_S)],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             text=True,

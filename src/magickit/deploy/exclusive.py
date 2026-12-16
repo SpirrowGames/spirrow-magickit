@@ -30,6 +30,10 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
+from magickit.utils.logging import get_logger
+
+logger = get_logger(__name__)
+
 
 class ExclusiveLockError(Exception):
     """The target's exclusive lock could not be taken. Nothing was held.
@@ -60,8 +64,21 @@ def hold(path: Path) -> Iterator[None]:
     (``tests/unit/test_deploy_exclusive.py::
     test_a_refusal_after_the_flock_releases_it_while_the_process_lives``).
 
-    The descriptor is ``O_CLOEXEC``, so nothing the runner starts while
-    holding it inherits the lock and outlives the runner with it.
+    The descriptor is ``O_CLOEXEC``, which closes it in a child at a
+    successful ``exec``. It does nothing for a child that forks without
+    exec'ing: such a child keeps the open file description, and the lock
+    with it, after the runner closes its descriptor. Measured at the
+    commit that added this paragraph, on 2026-12-16, by searching
+    ``src/magickit/deploy/`` for ``os.fork`` and ``multiprocessing``: no
+    hits, so the deploy code started children only through
+    :mod:`subprocess`, which execs.
+
+    An error from closing the descriptor is logged, not raised. Linux
+    releases the descriptor even when ``close`` reports an error
+    (close(2)), and raising here would replace the body's own exception -- or turn a
+    deploy whose result is already recorded into a crash
+    (``tests/unit/test_deploy_exclusive.py::
+    test_a_failing_close_does_not_replace_what_the_body_did``).
     """
     try:
         import fcntl
@@ -110,4 +127,7 @@ def hold(path: Path) -> Iterator[None]:
             raise ExclusiveLockError(f"cannot lock {path}: {exc}") from exc
         yield
     finally:
-        os.close(fd)
+        try:
+            os.close(fd)
+        except OSError:
+            logger.exception("Closing the exclusive lock descriptor failed", path=str(path))

@@ -19,6 +19,7 @@ holding are:
 from __future__ import annotations
 
 import dataclasses
+import os
 import subprocess
 import sys
 from contextlib import contextmanager
@@ -1103,10 +1104,16 @@ def test_a_target_without_an_exclusive_lock_records_no_such_step(store, wiring):
 def test_a_lock_held_by_the_service_refuses_the_deploy_before_the_pin(
     store, wiring, locked_target
 ):
-    from ._flock_probe import Holder
+    import time
 
+    from ._flock_probe import HOLDER_LIFETIME_S, Holder
+
+    # Bounded by the holder's lifetime: a runner that waited for the lock
+    # would get it once the holder gave up, deploy, and fail the asserts.
     with Holder(locked_target.exclusive_lock):
+        started = time.monotonic()
         result = runner.run(_approved(store).request_id, store=store)
+        assert time.monotonic() - started < HOLDER_LIFETIME_S / 2
 
     assert result.ok is False
     assert "Nothing was changed" in result.error
@@ -1157,16 +1164,18 @@ def test_the_lock_is_held_through_a_failed_restart_and_its_diagnosis(
     store, wiring, locked_target, monkeypatch
 ):
     lock = locked_target.exclusive_lock
-    seen: list[str] = []
-    monkeypatch.setattr(runner, "_restart", _probe_into(seen, lock, (False, "unit failed")))
+    at_restart: list[str] = []
+    at_diagnosis: list[str] = []
+    monkeypatch.setattr(runner, "_restart", _probe_into(at_restart, lock, (False, "unit failed")))
     monkeypatch.setattr(runner, "_is_active", lambda unit: False)
-    monkeypatch.setattr(runner, "_diagnose", _probe_into(seen, lock, "diagnosis"))
+    monkeypatch.setattr(runner, "_diagnose", _probe_into(at_diagnosis, lock, "diagnosis"))
     from ._flock_probe import probe
 
     result = runner.run(_approved(store).request_id, store=store)
 
     assert result.ok is False
-    assert seen and set(seen) == {"busy"}
+    assert at_restart == ["busy"]
+    assert at_diagnosis == ["busy"]
     assert probe(lock) == "free"
 
 
@@ -1229,30 +1238,110 @@ def test_an_oserror_while_held_is_a_crash_not_a_lock_refusal(
 
 
 @requires_real_flock
-def test_an_oserror_inside_the_crash_record_is_not_a_lock_refusal(
+def test_an_oserror_inside_the_crash_record_is_recorded_while_held(
     store, wiring, locked_target, monkeypatch
 ):
+    """The first attempt to record the crash fails; the retry happens --
+    and succeeds -- with the lock still held, never after letting go."""
     from ._flock_probe import probe
 
+    lock = locked_target.exclusive_lock
     monkeypatch.setattr(runner, "_restart", MagicMock(side_effect=RuntimeError("odd")))
     real_fail = runner._fail
-    raised: list[bool] = []
+    seen: list[str] = []
 
     def failing_once(*args, **kwargs):
-        if "failed unexpectedly" in kwargs.get("error", "") and not raised:
-            raised.append(True)
-            raise OSError("disk full while recording")
+        if "failed unexpectedly" in kwargs.get("error", ""):
+            seen.append(probe(lock))
+            if len(seen) == 1:
+                raise OSError("disk full while recording")
         return real_fail(*args, **kwargs)
 
     monkeypatch.setattr(runner, "_fail", failing_once)
 
     result = runner.run(_approved(store).request_id, store=store)
 
-    assert raised == [True]
+    assert seen == ["busy", "busy"]
     assert "failed unexpectedly" in result.error
     assert "Nothing was changed" not in result.error
     assert [s["ok"] for s in result.steps if s["name"] == "exclusive-lock"] == [True]
     assert store.load(result.request_id).status == STATUS_FAILED
+    assert probe(lock) == "free"
+
+
+@requires_real_flock
+def test_a_crash_that_cannot_be_recorded_is_not_recorded_unlocked(
+    store, wiring, locked_target, monkeypatch
+):
+    """Both held attempts fail: the error escapes rather than a third
+    attempt being made after the lock is released. The request stays
+    `running`, for the next deploy to reap as `interrupted`."""
+    from ._flock_probe import probe
+
+    lock = locked_target.exclusive_lock
+    monkeypatch.setattr(runner, "_restart", MagicMock(side_effect=RuntimeError("odd")))
+    seen: list[str] = []
+
+    def always_failing(*args, **kwargs):
+        seen.append(probe(lock))
+        raise OSError("disk gone")
+
+    monkeypatch.setattr(runner, "_fail", always_failing)
+    request = _approved(store)
+
+    with pytest.raises(OSError, match="disk gone"):
+        runner.run(request.request_id, store=store)
+
+    assert seen == ["busy", "busy"]
+    assert store.load(request.request_id).status == records.STATUS_RUNNING
+    assert probe(lock) == "free"
+
+
+def test_a_failing_lock_release_does_not_overwrite_a_recorded_success(
+    store, wiring, locked_target, monkeypatch
+):
+    """Releasing the lock raises after the result is on record: the
+    recorded success stands, and no crash is recorded over it."""
+
+    @contextmanager
+    def release_fails(path):
+        yield
+        raise OSError("release failed")
+
+    monkeypatch.setattr(runner.exclusive, "hold", release_fails)
+    request = _approved(store)
+
+    result = runner.run(request.request_id, store=store)
+
+    assert result.ok is True
+    assert result.status == STATUS_SUCCEEDED
+    stored = store.load(request.request_id)
+    assert stored.status == STATUS_SUCCEEDED
+    assert "failed unexpectedly" not in (stored.result.get("error") or "")
+    finished = [e for e in store.read_audit() if e["event"] == "finished"]
+    assert len(finished) == 1
+
+
+@requires_real_flock
+def test_a_failing_close_keeps_a_recorded_success(store, wiring, locked_target, monkeypatch):
+    """The real hold(), with close() releasing the descriptor and then
+    reporting an error."""
+    from ._flock_probe import probe
+
+    real_close = os.close
+
+    def close_then_fail(fd):
+        real_close(fd)
+        raise OSError(5, "close reported an error")
+
+    monkeypatch.setattr(runner.exclusive.os, "close", close_then_fail)
+    request = _approved(store)
+
+    result = runner.run(request.request_id, store=store)
+    monkeypatch.undo()
+
+    assert result.ok is True
+    assert store.load(request.request_id).status == STATUS_SUCCEEDED
     assert probe(locked_target.exclusive_lock) == "free"
 
 

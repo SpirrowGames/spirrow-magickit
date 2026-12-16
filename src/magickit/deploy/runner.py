@@ -112,7 +112,13 @@ class _Steps:
 
 
 def run(request_id: str, *, store: DeployStore | None = None) -> DeployResult:
-    """Execute one approved deploy request. Never raises for deploy failure."""
+    """Execute one approved deploy request. Never raises for deploy failure.
+
+    The one exception: for a target with an exclusive lock, if the crash
+    could not be recorded on either of two attempts made while the lock
+    was held, the error propagates rather than being recorded unlocked
+    (see the outer handler below).
+    """
     store = store or records.get_store()
     request = store.load(request_id)
     steps = _Steps()
@@ -146,6 +152,16 @@ def run(request_id: str, *, store: DeployStore | None = None) -> DeployResult:
             service_state=SERVICE_UNKNOWN,
         )
 
+    # `outcome` is set the moment a result has been recorded, so an error
+    # from releasing a lock afterwards cannot be mistaken for a crash of
+    # the deploy and overwrite what was recorded. Pinned by
+    # tests/unit/test_deploy_runner.py::
+    # test_a_failing_lock_release_does_not_overwrite_a_recorded_success.
+    outcome: DeployResult | None = None
+    # Set once the target's exclusive lock is held. From then on a failure
+    # is recorded only while the lock is still held: the outer handler,
+    # which runs after the lock is gone, must not record it instead.
+    exclusive_held = False
     try:
         with store.target_lock(request.target):
             store.reap_interrupted(request.target, excluding=request.request_id)
@@ -168,12 +184,12 @@ def run(request_id: str, *, store: DeployStore | None = None) -> DeployResult:
                     # was not taken, nothing was changed". Pinned by
                     # tests/unit/test_deploy_runner.py::
                     # test_an_oserror_while_held_is_a_crash_not_a_lock_refusal and
-                    # test_an_oserror_inside_the_crash_record_is_not_a_lock_refusal.
+                    # test_an_oserror_inside_the_crash_record_is_recorded_while_held.
                     try:
                         held.enter_context(exclusive.hold(target.exclusive_lock))
                     except exclusive.ExclusiveLockError as exc:
                         steps.record("exclusive-lock", False, str(exc))
-                        return _fail(
+                        outcome = _fail(
                             store,
                             request,
                             steps,
@@ -184,9 +200,11 @@ def run(request_id: str, *, store: DeployStore | None = None) -> DeployResult:
                             service_state=SERVICE_UNKNOWN,
                             services=list(target.services),
                         )
+                        return outcome
+                    exclusive_held = True
                     steps.record("exclusive-lock", True, str(target.exclusive_lock))
                 try:
-                    return _run_locked(store, request, target, steps)
+                    outcome = _run_locked(store, request, target, steps)
                 except Exception as exc:  # noqa: BLE001 -- see _crashed
                     # Recorded while the exclusive lock is still held: a
                     # crash after the switch leaves the tree in whatever
@@ -194,7 +212,8 @@ def run(request_id: str, *, store: DeployStore | None = None) -> DeployResult:
                     # start on it before the failure is on record. Pinned by
                     # tests/unit/test_deploy_runner.py::
                     # test_the_lock_is_held_while_a_crash_after_the_switch_is_recorded.
-                    return _crashed(store, request, target, steps, exc)
+                    outcome = _crashed_twice(store, request, target, steps, exc)
+                return outcome
     except records.DeployLockedError as exc:
         return _fail(
             store,
@@ -205,7 +224,50 @@ def run(request_id: str, *, store: DeployStore | None = None) -> DeployResult:
             services=list(target.services),
         )
     except Exception as exc:  # noqa: BLE001 -- see _crashed
+        if outcome is not None:
+            # The deploy's result is already on record; this came from
+            # letting go of a lock afterwards. Reporting it as a deploy
+            # crash would overwrite a true result with a false one.
+            logger.exception(
+                "Releasing a deploy lock failed after the result was recorded",
+                request_id=request.request_id,
+            )
+            return outcome
+        if exclusive_held:
+            # Both recording attempts failed while the exclusive lock was
+            # held. A third, made here, would run with the lock released
+            # and the request still `running` -- the window the lock
+            # exists to close. Let it escape: the request stays `running`
+            # and the next deploy of this target reaps it as
+            # `interrupted` (tests/unit/test_deploy_runner.py::
+            # test_taking_the_lock_reaps_a_deploy_whose_runner_died), and
+            # the runner unit's own failure is the loud signal. Pinned by
+            # tests/unit/test_deploy_runner.py::
+            # test_a_crash_that_cannot_be_recorded_is_not_recorded_unlocked.
+            logger.exception(
+                "Deploy runner crashed and its failure could not be recorded",
+                request_id=request.request_id,
+            )
+            raise
         return _crashed(store, request, target, steps, exc)
+
+
+def _crashed_twice(
+    store: DeployStore,
+    request: DeployRequest,
+    target: DeployTarget,
+    steps: _Steps,
+    exc: Exception,
+) -> DeployResult:
+    """:func:`_crashed`, retried once if recording the crash itself fails.
+
+    Called while the locks are still held, so both attempts happen before
+    anything else may touch the target. A second failure propagates.
+    """
+    try:
+        return _crashed(store, request, target, steps, exc)
+    except Exception as again:  # noqa: BLE001 -- the retry is the handling
+        return _crashed(store, request, target, steps, again)
 
 
 def _crashed(
