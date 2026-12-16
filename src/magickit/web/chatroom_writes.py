@@ -148,6 +148,8 @@ async def _render_decision_error(
     # に備え、モジュールロード時の相互依存を作らない。
     from magickit.web.decisions import _render_decision_error_page
 
+    # まとめて承認 (web/decision_bulk.py) が 1 件ごとの理由として読む。
+    request.state.decision_error = error_message
     return await _render_decision_error_page(
         request,
         project=project,
