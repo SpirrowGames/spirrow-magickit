@@ -185,7 +185,12 @@ rather than calling individual services separately.""",
     # B-3 / B-5: precedents_active (read) is on both instances;
     # precedent_propose (candidates only) only where the caller authenticated.
     # No instance gets a tool that approves or withdraws a precedent (ruling 2).
-    precedents.register_tools(mcp, settings, allow_write=not auth_disabled())
+    # 6a (T-precedent-hints-on-decision-cards): precedent_search is a read
+    # tool, but only the OAuth instance gets it; the loop instance does not,
+    # and it is not added to mindwire-readonly (ADR-2026-12-06-26).
+    precedents.register_tools(
+        mcp, settings, allow_write=not auth_disabled(), allow_search=not auth_disabled()
+    )
 
     # T-knowledge-category-voxel-mesh-inspection (msg-2417): searching is on
     # both instances; adding and deleting only where the caller

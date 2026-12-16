@@ -16,6 +16,15 @@ Two tools, split by instance the same way as ``deploy_approve``:
   the call is refused and nothing is written. The basis msg and quote are
   checked the same way as for a label.
 
+``precedent_search`` (read, T-precedent-hints-on-decision-cards 6a) is
+registered **only** on the OAuth instance (``allow_search``), never on the
+loop instance. It returns nothing the OAuth caller cannot already read there:
+the precedent fields are ``precedents_active``'s, which that instance already
+serves for any ``project``; the quote is a span of those fields; and
+``source_msg`` points at a ChatRoom msg that instance's ``chatroom_get_thread``
+already reads. It writes nothing.
+Pinned by ``tests/unit/test_precedent_search.py::test_search_tool_only_on_oauth_instance``.
+
 No tool on either instance approves, rejects, withdraws or promotes a
 precedent (Takahito ruling 2): that is the dashboard's approval form (B2).
 Pinned by ``tests/unit/test_discretion_precedents.py::test_no_approval_tool_on_any_instance``.
@@ -30,15 +39,20 @@ from fastmcp import FastMCP
 from magickit.config import Settings
 from magickit.mcp.tools.escalation_label import _token_actor
 from magickit.utils.logging import get_logger
+from magickit.web import precedent_search as precedent_search_impl
 from magickit.web import precedents
 
 logger = get_logger(__name__)
 
 
-def register_tools(mcp: FastMCP, settings: Settings, *, allow_write: bool) -> None:
-    """Register ``precedents_active`` always, ``precedent_propose`` only when ``allow_write``.
+def register_tools(
+    mcp: FastMCP, settings: Settings, *, allow_write: bool, allow_search: bool = False
+) -> None:
+    """Register ``precedents_active`` always, ``precedent_propose`` only when ``allow_write``,
+    ``precedent_search`` only when ``allow_search``.
 
-    Pinned by ``tests/unit/test_discretion_precedents.py::test_propose_tool_absent_without_auth``.
+    Pinned by ``tests/unit/test_discretion_precedents.py::test_propose_tool_absent_without_auth``
+    and ``tests/unit/test_precedent_search.py::test_search_tool_only_on_oauth_instance``.
     """
     del settings
 
@@ -58,6 +72,33 @@ def register_tools(mcp: FastMCP, settings: Settings, *, allow_write: bool) -> No
             rule 1, 3 or 6 is still asked.
         """
         return await precedents.active(project)
+
+    if allow_search:
+
+        @mcp.tool()
+        async def precedent_search(project: str, question: str) -> dict[str, Any]:
+            """Find the active discretion precedents that apply to a question. Read-only.
+
+            The same check as the decision cards: every active precedent of the
+            project is judged against the question by Lexora (light), and only
+            those judged to apply with a quote verified against their principle
+            or applies_when are returned.
+
+            Args:
+                project: the project name (e.g. "spirrow-mindwire").
+                question: the question as it would be put to a person.
+
+            Returns:
+                {"ok": true, "project", "considered", "matches": [{precedent_id,
+                version, kind, status, narrows, principle, applies_when,
+                does_not_apply_when, quote, source_msg}, ...], "ask_broken",
+                "precedents_hash", "question_chars"}. An empty "matches" means
+                no precedent applies. {"ok": false, "error_type", "message"}
+                means the check could not be made (store unreadable, Lexora
+                failed or replied malformed, or matching disabled) -- it does
+                NOT mean no precedent applies.
+            """
+            return await precedent_search_impl.search(project, question)
 
     if not allow_write:
         logger.info("Precedent propose tool not registered (unauthenticated instance)")
