@@ -1380,7 +1380,11 @@ service_health()
 # verimend は board.verimend_url の GET /health。200 → healthy、それ以外 → unhealthy、
 # 例外 → error。比率に数える。board.verimend_url が空なら status="disabled"（比率の外）
 # verimend の url は userinfo・query・fragment を落として返す（認証の無い instance にも出るため）。
-# error は固定の分類名（timeout / connect_error / http_error / unexpected_error）。例外の文字列は log にだけ出す
+# scheme が http / https でない、または host が空の設定値は url="<unparseable>" にする。
+# error の形は status で分かれる:
+#   status="unhealthy" → error="HTTP <status_code>"（例: "HTTP 503"）
+#   status="error"     → error は固定の分類名（timeout / connect_error / http_error / unexpected_error）
+# どちらの場合も例外の文字列は応答に入れず log にだけ出す
 ```
 
 ### verimend の照合状況 (`verimend.py`)
@@ -1395,7 +1399,7 @@ service_health()
 get_reconciliation_status()
 # 成功:   {"url": "...", "run": {...verimend の本文をそのまま...}}
 # 失敗:   {"error": "not_configured"}                       # board.verimend_url が空
-#         {"error": "malformed", "url": ...}                # 200 だが標準の JSON の object ではない（NaN / Infinity も含む）
+#         {"error": "malformed", "url": ...}                # 200 だが標準の JSON の object ではない（NaN / Infinity、1e400 のように有限の float にならない数も含む）
 #         {"error": "http_status", "status_code": n, "url": ...}  # 404 も含む。404 を「run 0 件」とは読まない
 #         {"error": "unreachable", "url": ...}              # 接続できない・timeout
 ```

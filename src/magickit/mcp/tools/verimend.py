@@ -20,6 +20,7 @@ T-verimend-m4-nightly-operation msg-428 の「改訂後の (b)」)。
 from __future__ import annotations
 
 import asyncio
+import math
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -47,10 +48,19 @@ def _display_url(url: str) -> str:
     ``service_health`` は認証の無い instance にも出るので、設定値に credential が
     埋まっていても応答には出さない (PR #184 gate round 1 Obj-1)。
     tests/unit/test_verimend_tools.py::test_reported_url_drops_userinfo_query_and_fragment
+
+    scheme が http / https でない、または host が空のとき (``https:/user:pw@host`` の
+    ように authority が無く credential が path に入る形など) は組み立て直さず
+    ``"<unparseable>"`` を返す (PR #184 gate round 2 Obj-1)。
+    tests/unit/test_verimend_tools.py::test_malformed_url_is_reported_as_unparseable
     """
     try:
         parts = urlsplit(url)
+        if parts.scheme.lower() not in ("http", "https"):
+            return "<unparseable>"
         host = parts.hostname or ""
+        if not host:
+            return "<unparseable>"
         if ":" in host:  # IPv6 literal
             host = f"[{host}]"
         netloc = f"{host}:{parts.port}" if parts.port is not None else host
@@ -73,6 +83,19 @@ def _error_category(e: Exception) -> str:
 def _reject_constant(name: str) -> Any:
     """``NaN`` / ``Infinity`` / ``-Infinity`` は標準の JSON ではないので受け取らない。"""
     raise ValueError(f"non-standard JSON constant: {name}")
+
+
+def _finite_float(literal: str) -> float:
+    """JSON の数値で float にすると有限でなくなるもの (``1e400`` など) は受け取らない。
+
+    標準の JSON の数としてそのまま転送できないため (PR #184 gate round 2 Obj-2)。
+    整数は Python の int のまま任意精度で読むので、ここを通らない。
+    tests/unit/test_verimend_tools.py::test_status_200_that_is_not_a_json_object_is_malformed
+    """
+    value = float(literal)
+    if not math.isfinite(value):
+        raise ValueError(f"JSON number is not representable as a finite float: {literal}")
+    return value
 
 
 async def check_health(settings: Settings) -> dict[str, Any]:
@@ -131,10 +154,11 @@ async def read_latest_run(settings: Settings) -> dict[str, Any]:
     # 成功は「本文が JSON の object として読めた」ときだけ。空・HTML・途中で切れた
     # JSON・object 以外は malformed。decode もこの try の内側で行う。NaN / Infinity /
     # -Infinity は標準の JSON ではなく MCP の応答にもそのまま載らないので、これも
-    # malformed (PR #184 gate round 1 Obj-2;
-    # tests/unit/test_verimend_tools.py::test_status_200_that_is_not_a_json_object_is_malformed)。
+    # malformed (PR #184 gate round 1 Obj-2)。float にすると有限でなくなる数
+    # (``1e400`` / ``-1e400``) も同じ理由で malformed (round 2 Obj-2)。
+    # tests/unit/test_verimend_tools.py::test_status_200_that_is_not_a_json_object_is_malformed
     try:
-        body = response.json(parse_constant=_reject_constant)
+        body = response.json(parse_constant=_reject_constant, parse_float=_finite_float)
     except Exception as e:  # noqa: BLE001
         logger.warning("verimend: /runs/latest body is not JSON", url=url, error=str(e))
         return {"error": "malformed", "url": url}
@@ -159,7 +183,8 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
             (verimend owns its shape), or one of:
             - ``{"error": "not_configured"}``: board.verimend_url is empty.
             - ``{"error": "malformed", "url": ...}``: 200 but the body is not
-              a standard JSON object (NaN / Infinity count as not standard).
+              a standard JSON object (NaN / Infinity, and numbers that
+              overflow a finite float such as 1e400, count as not standard).
             - ``{"error": "http_status", "status_code": n, "url": ...}``:
               any other status. 404 is NOT "no runs": it cannot be told
               apart from a missing database.

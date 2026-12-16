@@ -134,8 +134,42 @@ async def test_reported_url_drops_userinfo_query_and_fragment(
     for out in (health, run):
         dumped = json.dumps(out)
         assert "pw" not in dumped and "user" not in dumped and "token" not in dumped
-    # the request itself still goes to the configured URL (credentials included)
-    assert all(r.url.host in ("verimend.test", "::1") for r in fake.requests)
+    # both requests were made, to the configured host and port, and the configured
+    # userinfo still reaches verimend as Basic auth: only the reported URL is
+    # sanitized. (Request paths are pinned by test_health_200_is_healthy and
+    # test_status_returns_the_body_unchanged_with_unknown_fields.)
+    configured_parts = httpx.URL(configured)
+    assert len(fake.requests) == 2
+    for r in fake.requests:
+        assert r.url.host == configured_parts.host
+        assert r.url.port == configured_parts.port
+    if configured_parts.userinfo:
+        assert all("authorization" in r.headers for r in fake.requests)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "configured",
+    [
+        "https:/user:password@verimend.test",
+        "https:user:password@verimend.test",
+        "user:password@verimend.test",
+        "verimend.test/user:password",
+        "ftp://user:password@verimend.test",
+        "http:///user:password@x",
+    ],
+    ids=["one_slash", "no_slash", "no_scheme", "relative_path", "ftp", "empty_host"],
+)
+async def test_malformed_url_is_reported_as_unparseable(
+    fake: FakeVerimend, configured: str
+) -> None:
+    """A malformed setting must not leak credentials through service_health (gate round 2 Obj-1)."""
+    health = await health_tools._check_verimend(_settings(board_verimend_url=configured))
+    run = await verimend_tools.read_latest_run(_settings(board_verimend_url=configured))
+    assert health["url"] == "<unparseable>"
+    assert run["url"] == "<unparseable>"
+    for out in (health, run):
+        assert "password" not in json.dumps(out)
 
 
 @pytest.mark.asyncio
@@ -224,8 +258,14 @@ async def test_status_returns_the_body_unchanged_with_unknown_fields(fake: FakeV
         b'{"precision": NaN}',
         b'{"precision": Infinity}',
         b'{"precision": -Infinity}',
+        b'{"precision": 1e400}',
+        b'{"precision": -1e400}',
+        b'{"nested": {"values": [1.5, 1e999]}}',
     ],
-    ids=["empty", "html", "truncated", "null", "list", "string", "nan", "inf", "neg_inf"],
+    ids=[
+        "empty", "html", "truncated", "null", "list", "string", "nan", "inf", "neg_inf",
+        "overflow", "neg_overflow", "nested_overflow",
+    ],
 )
 async def test_status_200_that_is_not_a_json_object_is_malformed(
     fake: FakeVerimend, content: bytes
