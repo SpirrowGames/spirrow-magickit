@@ -92,8 +92,14 @@ def register_tools(
                 {"ok": true, "project", "considered", "matches": [{precedent_id,
                 version, kind, status, narrows, principle, applies_when,
                 does_not_apply_when, quote, source_msg}, ...], "ask_broken",
-                "precedents_hash", "question_chars"}. An empty "matches" means
-                no precedent applies. {"ok": false, "error_type", "message"}
+                "precedents_hash", "question_chars"}. "matches" holds only the verified matches; an
+                empty list means zero verified matches, not that no precedent
+                applies: an element whose quote failed verification is dropped.
+                "ask_broken": true means an "ask" precedent was judged to apply
+                (or was missing from the reply) but could not be verified --
+                that ask is unresolved, so no negative conclusion may be drawn
+                and the question should still be put to a person (the decision
+                cards stop proposing in that state). {"ok": false, "error_type", "message"}
                 means the check could not be made (store unreadable, Lexora
                 failed or replied malformed, or matching disabled) -- it does
                 NOT mean no precedent applies.

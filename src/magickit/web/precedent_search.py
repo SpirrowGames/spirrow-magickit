@@ -14,8 +14,12 @@ thread: spirrow-magickit ``T-precedent-hints-on-decision-cards``
    (``applies=true`` で、引用が ``principle`` か ``applies_when`` に部分一致
    する判例だけが残る)。
 
-返すのは当たった判例だけ。「当たる判例が無い」(``ok=true`` で空) と
-「判定できなかった」(``ok=false``) を分ける。
+返すのは検証を通った当たりだけ。``ok=true`` で ``matches`` が空なのは
+「検証済みの当たりが 0 件」であって、「当たる判例が無い」とは言い切れない
+(引用の検証に落ちた要素は捨てるため)。特に ``ask_broken`` が真なら、``ask``
+の判例のどれかが未決のままなので、否定の結論は出せない (カードでは提案を
+止める状態)。「判定できなかった」(``ok=false``) はさらに別に分ける。
+Pinned by tests/unit/test_precedent_search.py::test_search_ask_broken_is_reported.
 
 **読み取りだけ。** ヒントの表 (``decision_precedent_hints``)、使用の記録
 (``POST /v1/precedents/usages``)、送信権、チャットルームのどれにも書かない
@@ -92,6 +96,7 @@ async def search(
         ``{"ok": true, "project", "question_chars", "considered", "matches": [...],
         "ask_broken": bool, "precedents_hash"}``。``ask_broken`` が真なら
         ``ask`` の判例のどれかを判定できていない (カードでは提案を止める状態)。
+        その場合 ``matches`` が空でも「当たる判例が無い」とは言えない。
         失敗は ``{"ok": false, "error_type", "message"}``。
     """
     settings = settings or get_settings()

@@ -220,6 +220,8 @@ async def test_search_no_match_is_ok_and_empty(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_search_ask_broken_is_reported(monkeypatch):
+    """An applicable ``ask`` whose quote fails is not "no precedent applies":
+    ``matches`` is empty but ``ask_broken`` stays true (round-1 Obj-1-1)."""
     _patch(monkeypatch, answer=lambda _u: {"results": [_el("P-1", True, "本文にない")]})
     r = await _search("q", _Store([_prec("P-1", kind="ask")]))
     assert r["ok"] is True and r["matches"] == [] and r["ask_broken"] is True
@@ -247,17 +249,21 @@ async def test_search_writes_nothing(monkeypatch):
     def boom(*_a, **_k):
         raise AssertionError("search must not write")
 
-    for cls in (core.DecisionPrecedentHintStore, core.DecisionProposalClaimStore,
-                core.DecisionPrecedentShownStore):
-        for name in dir(cls):
-            if not name.startswith("_") and callable(getattr(cls, name)) and name not in (
-                "get",
-            ):
-                monkeypatch.setattr(cls, name, boom)
-    for name in dir(precedent_usages):
-        obj = getattr(precedent_usages, name)
-        if isinstance(obj, type) and obj.__module__ == precedent_usages.__name__:
-            monkeypatch.setattr(obj, "__init__", boom)
+    # The mutation methods by name (round-1 advisory 3): reads such as ``get`` /
+    # ``list_rows`` and value objects stay usable, so a future read path does not
+    # trip this guard.
+    writes = {
+        core.DecisionPrecedentHintStore: ("put",),
+        core.DecisionProposalClaimStore: (
+            "claim", "_update", "release", "set_subject", "mark_unknown", "mark_sent",
+        ),
+        core.DecisionPrecedentShownStore: ("record",),
+        precedent_usages.PrecedentUsageStore: ("record",),
+    }
+    for cls, names in writes.items():
+        for name in names:
+            assert callable(getattr(cls, name)), (cls, name)
+            monkeypatch.setattr(cls, name, boom)
     monkeypatch.setattr(ph, "_compute_and_store", boom)
     _patch(monkeypatch, answer=_by_question)
     r = await _search("テスト名を変えてよいか", _Store([_prec("P-1"), _prec("P-2")]))
