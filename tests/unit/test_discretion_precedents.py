@@ -494,7 +494,9 @@ def test_no_approval_tool_on_any_instance(monkeypatch):
                     patch.object(mcp_server, "_build_auth_provider", return_value=None):
                 names = {n for n in _tool_names(mcp_server.create_mcp_server())
                          if "precedent" in n}
-            expected = {"precedents_active"} | (set() if disabled else {"precedent_propose"})
+            expected = {"precedents_active"} | (
+                set() if disabled else {"precedent_propose", "precedent_search"}
+            )
             assert names == expected, (disabled, names)
     finally:
         sys.modules.pop("magickit.mcp_server", None)
