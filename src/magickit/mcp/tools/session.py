@@ -12,7 +12,15 @@ from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 
 from magickit.adapters.cognilens import CognilensAdapter
-from magickit.adapters.prismind import PrismindAdapter
+from magickit.adapters.prismind import (
+    THREAD_STATE_FOUND,
+    THREAD_STATE_NONE,
+    THREAD_STATE_UNREAD,
+    PrismindAdapter,
+    check_partition,
+    downstream_failure,
+    validate_thread_partition,
+)
 from magickit.config import Settings
 from magickit.core.identity_normalize import normalize_identity_key
 from magickit.utils.logging import get_logger
@@ -49,6 +57,78 @@ _CHECKPOINT_SESSION_FIELDS: tuple[str, ...] = (
 )
 
 
+def _reject_bad_thread(tool: str, author: str, thread: str, *, write: bool = True) -> None:
+    """Refuse a malformed ``(author, thread)`` before any I/O (msg-1871 §B1).
+
+    Same ``<tool> rejected: ... Nothing was written.`` marker as
+    :func:`_validate_blockers`.  Pinned by
+    ``tests/unit/test_session_thread_partition.py::TestB1ThreadValidation``.
+    """
+    reason = validate_thread_partition(author, thread)
+    if reason is not None:
+        tail = "Nothing was written." if write else "Nothing was read."
+        raise ToolError(f"{tool} rejected: {reason}. {tail}")
+
+
+def _judge_save(
+    result: Any,
+    *,
+    persisted: bool | None,
+    thread: str,
+    user: str,
+    author: str,
+    user_explicit: bool,
+) -> tuple[bool | None, dict[str, Any], str | None]:
+    """Judge a save-type Prismind answer (msg-1871 §B4, msg-2449 B-Δ2/B-Δ3).
+
+    Returns ``(persisted, extra, failure)``.  ``persisted`` is the input value
+    narrowed to "persisted *to the requested partition*"; ``extra`` holds the
+    fields to add to the tool response; ``failure`` is the reason to report,
+    or ``None``.
+
+    * A Prismind ``success: False`` answer is a refusal on every call, with or
+      without ``thread``: ``persisted=False`` and ``error`` / ``error_kind`` /
+      ``candidates`` / ``collisions`` are passed through unchanged.
+    * Without ``thread`` nothing else changes.
+    * With ``thread`` the ``partition`` echo is required and must match
+      (:func:`check_partition`).  A missing echo gives ``persisted=None``
+      ("no answer about the partition").  A mismatching echo gives
+      ``persisted=False`` and ``actual_partition``: the write may have
+      happened, in the partition shown, and that is not hidden.  This holds
+      also when ``saved_to`` was absent (input ``persisted=None``); a
+      matching echo then leaves ``persisted=None``.
+      ``thread_state`` plays no part here.
+
+    Pinned by ``tests/unit/test_session_thread_partition.py`` (M6, M7, M8,
+    M9, M14, M15, M16, M17).
+    """
+    extra: dict[str, Any] = {}
+    refusal = downstream_failure(result)
+    if refusal is not None:
+        extra.update(refusal)
+        return False, extra, f"Prismind refused the write ({refusal.get('error', '')})"
+    if not thread:
+        return persisted, extra, None
+    # The echo is judged even when ``saved_to`` was absent (``persisted is
+    # None``): a mismatching echo is evidence that Prismind addressed another
+    # partition, and it must surface as ``actual_partition`` whether or not
+    # persistence was confirmed (PR #173 gate round 1).  A matching echo keeps
+    # ``persisted`` as it was, ``None`` included.
+    echo = result.get("partition") if isinstance(result, dict) else None
+    error = check_partition(
+        echo, user=user, author=author, thread=thread, user_explicit=user_explicit
+    )
+    if error is None:
+        extra["partition"] = echo
+        return persisted, extra, None
+    if isinstance(echo, dict):
+        extra["actual_partition"] = echo
+        if persisted:
+            error = f"{error}; the write went to actual_partition"
+        return False, extra, error
+    return None, extra, error
+
+
 async def _begin_task_impl(
     project: str,
     task_description: str = "",
@@ -56,6 +136,7 @@ async def _begin_task_impl(
     user: str = "",
     author: str = "",
     embodiment: str = "",
+    thread: str = "",
 ) -> dict[str, Any]:
     """Internal implementation for begin_task logic.
 
@@ -68,10 +149,16 @@ async def _begin_task_impl(
         max_tokens: Maximum tokens for context
         user: User identifier for multi-user support
         author: Context author/role partition (empty for default context)
+        thread: Thread partition under ``author`` (empty = author-level).
     """
     if _settings is None:
         raise RuntimeError("Settings not initialized")
 
+    _reject_bad_thread("resume", author, thread, write=False)
+
+    # msg-1871 §B3: whether the caller named the user is fixed *before* the
+    # fill-in below, so an auto-filled user is never compared with the echo.
+    user_explicit = bool(user)
     # Auto-detect user if not specified
     effective_user = user or get_current_user()
 
@@ -92,11 +179,30 @@ async def _begin_task_impl(
         session_result = await prismind.start_session(
             project=project, user=effective_user, author=author,
             embodiment=embodiment if embodiment else None,
+            thread=thread,
         )
         session_data = _parse_result(session_result)
     except Exception as e:
         logger.error("Failed to start session", project=project, error=str(e))
         raise RuntimeError(f"Failed to start session for project {project}: {e}")
+
+    # msg-1871 §B4 / msg-2449 B-Δ2/B-Δ3: a refusal, an unread thread, an
+    # unknown thread_state or a partition that does not match returns no
+    # state at all.  Pinned by tests/unit/test_session_thread_partition.py
+    # (M6, M7, M9, M13, M15).
+    failure = _judge_resume(
+        session_data,
+        thread=thread,
+        user=effective_user,
+        author=author,
+        user_explicit=user_explicit,
+    )
+    if failure is not None:
+        failure.update({"project": project, "user": effective_user, "author": author})
+        if thread:
+            failure["thread"] = thread
+        logger.warning("Session not restored", project=project, reason=failure["message"])
+        return failure
 
     # Step 2: Search for relevant knowledge
     query = task_description or f"project {project} context decisions blockers"
@@ -190,6 +296,16 @@ async def _begin_task_impl(
         "knowledge_count": len(knowledge_list),
         "notes": session_data.get("notes", "") if isinstance(session_data, dict) else "",
     }
+    if thread:
+        response["success"] = True
+        response["thread"] = thread
+        response["thread_state"] = session_data["thread_state"]
+        response["state_read"] = True
+        response["partition"] = session_data["partition"]
+    else:
+        # D-T4 (msg-1871 §B5): the author-level call is unchanged apart
+        # from saying which scope it read.
+        response["partition_scope"] = "author"
 
     logger.info(
         "Task session started",
@@ -198,6 +314,77 @@ async def _begin_task_impl(
     )
 
     return response
+
+
+def _judge_resume(
+    session_data: Any,
+    *,
+    thread: str,
+    user: str,
+    author: str,
+    user_explicit: bool,
+) -> dict[str, Any] | None:
+    """Judge a start_session answer; ``None`` = go on, else the failure body.
+
+    * A Prismind ``success: False`` answer fails every call, with the
+      diagnostic fields unchanged (B-Δ2).  The missing ``thread_state`` is not
+      the reason given for it (B-Δ3).
+    * Without ``thread`` nothing else is judged.
+    * ``thread_state == "unread"``: the store was not read; ``reason`` is
+      passed as the message.
+    * ``thread_state`` missing or unknown: failure, whether or not an echo
+      is present.
+    * ``found`` / ``none``: the ``partition`` echo must match
+      (:func:`check_partition`); on mismatch only ``actual_partition`` and
+      ``message`` are returned.
+    """
+    refusal = downstream_failure(session_data)
+    if refusal is not None:
+        body: dict[str, Any] = {
+            "success": False,
+            "state_read": False,
+            "message": f"Session not restored: Prismind refused ({refusal.get('error', '')})",
+        }
+        body.update(refusal)
+        return body
+    if not thread:
+        return None
+    data = session_data if isinstance(session_data, dict) else {}
+    state = data.get("thread_state")
+    if state == THREAD_STATE_UNREAD:
+        body = {
+            "success": False,
+            "state_read": False,
+            "thread_state": state,
+            "message": str(data.get("reason", "")),
+        }
+        if "resolved" in data:
+            body["resolved"] = data["resolved"]
+        return body
+    if state not in (THREAD_STATE_FOUND, THREAD_STATE_NONE):
+        return {
+            "success": False,
+            "state_read": False,
+            "message": (
+                "Session not restored: Prismind answered a thread call without a "
+                f"known thread_state ({state!r})"
+            ),
+        }
+    echo = data.get("partition")
+    error = check_partition(
+        echo, user=user, author=author, thread=thread, user_explicit=user_explicit
+    )
+    if error is None:
+        return None
+    body = {
+        "success": False,
+        "state_read": False,
+        "thread_state": state,
+        "message": f"Session not restored: {error}",
+    }
+    if isinstance(echo, dict):
+        body["actual_partition"] = echo
+    return body
 
 
 def _validate_blockers(blockers: list[str], *, tool: str) -> None:
@@ -274,6 +461,7 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
         user: str = "",
         author: str = "",
         embodiment: str = "",
+        thread: str = "",
     ) -> dict[str, Any]:
         """Start a task session and restore relevant context from previous sessions.
 
@@ -297,6 +485,11 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
                 contexts for the same project. Empty restores the default
                 context. Call list_context_authors first to see which authors
                 already have saved context and avoid naming-variation duplicates.
+            thread: Thread partition under ``author``.  Empty (the default)
+                keeps today's author-level behaviour.  Non-empty requires
+                ``author``, must not be whitespace only or contain ``:``, and
+                is refused unless Prismind declares ``thread`` on its session
+                tools.
 
         Returns:
             Dict containing:
@@ -314,9 +507,15 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
             - knowledge_count: Number of relevant knowledge entries found
             - notes: Session notes from prior work
             - user: User identifier
+            - partition_scope: ``"author"`` on a call without ``thread``.
+            - With ``thread``: ``success``, ``thread``, ``thread_state``
+              (``found`` / ``none``), ``state_read`` and ``partition`` (the
+              partition Prismind read).  A failed thread call returns
+              ``success: False`` with ``message`` and no state.
         """
         return await _begin_task_impl(
             project, task_description, max_tokens, user, author, embodiment,
+            thread,
         )
 
     @mcp.tool()
@@ -332,6 +531,7 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
         user: str = "",
         author: str = "",
         embodiment: str = "",
+        thread: str = "",
     ) -> dict[str, Any]:
         """Save intermediate progress during a session.
 
@@ -377,6 +577,11 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
             embodiment: ADR-2026-05-29-12 self-declared runtime form
                 (web_ai_chat / terminal_coding_agent / unknown). Forwarded to
                 Prismind SessionState as meta. Empty skips the declaration.
+            thread: Thread partition under ``author``.  Empty (the default)
+                keeps today's author-level behaviour.  Non-empty requires
+                ``author``, must not be whitespace only or contain ``:``, and
+                is refused unless Prismind declares ``thread`` on its session
+                tools.
 
         Returns:
             Dict containing:
@@ -410,7 +615,14 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
               non-empty ``saved_to``, ``False`` if it reported an empty
               ``saved_to``, ``None`` if the response did not include the
               key (or was not shaped as expected).  ``None`` means "no
-              answer from the store", not "the store answered no".
+              answer from the store", not "the store answered no".  With
+              ``thread`` it means persisted *to the requested partition*.
+            - partition: With ``thread``, the partition Prismind wrote to
+              (its ``user`` is the one Prismind resolved).
+            - actual_partition: With ``thread``, the partition Prismind
+              reported when it differs from the one requested.
+            - error / error_kind / candidates / collisions: Prismind's own
+              refusal fields, unchanged, when it answered ``success: false``.
         """
         if _settings is None:
             raise RuntimeError("Settings not initialized")
@@ -421,7 +633,10 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
         # blockers (D2a-1: both are required with no default); this catches
         # the other server-side forms of a malformed call.
         _validate_checkpoint_required_fields(next_action, blockers)
+        _reject_bad_thread("checkpoint", author, thread)
 
+        # msg-1871 §B3: fixed before the fill-in below.
+        user_explicit = bool(user)
         # Auto-detect user if not specified
         effective_user = user or get_current_user()
 
@@ -513,6 +728,8 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
             save_args["author"] = author
         if embodiment:
             save_args["embodiment"] = embodiment
+        if thread:
+            save_args["thread"] = thread
 
         fields_cleared = [
             f
@@ -559,6 +776,18 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
                 persisted = None
         else:
             persisted = None
+
+        judge_failure: str | None = None
+        judge_extra: dict[str, Any] = {}
+        if save_error is None:
+            persisted, judge_extra, judge_failure = _judge_save(
+                save_result,
+                persisted=persisted,
+                thread=thread,
+                user=effective_user,
+                author=author,
+                user_explicit=user_explicit,
+            )
 
         if persisted is True:
             saved_to.append("session")
@@ -623,6 +852,8 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
         # very "answered without saying anything" defect this change closes.
         if save_error is not None:
             message = f"Checkpoint not saved: session write failed ({save_error})"
+        elif judge_failure is not None:
+            message = f"Checkpoint not saved: {judge_failure}"
         elif persisted is True:
             message = "Checkpoint saved successfully"
         elif persisted is False:
@@ -660,6 +891,7 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
             "fields_cleared": fields_cleared,
             "fields_skipped": fields_skipped,
             "persisted": persisted,
+            **judge_extra,
         }
 
     @mcp.tool()
@@ -672,6 +904,7 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
         save_insights: bool = True,
         user: str = "",
         author: str = "",
+        thread: str = "",
     ) -> dict[str, Any]:
         """End a session and prepare handoff for the next session.
 
@@ -701,6 +934,11 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
             author: Context author/role partition to hand off. The next session
                 restores it via resume(author=...). Empty uses the default
                 context.
+            thread: Thread partition under ``author``.  Empty (the default)
+                keeps today's author-level behaviour.  Non-empty requires
+                ``author``, must not be whitespace only or contain ``:``, and
+                is refused unless Prismind declares ``thread`` on its session
+                tools.
 
         Returns:
             Dict containing:
@@ -717,6 +955,9 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
             - persisted: ``True`` if the downstream response reported a
               non-empty ``saved_to``, ``False`` if it reported an empty one,
               ``None`` if it did not report one (or ``end_session`` raised).
+              With ``thread`` it means persisted to the requested partition.
+            - partition / actual_partition / error / error_kind /
+              candidates / collisions: as on ``checkpoint``.
         """
         if _settings is None:
             raise RuntimeError("Settings not initialized")
@@ -730,7 +971,10 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
         # tracker notes live here, not in the docstring, because FastMCP
         # ships the docstring to the calling agent (PR #104 gate advisory).
         _validate_blockers(blockers, tool="handoff")
+        _reject_bad_thread("handoff", author, thread)
 
+        # msg-1871 §B3: fixed before the fill-in below.
+        user_explicit = bool(user)
         # Auto-detect user if not specified
         effective_user = user or get_current_user()
 
@@ -785,6 +1029,8 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
             end_args["user"] = effective_user
             if author:
                 end_args["author"] = author
+            if thread:
+                end_args["thread"] = thread
 
             session_result = await prismind.end_session(**end_args)
             session_data = _parse_result(session_result)
@@ -812,6 +1058,15 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
             persisted = len(downstream_saved_to) > 0
         else:
             persisted = None
+
+        persisted, judge_extra, judge_failure = _judge_save(
+            session_data,
+            persisted=persisted,
+            thread=thread,
+            user=effective_user,
+            author=author,
+            user_explicit=user_explicit,
+        )
 
         if persisted is True:
             saved_to.append("session")
@@ -874,7 +1129,9 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
 
         # D3d-1 / R3: fail-closed on session persistence.  Insights write to
         # a separate store, so they neither set nor depend on ``success``.
-        if persisted is True:
+        if judge_failure is not None:
+            message = f"Handoff not saved: {judge_failure}"
+        elif persisted is True:
             message = "Handoff completed successfully"
         elif persisted is False:
             message = (
@@ -895,6 +1152,7 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
             "insights_saved": insights_saved,
             "message": message,
             "persisted": persisted,
+            **judge_extra,
         }
 
     @mcp.tool()
@@ -905,6 +1163,7 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
         user: str = "",
         author: str = "",
         embodiment: str = "",
+        thread: str = "",
     ) -> dict[str, Any]:
         """Resume work on a project with preset detail levels.
 
@@ -927,6 +1186,11 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
             embodiment: ADR-2026-05-29-12 self-declared runtime form
                 (web_ai_chat / terminal_coding_agent / unknown). Forwarded to
                 Prismind SessionState. Empty skips the declaration.
+            thread: Thread partition under ``author``.  Empty (the default)
+                keeps today's author-level behaviour.  Non-empty requires
+                ``author``, must not be whitespace only or contain ``:``, and
+                is refused unless Prismind declares ``thread`` on its session
+                tools.
 
         Returns:
             Same structure as begin_task.
@@ -951,6 +1215,7 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
             user=user,
             author=author,
             embodiment=embodiment,
+            thread=thread,
         )
 
     @mcp.tool()
@@ -962,6 +1227,7 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
         blockers: list[str] | None = None,
         user: str = "",
         author: str = "",
+        thread: str = "",
     ) -> dict[str, Any]:
         """Update progress in the current session.
 
@@ -981,16 +1247,30 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
             user: User identifier for multi-user support (empty for default user).
             author: Context author/role partition to update (empty for the
                 default context).
+            thread: Thread partition under ``author``.  Empty (the default)
+                keeps today's author-level behaviour.  Non-empty requires
+                ``author``, must not be whitespace only or contain ``:``, and
+                is refused unless Prismind declares ``thread`` on its session
+                tools.
 
         Returns:
             Dict containing:
-            - success: Whether the update was saved
+            - success: Whether the update was saved.  ``False`` whenever
+              Prismind answered ``success: false`` (``Unknown tool``
+              included), or, with ``thread``, when the partition echo is
+              missing or does not match.
             - saved_to: List of storage locations used
             - message: Status message
+            - partition / actual_partition / error / error_kind /
+              candidates / collisions: as on ``checkpoint``.
         """
         if _settings is None:
             raise RuntimeError("Settings not initialized")
 
+        _reject_bad_thread("update_progress", author, thread)
+
+        # msg-1871 §B3: fixed before the fill-in below.
+        user_explicit = bool(user)
         # Auto-detect user if not specified
         effective_user = user or get_current_user()
 
@@ -1017,15 +1297,38 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
                 project=project,
                 user=effective_user,
                 author=author,
+                thread=thread,
             )
 
             saved_to = result.get("saved_to", [])
             message = result.get("message", "Progress updated successfully")
 
+            # msg-2449 B-Δ2: this used to answer ``success: True`` for any
+            # reply that did not raise -- ``Unknown tool`` included.  A
+            # Prismind refusal, and with ``thread`` a missing or mismatching
+            # echo, now fails.  Pinned by
+            # tests/unit/test_session_thread_partition.py::TestM15FailurePassThrough.
+            persisted, extra, failure = _judge_save(
+                result,
+                persisted=True,
+                thread=thread,
+                user=effective_user,
+                author=author,
+                user_explicit=user_explicit,
+            )
+            if failure is not None:
+                return {
+                    "success": False,
+                    "saved_to": [],
+                    "message": f"Progress not updated: {failure}",
+                    **extra,
+                }
+
             return {
-                "success": True,
+                "success": persisted is True,
                 "saved_to": saved_to,
                 "message": message,
+                **extra,
             }
         except Exception as e:
             logger.error("Failed to update progress", error=str(e))
