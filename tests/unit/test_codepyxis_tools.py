@@ -317,9 +317,12 @@ async def test_an_empty_actor_field_is_refused(
 async def test_a_refusal_comes_back_with_its_status_and_body(
     fake: FakeCodePyxis, lookups: list[str], principal: dict, status: int, body: Any, content: Any, expected_body: Any
 ) -> None:
+    # A JSON body passes through as it was; anything else becomes null, so no
+    # free text reaches the unauthenticated instance (gate round 1 Obj-2).
     fake.status, fake.body, fake.content = status, body, content
     out = await _call(_server("public"), "codepyxis_add_finding", ADD)
     assert out == {"error_type": "CodePyxisRefused", "status": status, "body": expected_body}
+    assert "oops" not in json.dumps(out)
 
 
 @pytest.mark.asyncio
@@ -352,13 +355,36 @@ async def test_an_unreachable_socket_is_a_category_without_exception_text(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("tool", "args"), [("codepyxis_list_sources", {}), *WRITES])
-async def test_an_empty_socket_is_not_configured(
-    fake: FakeCodePyxis, lookups: list[str], principal: dict, tool: str, args: dict
+@pytest.mark.parametrize(
+    ("tool", "args"),
+    [
+        ("codepyxis_search", {"q": "x"}),
+        ("codepyxis_get_finding", {"finding_id": "F-0"}),
+        ("codepyxis_list_sources", {}),
+        ("codepyxis_list_review_queue", {}),
+        ("codepyxis_add_finding", ADD),
+        ("codepyxis_add_finding", {**ADD, "identity": ""}),
+        ("codepyxis_verify_finding", {**VERIFY, "finding_id": "F-0"}),
+        ("codepyxis_flag_finding", FLAG),
+    ],
+)
+async def test_an_empty_socket_answers_first(
+    fake: FakeCodePyxis, principal: dict, monkeypatch: pytest.MonkeyPatch, tool: str, args: dict
 ) -> None:
+    # Before the arguments, the registry and the principal (PR #189 gate
+    # round 1 Obj-1): a disabled CodePyxis does not depend on Prismind.
+    asked: list[str] = []
+
+    async def down(name: str) -> chatroom_tools._IdentityLookup:
+        asked.append(name)
+        return chatroom_tools._IdentityLookup(unavailable_reason="prismind: timeout", found=False, allowed_roles=())
+
+    monkeypatch.setattr(chatroom_tools, "_lookup_identity", down)
+    principal["p"] = None
     out = await _call(_server("public", codepyxis_socket=""), tool, args)
     assert out["error_type"] == "CodePyxisNotConfigured"
     assert fake.requests == []
+    assert asked == []
     assert (await codepyxis.check_health(Settings(codepyxis_socket="")))["status"] == "disabled"
 
 

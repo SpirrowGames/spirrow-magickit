@@ -1410,7 +1410,7 @@ CodePyxis 側の規則は spirrow-codepyxis の `docs/design.md` 7・13・14 章
 
 - **CodePyxis への道は Unix socket 1 本** (`codepyxis.socket`、本番は `/run/codepyxis/codepyxis.sock`)。
   CodePyxis は接続相手の uid (`SO_PEERCRED`) を確かめ、Magickit の実行ユーザー (sgadmin) を中継として許す。
-  空なら全ツールが `CodePyxisNotConfigured`
+  空なら全ツールが、引数や登録簿を見る前に `CodePyxisNotConfigured` を返す
 - **書き込みは入口を名乗る**。認証のある面は `X-CodePyxis-Entry: public` と、アクセストークンから取った
   検証済みの主体 (`google:<email>`) を `X-CodePyxis-Principal` で送る。主体が取れなければ
   `PrincipalUnavailable` で送らない。無認証の面は `tailnet` だけを送る。CodePyxis は両方を追記だけの
@@ -1420,10 +1420,13 @@ CodePyxis 側の規則は spirrow-codepyxis の `docs/design.md` 7・13・14 章
   identity は拒否** (`IdentityNotRegistered`) — chatroom の投稿は role を落として通すが、CodePyxis は
   role を記録するので検証していない role を送らない。identity `human` (ADR-11 の key で比べる) は
   `HumanWritesAreCliOnly`: 人の書き込みはサーバ上の CodePyxis CLI だけ
-- 知見の id は `F-<数字>` だけを受け付ける (`InvalidFindingId`)。呼び出し側の値で request の path を
+- 知見の id は `F-` に、先頭が 0 でない 19 桁までの正の 10 進数を続けたものだけを受け付ける
+  (`F-12` など。`F-0` / `F-01` / `12` は `InvalidFindingId`)。呼び出し側の値で request の path を
   変えられないようにするため
 - **本文は加工しない**。成功は CodePyxis の本文そのまま。CodePyxis の拒否は
-  `{"error_type": "CodePyxisRefused", "status": n, "body": <CodePyxis の本文>}`。届かなければ
+  `{"error_type": "CodePyxisRefused", "status": n, "body": ...}`。`body` は CodePyxis の JSON の本文そのまま。
+  本文が JSON でなければ (proxy の HTML、落ちたときの文字列など) `null` にする。無認証の面から tailnet の誰にでも
+  渡ることになるので、自由文は渡さない。届かなければ
   `{"error_type": "CodePyxisUnavailable", "error": "timeout" | "connect_error" | "http_error" | "unexpected_error"}`
   (例外の文字列は log だけ)。成功なのに JSON の object でなければ `CodePyxisMalformed`
 - 状態は draft / unverified / verified / refuted / superseded。「古い可能性あり」「疑義あり」は状態ではなく
