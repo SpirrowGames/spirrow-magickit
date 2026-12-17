@@ -1424,9 +1424,9 @@ CodePyxis 側の規則は spirrow-codepyxis の `docs/design.md` 7・13・14 章
   (`F-12` など。`F-0` / `F-01` / `12` は `InvalidFindingId`)。呼び出し側の値で request の path を
   変えられないようにするため
 - **本文は加工しない**。成功は CodePyxis の本文そのまま。CodePyxis の拒否は
-  `{"error_type": "CodePyxisRefused", "status": n, "body": ...}`。`body` は CodePyxis の JSON の本文そのまま。
-  本文が JSON でなければ (proxy の HTML、落ちたときの文字列など) `null` にする。無認証の面から tailnet の誰にでも
-  渡ることになるので、自由文は渡さない。届かなければ
+  `{"error_type": "CodePyxisRefused", "status": n, "body": ...}`。`body` は JSON として読めた値そのまま
+  (object でも list でも文字列でも)。JSON として読めない本文 (HTML、生のスタックトレースなど) は `null` にする。
+  これは JSON かどうかの規則であって、中身の選別ではない (JSON の値の中の文字列はそのまま渡る)。届かなければ
   `{"error_type": "CodePyxisUnavailable", "error": "timeout" | "connect_error" | "http_error" | "unexpected_error"}`
   (例外の文字列は log だけ)。成功なのに JSON の object でなければ `CodePyxisMalformed`
 - 状態は draft / unverified / verified / refuted / superseded。「古い可能性あり」「疑義あり」は状態ではなく

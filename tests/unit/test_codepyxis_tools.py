@@ -311,18 +311,19 @@ async def test_an_empty_actor_field_is_refused(
         (403, {"error": "Forbidden", "message": "no", "details": {}}, None, {"error": "Forbidden", "message": "no", "details": {}}),
         (422, {"detail": [{"loc": ["body", "question"]}]}, None, {"detail": [{"loc": ["body", "question"]}]}),
         (500, None, b"<html>oops</html>", None),
+        (500, None, b'"internal failure"', "internal failure"),
     ],
-    ids=["store_error", "validation", "not_json"],
+    ids=["store_error", "validation", "not_json", "json_string"],
 )
 async def test_a_refusal_comes_back_with_its_status_and_body(
     fake: FakeCodePyxis, lookups: list[str], principal: dict, status: int, body: Any, content: Any, expected_body: Any
 ) -> None:
-    # A JSON body passes through as it was; anything else becomes null, so no
-    # free text reaches the unauthenticated instance (gate round 1 Obj-2).
+    # Any decoded JSON value passes through as it was, a string included; a
+    # body that does not decode as JSON becomes null (gate rounds 1-2 Obj-2).
+    # A JSON / non-JSON rule, not a filter.
     fake.status, fake.body, fake.content = status, body, content
     out = await _call(_server("public"), "codepyxis_add_finding", ADD)
     assert out == {"error_type": "CodePyxisRefused", "status": status, "body": expected_body}
-    assert "oops" not in json.dumps(out)
 
 
 @pytest.mark.asyncio

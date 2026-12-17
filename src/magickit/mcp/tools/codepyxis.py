@@ -31,10 +31,11 @@ approved 2026-12-18). CodePyxis's own rules: spirrow-codepyxis
 - **Bodies pass through unchanged.** CodePyxis owns their shape; choosing
   fields here would drop the ones it adds later. A refusal from CodePyxis
   comes back as ``{"error_type": "CodePyxisRefused", "status": n, "body":
-  ...}``: ``body`` is CodePyxis's JSON body as it was, or ``null`` when the
-  body is not JSON (a proxy's HTML page, a crash's text). Free text is not
-  passed on: the unauthenticated instance would hand it to anyone on the
-  tailnet. A socket that cannot be reached
+  ...}``: ``body`` is the decoded JSON value as it was, whatever it is (an
+  object, a list, a string), or ``null`` when the body does not decode as
+  JSON (an HTML page, a bare stack trace). This is a JSON / non-JSON rule,
+  not a filter: text inside a JSON value is passed on. A socket that cannot
+  be reached
   comes back as ``CodePyxisUnavailable`` with a fixed category and no
   exception text (``service_health`` and the reads are on the
   unauthenticated instance too).
