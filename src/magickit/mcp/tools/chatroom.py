@@ -3720,7 +3720,11 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
         ``system_alert_self_close.enabled``, off by default): when stage 2
         above refuses with ``RoleNotAllowedToClose``, a close that names no
         ``role`` and no other carve-out or override is admitted past stage 2
-        if the author owns the thread, is a configured closer, the thread is
+        only if the request's verified principal equals the one configured for
+        the author in ``system_alert_self_close.principals`` (empty by default;
+        an empty map, an unauthenticated request or an instance without auth
+        admits nothing), and the author owns the thread, is a configured
+        closer, the thread is
         tagged ``system-alert`` plus exactly one configured kind, and the last
         non-empty line of ``summary_content`` is the
         ``[system-alert-self-close] author=… kind=… verdict=… ref=… sha=…``

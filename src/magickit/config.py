@@ -907,7 +907,7 @@ class Settings(BaseSettings):
             if not isinstance(self_close, dict):
                 raise ValueError(
                     "system_alert_self_close must be a mapping with enabled / "
-                    f"closers / kinds, not {type(self_close).__name__}."
+                    f"closers / kinds / principals, not {type(self_close).__name__}."
                 )
             # A null value has to be handled here: the None-filter at the end
             # of this method would otherwise drop it and quietly restore the

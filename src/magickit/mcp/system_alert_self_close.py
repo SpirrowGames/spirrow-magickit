@@ -19,9 +19,16 @@ because none of its (zero) roles is a closing role.
 
 The hook in ``chatroom_close_thread`` overrides only that refusal, and only
 when the carve-out is enabled, the close names no ``role`` and requests no
-other carve-out or override (see ``chatroom._system_alert_self_close_admits``).
-Then :func:`assess_system_alert_self_close` decides, from the thread as read
-and the summary as sent:
+other carve-out or override, AND the request's verified principal
+(``current_principal()``, read only from the verified access token) equals
+the principal configured for ``author`` in
+``system_alert_self_close.principals`` (see
+``chatroom._system_alert_self_close_admits``). That map is empty by default,
+and an instance without auth never has a principal: in either case nothing
+is admitted, whatever the thread and the trailer say. Pinned by
+``tests/unit/test_system_alert_self_close.py::test_an_impersonated_sweeper_with_a_valid_trailer_is_refused_unread``.
+Only then does :func:`assess_system_alert_self_close` decide, from the
+thread as read and the summary as sent:
 
 1. ``thread.owner`` is a non-empty str and equals ``author``;
 2. ``author`` is one of the configured ``closers`` (exact match);
@@ -48,9 +55,11 @@ it is not an owner bypass (``owner_override`` stays False and no
 - Magickit checks the trailer's form and that author, owner and tags agree.
   Whether ``.mindwire-gate`` is really at that ref and sha is NOT checked here;
   mindwire's ``gate_bootstrap.py`` is what guarantees it.
-- ``author`` is not authenticated at the MCP layer (see the note on
-  ``CLOSEABLE_ROLES``). The ceiling is the same as the owner check's: the
-  thread must be owned by the author, which Conclair re-checks.
+- ``author`` on its own is not authenticated at the MCP layer (see the note
+  on ``CLOSEABLE_ROLES``), so this carve-out does not trust it: the hook
+  binds it to a verified principal before the thread is read (see "The rule"
+  above; PR-gate #188 rounds 1-2). This module's predicate is pure and checks
+  only the thread and the trailer; it does no authentication itself.
 - The tag condition is judged on the thread as read before the close. It is
   not re-checked at close time. If a second kind is ever configured, a tag
   merely *added* between the read and the close can break "exactly one kind";
