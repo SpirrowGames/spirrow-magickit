@@ -13,7 +13,16 @@ The order of steps is the design. Everything that can refuse happens
 before anything that changes state:
 
 1. lock the target (R-9), and mark any deploy left ``running`` by a
-   dead runner as ``interrupted``
+   dead runner as ``interrupted``; then, for a target that declares
+   one, take the service's own exclusive lock
+   (:mod:`magickit.deploy.exclusive`) without waiting. It is held to the
+   end -- diagnosis and the recording of a failure or a crash included
+   -- so the service's own work cannot start on a half-deployed tree
+   while the runner is alive. The guarantee does not outlive the runner
+   process: the cases that release the lock before the result is
+   recorded, the window they leave, and how the next deploy recovers
+   are stated once, in the ``exclusive_lock`` field comment of
+   :class:`magickit.deploy.registry.DeployTarget`
 2. pick the directory to work in -- the *standby* slot for a two-slot
    target (:mod:`magickit.deploy.releases`), the live tree otherwise
 3. pin it to the approved commit -- refuses on a dirty tree, an
@@ -48,6 +57,7 @@ import os
 import subprocess
 import sys
 import time
+from contextlib import ExitStack
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -55,8 +65,8 @@ from pathlib import Path
 import httpx
 
 from magickit.deploy import agent as agent_mod
+from magickit.deploy import exclusive, records, releases
 from magickit.deploy import pin as pin_mod
-from magickit.deploy import records, releases
 from magickit.deploy.records import (
     SERVICE_DOWN,
     SERVICE_UNKNOWN,
@@ -107,7 +117,13 @@ class _Steps:
 
 
 def run(request_id: str, *, store: DeployStore | None = None) -> DeployResult:
-    """Execute one approved deploy request. Never raises for deploy failure."""
+    """Execute one approved deploy request. Never raises for deploy failure.
+
+    The one exception: for a target with an exclusive lock, if the crash
+    could not be recorded on either of two attempts made while the lock
+    was held, the error propagates rather than being recorded unlocked
+    (see the outer handler below).
+    """
     store = store or records.get_store()
     request = store.load(request_id)
     steps = _Steps()
@@ -141,6 +157,16 @@ def run(request_id: str, *, store: DeployStore | None = None) -> DeployResult:
             service_state=SERVICE_UNKNOWN,
         )
 
+    # `outcome` is set the moment a result has been recorded, so an error
+    # from releasing a lock afterwards cannot be mistaken for a crash of
+    # the deploy and overwrite what was recorded. Pinned by
+    # tests/unit/test_deploy_runner.py::
+    # test_a_failing_lock_release_does_not_overwrite_a_recorded_success.
+    outcome: DeployResult | None = None
+    # Set once the target's exclusive lock is held. From then on a failure
+    # is recorded only while the lock is still held: the outer handler,
+    # which runs after the lock is gone, must not record it instead.
+    exclusive_held = False
     try:
         with store.target_lock(request.target):
             store.reap_interrupted(request.target, excluding=request.request_id)
@@ -154,7 +180,45 @@ def run(request_id: str, *, store: DeployStore | None = None) -> DeployResult:
                 ref=request.ref,
                 approved_by=request.approved_by,
             )
-            return _run_locked(store, request, target, steps)
+            with ExitStack() as held:
+                if target.exclusive_lock is not None:
+                    # Only the taking is caught here. Everything that runs
+                    # while the lock is held -- the deploy, the diagnosis,
+                    # and the crash record below -- is outside this `try`,
+                    # so an error there can never be reported as "the lock
+                    # was not taken, nothing was changed". Pinned by
+                    # tests/unit/test_deploy_runner.py::
+                    # test_an_oserror_while_held_is_a_crash_not_a_lock_refusal and
+                    # test_an_oserror_inside_the_crash_record_is_recorded_while_held.
+                    try:
+                        held.enter_context(exclusive.hold(target.exclusive_lock))
+                    except exclusive.ExclusiveLockError as exc:
+                        steps.record("exclusive-lock", False, str(exc))
+                        outcome = _fail(
+                            store,
+                            request,
+                            steps,
+                            error=(
+                                f"{target.name}'s own exclusive lock could not be "
+                                f"taken: {exc}. Nothing was changed."
+                            ),
+                            service_state=SERVICE_UNKNOWN,
+                            services=list(target.services),
+                        )
+                        return outcome
+                    exclusive_held = True
+                    steps.record("exclusive-lock", True, str(target.exclusive_lock))
+                try:
+                    outcome = _run_locked(store, request, target, steps)
+                except Exception as exc:  # noqa: BLE001 -- see _crashed
+                    # Recorded while the exclusive lock is still held: a
+                    # crash after the switch leaves the tree in whatever
+                    # state it reached, and the service's own work must not
+                    # start on it before the failure is on record. Pinned by
+                    # tests/unit/test_deploy_runner.py::
+                    # test_the_lock_is_held_while_a_crash_after_the_switch_is_recorded.
+                    outcome = _crashed_twice(store, request, target, steps, exc)
+                return outcome
     except records.DeployLockedError as exc:
         return _fail(
             store,
@@ -164,25 +228,94 @@ def run(request_id: str, *, store: DeployStore | None = None) -> DeployResult:
             service_state=SERVICE_UNKNOWN,
             services=list(target.services),
         )
-    except Exception as exc:  # noqa: BLE001 -- see below
-        # The request has already been marked `running` by this point, so
-        # an escaping exception would leave it that way with no process
-        # behind it, and nothing would reap it until an unrelated deploy
-        # of the same target happened along. A crash has to become a
-        # recorded failure, whatever it was.
-        logger.exception("Deploy runner crashed", request_id=request.request_id)
-        return _fail(
-            store,
-            request,
-            steps,
-            error=(
-                f"the deploy runner failed unexpectedly ({type(exc).__name__}: {exc}). "
-                "Check the service directly -- the state at the moment of the crash "
-                "was not recorded."
-            ),
-            service_state=SERVICE_UNKNOWN,
-            services=list(target.services),
+    except Exception as exc:  # noqa: BLE001 -- see _crashed
+        if outcome is not None:
+            # The deploy's result is already on record; this came from
+            # letting go of a lock afterwards. Reporting it as a deploy
+            # crash would overwrite a true result with a false one.
+            logger.exception(
+                "Releasing a deploy lock failed after the result was recorded",
+                request_id=request.request_id,
+            )
+            return outcome
+        if exclusive_held:
+            # Both recording attempts failed while the exclusive lock was
+            # held. A third, made here, would run with the lock released
+            # and the request still `running` -- the window the lock
+            # exists to close. Let it escape: the request stays `running`
+            # and the next deploy of this target reaps it as
+            # `interrupted` (tests/unit/test_deploy_runner.py::
+            # test_taking_the_lock_reaps_a_deploy_whose_runner_died), and
+            # the runner unit's own failure is the loud signal. Pinned by
+            # tests/unit/test_deploy_runner.py::
+            # test_a_crash_that_cannot_be_recorded_is_not_recorded_unlocked.
+            logger.exception(
+                "Deploy runner crashed and its failure could not be recorded",
+                request_id=request.request_id,
+            )
+            raise
+        return _crashed(store, request, target, steps, exc)
+
+
+def _crashed_twice(
+    store: DeployStore,
+    request: DeployRequest,
+    target: DeployTarget,
+    steps: _Steps,
+    exc: Exception,
+) -> DeployResult:
+    """:func:`_crashed`, retried once if recording the crash itself fails.
+
+    Called while the locks are still held, so both attempts happen before
+    anything else may touch the target. The retry records the *original*
+    crash, ``exc``: the recording error is logged on its own and never
+    stands in for the deploy's diagnosis (tests/unit/test_deploy_runner.py::
+    test_an_oserror_inside_the_crash_record_is_recorded_while_held). A
+    second failure propagates.
+    """
+    try:
+        return _crashed(store, request, target, steps, exc)
+    except Exception as recording_exc:  # noqa: BLE001 -- the retry is the handling
+        logger.exception(
+            "Recording the deploy crash failed; retrying while the locks are held",
+            request_id=request.request_id,
+            exc_info=recording_exc,
         )
+    # The retry runs outside the handler above, so no recording error is
+    # "being handled" while it logs; and _crashed names its exception
+    # explicitly anyway. Each log event carries its own exception: pinned by
+    # tests/unit/test_deploy_runner.py::
+    # test_an_oserror_inside_the_crash_record_is_recorded_while_held.
+    return _crashed(store, request, target, steps, exc)
+
+
+def _crashed(
+    store: DeployStore,
+    request: DeployRequest,
+    target: DeployTarget,
+    steps: _Steps,
+    exc: Exception,
+) -> DeployResult:
+    """Turn an unexpected exception into a recorded failure.
+
+    The request may already be marked `running`, so an escaping exception
+    would leave it that way with no process behind it, and nothing would
+    reap it until an unrelated deploy of the same target happened along.
+    A crash has to become a recorded failure, whatever it was.
+    """
+    logger.exception("Deploy runner crashed", request_id=request.request_id, exc_info=exc)
+    return _fail(
+        store,
+        request,
+        steps,
+        error=(
+            f"the deploy runner failed unexpectedly ({type(exc).__name__}: {exc}). "
+            "Check the service directly -- the state at the moment of the crash "
+            "was not recorded."
+        ),
+        service_state=SERVICE_UNKNOWN,
+        services=list(target.services),
+    )
 
 
 def _run_locked(

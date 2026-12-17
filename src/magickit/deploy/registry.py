@@ -147,6 +147,43 @@ class DeployTarget:
     #: and restart. Both are supported on purpose, so targets can be
     #: converted one at a time rather than in one move.
     releases_root: Path | None = None
+    #: Absolute path of a lock file the *service itself* uses to keep its
+    #: own work from overlapping a deploy. When set, the runner takes it
+    #: with :func:`magickit.deploy.exclusive.hold` -- non-blocking -- right
+    #: after the per-target deploy lock and before anything is pinned,
+    #: and holds it until the result is recorded, failures and crashes
+    #: included. If it cannot be taken the deploy fails having changed
+    #: nothing. Pinned by ``tests/unit/test_deploy_runner.py``:
+    #: ``test_a_lock_held_by_the_service_refuses_the_deploy_before_the_pin``
+    #: and the ``test_the_lock_is_held_*`` tests.
+    #:
+    #: The guarantee lasts only as long as the runner process does. Two
+    #: cases release the lock *before the result is recorded*, and both
+    #: leave the same window:
+    #:
+    #: - the runner dies abruptly (``SIGKILL``, OOM, host loss) while
+    #:   holding the lock and before the result is recorded -- possibly
+    #:   after the switch -- so the kernel releases it;
+    #: - recording a crash fails on both attempts the runner makes while
+    #:   holding the lock, so the error propagates and the lock is
+    #:   released (``test_a_crash_that_cannot_be_recorded_is_not_recorded_unlocked``).
+    #:
+    #: In both, the request is left ``running`` and the service's own work
+    #: can start on whatever tree the runner left, before anything records
+    #: it; the next deploy of the target marks a request left ``running``
+    #: as ``interrupted`` (``test_taking_the_lock_reaps_a_deploy_whose_runner_died``).
+    #: A runner that dies after the result is recorded but before the lock
+    #: is released leaves that recorded result as it is: nothing is
+    #: ``running``, so there is nothing to reap. A target whose service
+    #: cannot tolerate the window above should not rely on this lock alone.
+    #:
+    #: The file is the service's: the runner never creates or writes it.
+    #: Setting this asserts an installation invariant the runner cannot
+    #: check: every ancestor of the path and the lock's own directory are
+    #: writable only by principals the service already trusts (see
+    #: :mod:`magickit.deploy.exclusive`). ``None`` -- every target today --
+    #: means no such lock and no change in behaviour.
+    exclusive_lock: Path | None = None
 
     @property
     def uses_releases(self) -> bool:
