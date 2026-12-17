@@ -35,6 +35,7 @@ PAYLOAD_PROVENANCE = FIXTURES / "system_alert_self_close_payload.provenance.json
 
 GATE_TAG = "gate:naysayer"
 AUTHOR = "orchestrator"
+PRINCIPAL = "google:sweeper@example.com"
 PROJECT = "spirrow-example"
 THREAD = "T-gate-bootstrap-example"
 SHA = "0123456789abcdef0123456789abcdef01234567"
@@ -261,6 +262,9 @@ def test_the_carve_out_ships_disabled_with_180s_initial_values() -> None:
             "refs": ["worktree", "origin/HEAD", "origin/main", "origin/develop"],
         }
     }
+    # No closer is bound to a verified principal, so nothing is admitted
+    # until a person configures one (PR-gate #188 round 2).
+    assert settings.system_alert_self_close_principals == {}
 
 
 def test_the_shipped_config_file_leaves_it_disabled() -> None:
@@ -282,6 +286,37 @@ def test_a_non_bool_enabled_loads_as_false(tmp_path: Any, value: str) -> None:
         settings = _load(tmp_path, f"system_alert_self_close:\n  enabled: {value}\n")
     assert settings.system_alert_self_close_enabled is False
     assert log.warning.called
+
+
+def test_a_well_formed_principals_block_is_loaded(tmp_path: Any) -> None:
+    settings = _load(
+        tmp_path,
+        f"system_alert_self_close:\n  principals:\n    orchestrator: {PRINCIPAL}\n",
+    )
+    assert settings.system_alert_self_close_principals == {AUTHOR: PRINCIPAL}
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "google:sweeper@example.com",
+        "[orchestrator]",
+        "'null-valued'",
+        "\n    orchestrator: ''",
+        "\n    orchestrator: 'google:a b'",
+        "\n    orchestrator: [google:x]",
+        "\n    orchestrator: 1",
+        "\n    'release bot': google:x",
+    ],
+)
+def test_a_malformed_principals_block_is_refused(tmp_path: Any, value: str) -> None:
+    with pytest.raises(ValueError, match="principals"):
+        _load(tmp_path, f"system_alert_self_close:\n  principals: {value}\n")
+
+
+def test_a_present_but_empty_principals_key_is_refused(tmp_path: Any) -> None:
+    with pytest.raises(ValueError, match="principals is present but empty"):
+        _load(tmp_path, "system_alert_self_close:\n  principals:\n")
 
 
 def test_yaml_without_the_block_keeps_the_defaults(tmp_path: Any) -> None:
@@ -366,13 +401,21 @@ def test_a_well_formed_kinds_block_is_loaded(tmp_path: Any) -> None:
 # --------------------------------------------------------------------------- #
 
 
-def _settings(*, enabled: Any = True, gate_enabled: bool = True) -> Settings:
+def _settings(
+    *,
+    enabled: Any = True,
+    gate_enabled: bool = True,
+    principals: dict[str, str] | None = None,
+) -> Settings:
     settings = Settings(
         conclair_url="http://localhost:8115",
         conclair_timeout=5.0,
         naysayer_gate_enabled=gate_enabled,
         naysayer_gate_tag=GATE_TAG,
         naysayer_identities=["Einstein"],
+        system_alert_self_close_principals=(
+            {AUTHOR: PRINCIPAL} if principals is None else principals
+        ),
     )
     # Set after construction so a non-bool value reaches the wrapper as is,
     # exactly as the "is not True" check in the hook has to treat it.
@@ -473,6 +516,7 @@ async def _close(
     settings: Settings | None = None,
     store: Any = None,
     prismind: MagicMock | None = None,
+    principal: str | None = PRINCIPAL,
     **payload: Any,
 ) -> tuple[dict[str, Any], Any]:
     tools = _capture_tools(settings or _settings())
@@ -488,6 +532,7 @@ async def _close(
     with (
         patch.object(chatroom_tools, "_adapter", return_value=store),
         patch.object(chatroom_tools, "_prismind_adapter", return_value=prismind or _prismind()),
+        patch.object(chatroom_tools, "current_principal", return_value=principal),
     ):
         result = await tools["chatroom_close_thread"](**kwargs)
     return result, store
@@ -548,6 +593,9 @@ async def test_mindwires_golden_payload_closes_its_own_alert(case: dict[str, Any
     assert kwargs["owner_override"] is False
     assert kwargs["close_sanction"] is None
     assert kwargs["summary_content"] == payload["summary_content"]
+    # The close carries the verified principal to Conclair, so the resolution
+    # is attributed to the authenticated sweeper, not to the claimed name only.
+    assert kwargs["authenticated_principal"] == PRINCIPAL
 
 
 @pytest.mark.asyncio
@@ -807,22 +855,36 @@ async def test_a_raising_adapter_release_after_a_good_read_is_cleanup_only() -> 
 
 
 @pytest.mark.asyncio
-async def test_an_impersonator_gains_nothing_the_human_claim_does_not_already_give() -> None:
-    """PR-gate #188 round 1 objection 2, the ceiling argument.
+@pytest.mark.parametrize(
+    ("principal", "principals"),
+    [
+        (None, None),  # no verified principal (e.g. the instance without auth)
+        ("google:someone-else@example.com", None),  # a different principal
+        (PRINCIPAL, {}),  # nothing configured: the default
+        (PRINCIPAL, {"Fermi": PRINCIPAL}),  # bound, but to another closer
+    ],
+)
+async def test_an_impersonated_sweeper_with_a_valid_trailer_is_refused_unread(
+    principal: str | None, principals: dict[str, str] | None
+) -> None:
+    """PR-gate #188 round 2: a claimed ``author=orchestrator`` is not enough.
 
-    ``author`` is unauthenticated at the MCP layer, so a caller can claim to
-    be ``orchestrator``. With the carve-out disabled, the same caller can
-    already close the same orchestrator-owned alert by claiming ``human``
-    with an ``owner_override_reason``. The carve-out adds a second name for a
-    close that was already reachable; it does not make a new thread closable.
+    The trailer, owner and tags all satisfy the carve-out; only the caller's
+    verified principal is wrong or unbound. The original refusal comes back
+    unchanged, the thread is not read, nothing is closed, and the reason is
+    ``caller_unverified``.
     """
+    original = await _original_refusal()
     store = FakeConclair(_thread())
-    result, store = await _close(
-        settings=_settings(enabled=False),
-        store=store,
-        author="human",
-        embodiment="",
-        owner_override_reason="force-close",
+    with patch.object(chatroom_tools, "logger") as log:
+        result, store = await _close(
+            settings=_settings(principals=principals), store=store, principal=principal
+        )
+
+    assert result == original
+    store.get_thread.assert_not_awaited()
+    store.close_thread.assert_not_awaited()
+    assert store.thread["status"] == "active"
+    assert any(
+        c.kwargs.get("reason") == sasc.REASON_CALLER_UNVERIFIED for c in log.info.call_args_list
     )
-    assert "error_type" not in result, result
-    assert result["thread"]["status"] == "resolved"

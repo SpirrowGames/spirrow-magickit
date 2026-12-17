@@ -96,6 +96,10 @@ REASON_REF_NOT_ALLOWED = "ref_not_allowed"
 #: Assigned by the hook, not by the predicate: the thread read failed or did
 #: not return a thread mapping, so the predicate was never called.
 REASON_THREAD_UNREADABLE = "thread_unreadable"
+#: Assigned by the hook, not by the predicate: the request carries no verified
+#: principal, or not the one configured for the claimed closer, so the thread
+#: is not even read (PR-gate #188 round 2).
+REASON_CALLER_UNVERIFIED = "caller_unverified"
 
 
 @dataclass(frozen=True)

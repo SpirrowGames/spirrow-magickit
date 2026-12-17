@@ -55,6 +55,9 @@ from magickit.mcp.settled_disposition import (
     settled_close_sanction,
 )
 from magickit.mcp.system_alert_self_close import (
+    REASON_CALLER_UNVERIFIED as REASON_SYSTEM_ALERT_CALLER_UNVERIFIED,
+)
+from magickit.mcp.system_alert_self_close import (
     REASON_THREAD_UNREADABLE as REASON_SYSTEM_ALERT_THREAD_UNREADABLE,
     assess_system_alert_self_close,
 )
@@ -2129,12 +2132,17 @@ async def _system_alert_self_close_admits(
     tests/unit/test_system_alert_self_close.py::test_an_unreadable_thread_keeps_the_original_refusal
     and ``::test_a_raising_read_or_close_keeps_the_original_refusal``.
 
-    What this does not add (PR-gate #188 round 1 objection 2): ``author`` is
-    not authenticated here, so a caller can claim to be a configured closer.
-    That does not raise the ceiling on who can close such a thread: the same
-    caller can already claim the identity ``human`` and force-close it with
-    an ``owner_override_reason`` (ADR-2026-06-04-19 D-5 path above). Pinned
-    by ``::test_an_impersonator_gains_nothing_the_human_claim_does_not_already_give``.
+    The claimed ``author`` is not trusted on its own (PR-gate #188 rounds 1
+    and 2, objection: attribution). Before the thread is read, the request's
+    verified principal (``current_principal()``, read only from the verified
+    access token) must equal the principal configured for that closer in
+    ``system_alert_self_close.principals``. No principal, a different one,
+    or no entry for the closer (the default is empty) is
+    ``caller_unverified`` and returns False, so a caller that merely claims
+    to be the sweeper gets the original refusal even with a valid trailer.
+    On an instance without auth there is never a principal, so the
+    carve-out never applies there. Pinned by
+    tests/unit/test_system_alert_self_close.py::test_an_impersonated_sweeper_with_a_valid_trailer_is_refused_unread.
     """
     if gate_error.get("error_type") != "RoleNotAllowedToClose":
         return False
@@ -2143,6 +2151,17 @@ async def _system_alert_self_close_admits(
     if settled_head_msg_id != "" or owner_override_reason != "" or naysayer_override_reason != "":
         return False
     if _settings is None or _settings.system_alert_self_close_enabled is not True:
+        return False
+
+    expected_principal = _settings.system_alert_self_close_principals.get(author)
+    if expected_principal is None or current_principal() != expected_principal:
+        logger.info(
+            "system-alert self-close not applied",
+            reason=REASON_SYSTEM_ALERT_CALLER_UNVERIFIED,
+            project=project,
+            thread_id=thread_id,
+            author=author,
+        )
         return False
 
     # Fail-closed on every way the read can go wrong, a raised exception

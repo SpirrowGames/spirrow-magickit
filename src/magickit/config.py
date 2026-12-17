@@ -188,6 +188,33 @@ class Settings(BaseSettings):
         }
     )
 
+    # ``principals`` binds each closer to the verified caller principal
+    # (``google:<verified email>``) that alone may use the carve-out under
+    # that name (PR-gate #188 round 2). Empty by default, so nothing is
+    # admitted until a person configures it. Pinned by
+    # tests/unit/test_system_alert_self_close.py::test_a_malformed_principals_block_is_refused.
+    system_alert_self_close_principals: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("system_alert_self_close_principals", mode="before")
+    @classmethod
+    def _self_close_principals_are_well_formed(cls, value: Any) -> Any:
+        def token(item: Any) -> bool:
+            return type(item) is str and item != "" and not any(c.isspace() for c in item)
+
+        if type(value) is not dict:
+            raise ValueError(
+                "system_alert_self_close.principals must be a mapping of closer -> "
+                f"verified principal, not {type(value).__name__}."
+            )
+        for closer, principal in value.items():
+            if not token(closer) or not token(principal):
+                raise ValueError(
+                    f"system_alert_self_close.principals entry {closer!r}: {principal!r} "
+                    "must map a non-empty name to a non-empty principal, both "
+                    "without whitespace."
+                )
+        return value
+
     @field_validator("system_alert_self_close_enabled", mode="before")
     @classmethod
     def _self_close_enabled_is_a_real_bool(cls, value: Any) -> bool:
@@ -896,6 +923,7 @@ class Settings(BaseSettings):
             for yaml_key, field in (
                 ("closers", "system_alert_self_close_closers"),
                 ("kinds", "system_alert_self_close_kinds"),
+                ("principals", "system_alert_self_close_principals"),
             ):
                 if yaml_key in self_close:
                     if self_close.get(yaml_key) is None:
