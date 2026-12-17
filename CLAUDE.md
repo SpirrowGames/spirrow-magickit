@@ -105,8 +105,9 @@ Adapter で抽象化。命名は class=PascalCase, 関数変数=snake_case, 定�
 | `github_dispatch.py` | `github` `github_operations` |
 | `health.py` | `service_health` |
 | `host.py` | `host_task_targets` `host_probe` (ホストの型付き調査。承認なし・両インスタンス) |
+| `codepyxis.py` | `codepyxis_search` `codepyxis_get_finding` `codepyxis_list_sources` `codepyxis_list_review_queue` `codepyxis_add_finding` `codepyxis_verify_finding` `codepyxis_flag_finding` (両インスタンス) |
 
-`service_health` は Cognilens / Prismind / Lexora / Conclair / github-mcp を一括チェック。
+`service_health` は Cognilens / Prismind / Lexora / Conclair / github-mcp / verimend / CodePyxis を一括チェック。
 github-mcp は PAT 未設定時 `status="disabled"` で、表示はするが健全性比率からは除外する。
 
 ### knowledge の口 (`knowledge.py`)
@@ -130,6 +131,23 @@ github-mcp は PAT 未設定時 `status="disabled"` で、表示はするが健�
   `call_knowledge_tool` (失敗は `PrismindCallError`、`success: false` は答えとして読む) を使う。
   Prismind の `delete_knowledge` は 2026-02-04 から prismind#45 まで毎回
   `name 'user' is not defined` を返しており、`cleanup_documents` は消えていない行を「消した」と数えていた
+
+### CodePyxis の口 (`codepyxis.py`)
+
+*(chatroom spirrow-codepyxis T-codepyxis-v1 msg-064・msg-065、Takahito 承認済み 2026-12-18)*
+
+- **CodePyxis は Unix socket の接続相手の uid を見る。Magickit の実行ユーザー sgadmin を中継として
+  許している** (msg-065。spirrow-conclair msg-170 の裁定 A「中継は専用ユーザー」とは別の判断で、
+  CodePyxis では sgadmin のままでよいとした)。∴ CodePyxis に届く「入口」と「主体」は
+  「Magickit がそう言った」以上の保証ではない。socket の group `codepyxis-client` に sgadmin が
+  入っていないと connect できない (group を足したら Magickit の unit を再起動する)
+- **入口の名乗りは instance で決まる**: 認証のある面は `public` + 検証済みの主体、無認証の面は
+  `tailnet` (主体を送らない)。`mcp_server.py` が `auth_disabled()` から `entry` を渡す。
+  主体は access token からだけ取る (`chatroom_relay.current_principal`)。引数から取る道は作らない
+- **role は chatroom の段 1 を共用し、登録簿に無い identity は拒否**。chatroom の投稿は未登録なら
+  role を落として通すが、CodePyxis は role を必須で記録するので「検証済みの role しか送らない」側に倒す
+- **identity `human` は Magickit からは書けない**。人の検証はサーバ上の CodePyxis CLI
+  (`sudo -u codepyxis codepyxis call ...`) で行う。CodePyxis 側も中継からの `human` を 403 で断る
 
 ### UTID / project_uid
 

@@ -1368,14 +1368,15 @@ github(operation="list_issues", arguments={"owner": "SpirrowGames", "repo": "spi
 
 | ツール | 用途 |
 |--------|------|
-| `service_health` | Cognilens / Prismind / Lexora / Conclair / github-mcp / verimend の稼働状況を一括チェック |
+| `service_health` | Cognilens / Prismind / Lexora / Conclair / github-mcp / verimend / CodePyxis の稼働状況を一括チェック |
 
 ```python
 service_health()
 # -> {"status": "healthy", "services": {
 #      "cognilens": {...}, "prismind": {...}, "lexora": {...}, "conclair": {...},
 #      "github_mcp": {"status": "healthy", "operation_count": 35, ...},
-#      "verimend": {"status": "healthy", "response_time_ms": 3.1, "url": "..."}}}
+#      "verimend": {"status": "healthy", "response_time_ms": 3.1, "url": "..."},
+#      "codepyxis": {"status": "healthy", "response_time_ms": 4.0, "socket": "/run/codepyxis/codepyxis.sock"}}}
 # github_mcp は GITHUB_MCP_PAT 未設定時 status="disabled"（表示はするが健全性比率からは除外）
 # verimend は board.verimend_url の GET /health。200 → healthy、それ以外 → unhealthy、
 # 例外 → error。比率に数える。board.verimend_url が空なら status="disabled"（比率の外）
@@ -1386,6 +1387,60 @@ service_health()
 #   status="unhealthy" → error="HTTP <status_code>"（例: "HTTP 503"）
 #   status="error"     → error は固定の分類名（timeout / connect_error / http_error / unexpected_error）
 # どちらの場合も例外の文字列は応答に入れず log にだけ出す
+# codepyxis は codepyxis.socket (Unix socket) の GET /health。200 かつ本文の status が "ok" のときだけ
+# healthy (CodePyxis は store が使えないと "degraded" を返す)、それ以外 → unhealthy、例外 → error
+# (固定の分類名)。比率に数える。codepyxis.socket が空なら status="disabled"（比率の外）
+```
+
+### CodePyxis (`codepyxis.py`)
+
+根拠付きのコード知見ストア CodePyxis (spirrow-codepyxis) を読む・書く口。
+chatroom spirrow-codepyxis `T-codepyxis-v1` の段階 3（裁定 msg-064・msg-065、Takahito 承認済み 2026-12-18）。
+CodePyxis 側の規則は spirrow-codepyxis の `docs/design.md` 7・13・14 章。
+
+| ツール | 面 | 用途 |
+|--------|----|------|
+| `codepyxis_search` | 両方 | 知見をキーワードで探す（段階 4 まで埋め込みなし）。結果に引用は入らない |
+| `codepyxis_get_finding` | 両方 | 知見 1 件と根拠・検証・疑義。`public_safe` で引用を省く |
+| `codepyxis_list_sources` | 両方 | source と snapshot（根拠に使える版）の一覧 |
+| `codepyxis_list_review_queue` | 両方 | 未検証・古い可能性あり・疑義ありの一覧 |
+| `codepyxis_add_finding` | 両方 | 根拠付きの知見を保存する。根拠が無い・検査に通らないものは下書き |
+| `codepyxis_verify_finding` | 両方 | 他の identity の知見を検証済み・反証にする（反証は根拠が必須） |
+| `codepyxis_flag_finding` | 両方 | 疑義の申し立てと解決 |
+
+- **CodePyxis への道は Unix socket 1 本** (`codepyxis.socket`、本番は `/run/codepyxis/codepyxis.sock`)。
+  CodePyxis は接続相手の uid (`SO_PEERCRED`) を確かめ、Magickit の実行ユーザー (sgadmin) を中継として許す。
+  空なら全ツールが、引数や登録簿を見る前に `CodePyxisNotConfigured` を返す
+- **書き込みは入口を名乗る**。認証のある面は `X-CodePyxis-Entry: public` と、アクセストークンから取った
+  検証済みの主体 (`google:<email>`) を `X-CodePyxis-Principal` で送る。主体が取れなければ
+  `PrincipalUnavailable` で送らない。無認証の面は `tailnet` だけを送る。CodePyxis は両方を追記だけの
+  監査に残す。これは「Magickit がそう言った」以上の保証ではない (sgadmin のどのプロセスでも socket に届く)
+- **書き込みは identity / role / embodiment が必須**。identity は自己申告 (chatroom と同じ)。role は
+  chatroom の段 1 (`_check_role_allowed`) で identity の `allowed_roles` と照合する。**登録簿に無い
+  identity は拒否** (`IdentityNotRegistered`) — chatroom の投稿は role を落として通すが、CodePyxis は
+  role を記録するので検証していない role を送らない。identity `human` (ADR-11 の key で比べる) は
+  `HumanWritesAreCliOnly`: 人の書き込みはサーバ上の CodePyxis CLI だけ
+- 知見の id は `F-` に、先頭が 0 でない 19 桁までの正の 10 進数を続けたものだけを受け付ける
+  (`F-12` など。`F-0` / `F-01` / `12` は `InvalidFindingId`)。呼び出し側の値で request の path を
+  変えられないようにするため
+- **本文は加工しない**。成功は CodePyxis の本文そのまま。CodePyxis の拒否は
+  `{"error_type": "CodePyxisRefused", "status": n, "body": ...}`。`body` は JSON として読めた値そのまま
+  (object でも list でも文字列でも)。JSON として読めない本文 (HTML、生のスタックトレースなど) は `null` にする。
+  これは JSON かどうかの規則であって、中身の選別ではない (JSON の値の中の文字列はそのまま渡る)。届かなければ
+  `{"error_type": "CodePyxisUnavailable", "error": "timeout" | "connect_error" | "http_error" | "unexpected_error"}`
+  (例外の文字列は log だけ)。成功なのに JSON の object でなければ `CodePyxisMalformed`
+- 状態は draft / unverified / verified / refuted / superseded。「古い可能性あり」「疑義あり」は状態ではなく
+  各知見の `flags` (`stale` / `disputed`)
+
+```python
+codepyxis_search(q="UpdateAsset", source=["ue"], verified_only=True)
+codepyxis_get_finding(finding_id="F-1")
+codepyxis_add_finding(identity="Bohr", role="proposer", embodiment="web_ai_chat",
+    question="BehaviorTree の正本はどちら？", conclusion="エディタのグラフ側。…",
+    evidence=[{"source": "ue", "commit": "5.7.3", "path": "Engine/Source/.../BehaviorTree.h",
+               "line_start": 15, "line_end": 27, "symbol": "UBehaviorTree", "quote": "<読んだ行>"}])
+codepyxis_verify_finding(finding_id="F-2", identity="Fermi", role="reviewer",
+    embodiment="terminal_coding_agent", verdict="verified", note="BehaviorTreeGraph.cpp を読んで確認")
 ```
 
 ### verimend の照合状況 (`verimend.py`)

@@ -18,6 +18,7 @@ from magickit.mcp.tools import (
     agent_session,
     chatroom,
     chatroom_relay,
+    codepyxis,
     deploy,
     document,
     document_maintenance,
@@ -209,6 +210,13 @@ rather than calling individual services separately.""",
     if not auth_disabled():
         chatroom_relay.register_tools(mcp, settings)
         verimend.register_tools(mcp, settings)
+
+    # CodePyxis (spirrow-codepyxis T-codepyxis-v1 msg-064 ruling 2): the same
+    # seven tools on both instances. Writes name the entry they came through:
+    # public (OAuth; the verified principal goes with it) or tailnet.
+    codepyxis.register_tools(
+        mcp, settings, entry="tailnet" if auth_disabled() else "public"
+    )
 
     # Host tasks, step 1 (T-host-task-request-with-human-approval): typed,
     # read-only probes. Registered on both instances: nothing here changes
