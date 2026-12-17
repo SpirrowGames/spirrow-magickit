@@ -82,6 +82,13 @@ class Settings(BaseSettings):
     # is refused (fail-closed).
     chatroom_relay_principal: str = Field(default="")
 
+    # spirrow-codepyxis T-codepyxis-v1 stage 3: CodePyxis's Unix socket
+    # (``magickit.mcp.tools.codepyxis``). Empty: the seven codepyxis_* tools
+    # answer CodePyxisNotConfigured and service_health reports it disabled.
+    # Production sets ``codepyxis.socket`` in config/magickit_config.yaml.
+    codepyxis_socket: str = Field(default="")
+    codepyxis_timeout: float = Field(default=30.0, gt=0)
+
     # Tier-C rules (六ヶ条) source: the spirrow-docs checkout Prismind syncs
     # (T-tierc-rules-served-by-magickit rev.2 msg-2476 §1). Empty dir = not
     # configured: every read answers TierCRulesUnavailable(not_configured).
@@ -927,6 +934,12 @@ class Settings(BaseSettings):
                 flat_config["board_verimend_url"] = board.get("verimend_url") or ""
             if "verimend_timeout" in board:
                 flat_config["board_verimend_timeout"] = board.get("verimend_timeout")
+
+        if codepyxis_cfg := yaml_config.get("codepyxis"):
+            if "socket" in codepyxis_cfg:
+                flat_config["codepyxis_socket"] = codepyxis_cfg.get("socket") or ""
+            if "timeout" in codepyxis_cfg:
+                flat_config["codepyxis_timeout"] = codepyxis_cfg.get("timeout")
 
         # Chatroom ページ。キーがあるときだけ写す (無ければ上の既定値)。
         if (chat_view := yaml_config.get("chatroom_view")) is not None:

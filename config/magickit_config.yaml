@@ -71,6 +71,16 @@ board:
   # 空文字にすると読まない。
   verimend_url: "http://localhost:8118"
 
+# CodePyxis (spirrow-codepyxis): the code findings store, on its Unix socket.
+# The seven codepyxis_* tools and service_health's codepyxis item read it.
+# CodePyxis checks the connecting uid (SO_PEERCRED): this host's Magickit runs
+# as sgadmin, which is in /etc/codepyxis/codepyxis.env's CODEPYXIS_PEER_UIDS
+# and in the codepyxis-client group (T-codepyxis-v1 msg-065).
+# Empty: the tools answer CodePyxisNotConfigured.
+codepyxis:
+  socket: "/run/codepyxis/codepyxis.sock"
+  timeout: 30.0
+
 # Chatroom (/dashboard/chatroom) の一覧に出す NEXT。Conclair の一覧には次の担当が
 # 無いので、open のスレッドの最後の発言を読む (last_msg_id が変わるまでキャッシュ)。
 # キャッシュが空のとき (再起動の直後) に Conclair へ一度に押し寄せないための上限。
