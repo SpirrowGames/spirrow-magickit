@@ -1,0 +1,317 @@
+{
+  "schema": "replay_check_close_records/v1",
+  "cases": [
+    {
+      "case": {
+        "owner_relation": "author",
+        "owner_override": false,
+        "sanction_kind": null
+      },
+      "outcome": "stored",
+      "refused": null,
+      "replay": {
+        "owner_override": false,
+        "close_sanction_kind": null
+      }
+    },
+    {
+      "case": {
+        "owner_relation": "author",
+        "owner_override": false,
+        "sanction_kind": "human_override"
+      },
+      "outcome": "stored",
+      "refused": null,
+      "replay": {
+        "owner_override": false,
+        "close_sanction_kind": null
+      }
+    },
+    {
+      "case": {
+        "owner_relation": "author",
+        "owner_override": false,
+        "sanction_kind": "naysayer_approved"
+      },
+      "outcome": "stored",
+      "refused": null,
+      "replay": {
+        "owner_override": false,
+        "close_sanction_kind": null
+      }
+    },
+    {
+      "case": {
+        "owner_relation": "author",
+        "owner_override": false,
+        "sanction_kind": "pr_gate_ledger"
+      },
+      "outcome": "stored",
+      "refused": null,
+      "replay": {
+        "owner_override": false,
+        "close_sanction_kind": null
+      }
+    },
+    {
+      "case": {
+        "owner_relation": "author",
+        "owner_override": false,
+        "sanction_kind": "settled_disposition"
+      },
+      "outcome": "stored",
+      "refused": null,
+      "replay": {
+        "owner_override": false,
+        "close_sanction_kind": null
+      }
+    },
+    {
+      "case": {
+        "owner_relation": "author",
+        "owner_override": false,
+        "sanction_kind": "unspecified"
+      },
+      "outcome": "stored",
+      "refused": null,
+      "replay": {
+        "owner_override": false,
+        "close_sanction_kind": null
+      }
+    },
+    {
+      "case": {
+        "owner_relation": "author",
+        "owner_override": true,
+        "sanction_kind": null
+      },
+      "outcome": "stored",
+      "refused": null,
+      "replay": {
+        "owner_override": false,
+        "close_sanction_kind": null
+      }
+    },
+    {
+      "case": {
+        "owner_relation": "author",
+        "owner_override": true,
+        "sanction_kind": "human_override"
+      },
+      "outcome": "stored",
+      "refused": null,
+      "replay": {
+        "owner_override": false,
+        "close_sanction_kind": null
+      }
+    },
+    {
+      "case": {
+        "owner_relation": "author",
+        "owner_override": true,
+        "sanction_kind": "naysayer_approved"
+      },
+      "outcome": "stored",
+      "refused": null,
+      "replay": {
+        "owner_override": false,
+        "close_sanction_kind": null
+      }
+    },
+    {
+      "case": {
+        "owner_relation": "author",
+        "owner_override": true,
+        "sanction_kind": "pr_gate_ledger"
+      },
+      "outcome": "stored",
+      "refused": null,
+      "replay": {
+        "owner_override": false,
+        "close_sanction_kind": null
+      }
+    },
+    {
+      "case": {
+        "owner_relation": "author",
+        "owner_override": true,
+        "sanction_kind": "settled_disposition"
+      },
+      "outcome": "stored",
+      "refused": null,
+      "replay": {
+        "owner_override": false,
+        "close_sanction_kind": null
+      }
+    },
+    {
+      "case": {
+        "owner_relation": "author",
+        "owner_override": true,
+        "sanction_kind": "unspecified"
+      },
+      "outcome": "stored",
+      "refused": null,
+      "replay": {
+        "owner_override": false,
+        "close_sanction_kind": null
+      }
+    },
+    {
+      "case": {
+        "owner_relation": "other",
+        "owner_override": false,
+        "sanction_kind": null
+      },
+      "outcome": "refused",
+      "refused": {
+        "status": 409,
+        "error": "ChatroomIntegrityError"
+      },
+      "replay": null
+    },
+    {
+      "case": {
+        "owner_relation": "other",
+        "owner_override": false,
+        "sanction_kind": "human_override"
+      },
+      "outcome": "refused",
+      "refused": {
+        "status": 409,
+        "error": "ChatroomIntegrityError"
+      },
+      "replay": null
+    },
+    {
+      "case": {
+        "owner_relation": "other",
+        "owner_override": false,
+        "sanction_kind": "naysayer_approved"
+      },
+      "outcome": "refused",
+      "refused": {
+        "status": 409,
+        "error": "ChatroomIntegrityError"
+      },
+      "replay": null
+    },
+    {
+      "case": {
+        "owner_relation": "other",
+        "owner_override": false,
+        "sanction_kind": "pr_gate_ledger"
+      },
+      "outcome": "refused",
+      "refused": {
+        "status": 409,
+        "error": "ChatroomIntegrityError"
+      },
+      "replay": null
+    },
+    {
+      "case": {
+        "owner_relation": "other",
+        "owner_override": false,
+        "sanction_kind": "settled_disposition"
+      },
+      "outcome": "refused",
+      "refused": {
+        "status": 409,
+        "error": "ChatroomIntegrityError"
+      },
+      "replay": null
+    },
+    {
+      "case": {
+        "owner_relation": "other",
+        "owner_override": false,
+        "sanction_kind": "unspecified"
+      },
+      "outcome": "refused",
+      "refused": {
+        "status": 409,
+        "error": "ChatroomIntegrityError"
+      },
+      "replay": null
+    },
+    {
+      "case": {
+        "owner_relation": "other",
+        "owner_override": true,
+        "sanction_kind": null
+      },
+      "outcome": "stored",
+      "refused": null,
+      "replay": {
+        "owner_override": true,
+        "close_sanction_kind": "unspecified"
+      }
+    },
+    {
+      "case": {
+        "owner_relation": "other",
+        "owner_override": true,
+        "sanction_kind": "human_override"
+      },
+      "outcome": "stored",
+      "refused": null,
+      "replay": {
+        "owner_override": true,
+        "close_sanction_kind": "human_override"
+      }
+    },
+    {
+      "case": {
+        "owner_relation": "other",
+        "owner_override": true,
+        "sanction_kind": "naysayer_approved"
+      },
+      "outcome": "stored",
+      "refused": null,
+      "replay": {
+        "owner_override": true,
+        "close_sanction_kind": "naysayer_approved"
+      }
+    },
+    {
+      "case": {
+        "owner_relation": "other",
+        "owner_override": true,
+        "sanction_kind": "pr_gate_ledger"
+      },
+      "outcome": "stored",
+      "refused": null,
+      "replay": {
+        "owner_override": true,
+        "close_sanction_kind": "pr_gate_ledger"
+      }
+    },
+    {
+      "case": {
+        "owner_relation": "other",
+        "owner_override": true,
+        "sanction_kind": "settled_disposition"
+      },
+      "outcome": "stored",
+      "refused": null,
+      "replay": {
+        "owner_override": true,
+        "close_sanction_kind": "settled_disposition"
+      }
+    },
+    {
+      "case": {
+        "owner_relation": "other",
+        "owner_override": true,
+        "sanction_kind": "unspecified"
+      },
+      "outcome": "stored",
+      "refused": null,
+      "replay": {
+        "owner_override": true,
+        "close_sanction_kind": "unspecified"
+      }
+    }
+  ]
+}

@@ -13,7 +13,7 @@ from typing import Any
 
 from fastmcp import FastMCP
 
-from magickit.adapters.prismind import PrismindAdapter
+from magickit.adapters.prismind import PrismindAdapter, downstream_failure
 from magickit.config import Settings
 from magickit.utils.logging import get_logger
 from magickit.utils.user import get_current_user
@@ -253,11 +253,18 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
 
         # Advance the phase
         try:
-            await prismind.update_progress(
+            update_result = await prismind.update_progress(
                 current_phase=next_phase,
                 project=project,
                 user=effective_user,
             )
+            # msg-2449 B-Δ2: a Prismind ``success: False`` answer (``Unknown
+            # tool`` included) used to be taken as a successful update.
+            # Pinned by tests/unit/test_session_thread_partition.py::
+            # TestM15FailurePassThrough::test_d_lifecycle_paths_fail.
+            refusal = downstream_failure(update_result)
+            if refusal is not None:
+                raise RuntimeError(refusal.get("error") or "Prismind refused the update")
         except Exception as e:
             logger.error("Failed to update phase", error=str(e))
             return {
@@ -369,11 +376,15 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
 
         # Set the phase
         try:
-            await prismind.update_progress(
+            update_result = await prismind.update_progress(
                 current_phase=phase,
                 project=project,
                 user=effective_user,
             )
+            # msg-2449 B-Δ2: see advance_phase above.
+            refusal = downstream_failure(update_result)
+            if refusal is not None:
+                raise RuntimeError(refusal.get("error") or "Prismind refused the update")
         except Exception as e:
             logger.error("Failed to set phase", error=str(e))
             return {
