@@ -54,6 +54,13 @@ from magickit.mcp.settled_disposition import (
     settled_close_reason,
     settled_close_sanction,
 )
+from magickit.mcp.system_alert_self_close import (
+    REASON_CALLER_UNVERIFIED as REASON_SYSTEM_ALERT_CALLER_UNVERIFIED,
+)
+from magickit.mcp.system_alert_self_close import (
+    REASON_THREAD_UNREADABLE as REASON_SYSTEM_ALERT_THREAD_UNREADABLE,
+    assess_system_alert_self_close,
+)
 from magickit.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -2089,6 +2096,136 @@ async def _check_close_permitted(*, author: str, role: str) -> _RoleDecision:
     return decision
 
 
+async def _system_alert_self_close_admits(
+    *,
+    gate_error: dict[str, Any],
+    project: str,
+    thread_id: str,
+    author: str,
+    role: str,
+    summary_content: str,
+    settled_head_msg_id: str,
+    owner_override_reason: str,
+    naysayer_override_reason: str,
+) -> bool:
+    """Whether the system-alert self-close carve-out overrides ``gate_error``.
+
+    SpirrowGames/spirrow-magickit#180, design
+    T-system-alert-self-close-carve-out v0.3 §1. True means "skip stage 2 and
+    continue to ``_enforce_close_policies`` with ``role=None``"; False means
+    "return ``gate_error`` unchanged". The response contract is untouched:
+    the reason for a False is logged, never added to the envelope (v0.2
+    Obj-1-3).
+
+    Not evaluated at all (no thread read) unless every one of these holds:
+    the refusal is ``RoleNotAllowedToClose`` (never a lookup outage or a
+    ``RoleNotAllowed`` claim), no ``role`` was named, none of
+    ``settled_head_msg_id`` / ``owner_override_reason`` /
+    ``naysayer_override_reason`` was supplied, and the setting is the bool
+    True. Pinned by
+    tests/unit/test_system_alert_self_close.py::test_outside_its_preconditions_the_original_refusal_is_returned_unread
+    and ``::test_lookup_outage_and_role_claim_refusals_are_not_evaluated``.
+
+    A failed read (an error envelope or a raised exception), or a read that
+    does not carry a thread mapping, is ``thread_unreadable``: the predicate
+    is not called and False is returned. Pinned by
+    tests/unit/test_system_alert_self_close.py::test_an_unreadable_thread_keeps_the_original_refusal
+    and ``::test_a_raising_read_or_close_keeps_the_original_refusal``.
+
+    The claimed ``author`` is not trusted on its own (PR-gate #188 rounds 1
+    and 2, objection: attribution). Before the thread is read, the request's
+    verified principal (``current_principal()``, read only from the verified
+    access token) must equal the principal configured for that closer in
+    ``system_alert_self_close.principals``. No principal, a different one,
+    or no entry for the closer (the default is empty) is
+    ``caller_unverified`` and returns False, so a caller that merely claims
+    to be the sweeper gets the original refusal even with a valid trailer.
+    On an instance without auth there is never a principal, so the
+    carve-out never applies there. Pinned by
+    tests/unit/test_system_alert_self_close.py::test_an_impersonated_sweeper_with_a_valid_trailer_is_refused_unread.
+    """
+    if gate_error.get("error_type") != "RoleNotAllowedToClose":
+        return False
+    if role != "":
+        return False
+    if settled_head_msg_id != "" or owner_override_reason != "" or naysayer_override_reason != "":
+        return False
+    if _settings is None or _settings.system_alert_self_close_enabled is not True:
+        return False
+
+    expected_principal = _settings.system_alert_self_close_principals.get(author)
+    if expected_principal is None or current_principal() != expected_principal:
+        logger.info(
+            "system-alert self-close not applied",
+            reason=REASON_SYSTEM_ALERT_CALLER_UNVERIFIED,
+            project=project,
+            thread_id=thread_id,
+            author=author,
+        )
+        return False
+
+    # Fail-closed on every way the read can go wrong, a raised exception
+    # included: the caller must get the original refusal, never a traceback
+    # (PR-gate #188 round 1 objection 1). A failure to release the adapter is
+    # cleanup only and does not change the verdict.
+    view: Any = None
+    read_error: str | None = None
+    adapter = _adapter()
+    try:
+        view = await adapter.get_thread(project=project, thread_id=thread_id, mode="full")
+    except Exception as exc:  # noqa: BLE001 -- any read failure is "unreadable"
+        read_error = type(exc).__name__
+    finally:
+        try:
+            await adapter.close()
+        except Exception as exc:  # noqa: BLE001 -- cleanup must not leak
+            logger.warning(
+                "system-alert self-close: adapter close failed",
+                error=type(exc).__name__,
+                project=project,
+                thread_id=thread_id,
+            )
+    thread = view.get("thread") if isinstance(view, dict) and "error_type" not in view else None
+    if read_error is not None or not isinstance(thread, dict):
+        logger.info(
+            "system-alert self-close not applied",
+            reason=REASON_SYSTEM_ALERT_THREAD_UNREADABLE,
+            project=project,
+            thread_id=thread_id,
+            author=author,
+            upstream_error_type=(
+                read_error
+                if read_error is not None
+                else view.get("error_type") if isinstance(view, dict) else None
+            ),
+        )
+        return False
+
+    verdict = assess_system_alert_self_close(
+        author=author,
+        thread=thread,
+        summary_content=summary_content,
+        closers=list(_settings.system_alert_self_close_closers),
+        kinds=_settings.system_alert_self_close_kinds,
+    )
+    if not verdict.closable:
+        logger.info(
+            "system-alert self-close not applied",
+            reason=verdict.reason,
+            project=project,
+            thread_id=thread_id,
+            author=author,
+        )
+        return False
+    logger.info(
+        "system-alert self-close admitted past closeable_roles",
+        project=project,
+        thread_id=thread_id,
+        author=author,
+    )
+    return True
+
+
 # D3 of spirrow-magickit T-reject-fermi-posts-without-role-embodiment, verbatim,
 # with the `duet_app` clause added by spirrow-magickit
 # T-magickit-embodiment-duet-app (ruling spirrow-mindwire msg-11815).
@@ -3580,6 +3717,27 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
             settled -> SettledDispositionNotClosableError, non-owner
             (non-human) -> 403,
             already resolved -> 409, etc.): error_type envelope.
+
+        System-alert self-close carve-out (SpirrowGames/spirrow-magickit#180,
+        ``system_alert_self_close.enabled``, off by default): when stage 2
+        above refuses with ``RoleNotAllowedToClose``, a close that names no
+        ``role`` and no other carve-out or override is admitted past stage 2
+        only if the request's verified principal equals the one configured for
+        the author in ``system_alert_self_close.principals`` (empty by default;
+        an empty map, an unauthenticated request or an instance without auth
+        admits nothing), and the author owns the thread, is a configured
+        closer, the thread is
+        tagged ``system-alert`` plus exactly one configured kind, and the last
+        non-empty line of ``summary_content`` is the
+        ``[system-alert-self-close] author=… kind=… verdict=… ref=… sha=…``
+        trailer agreeing with all of that (see
+        :mod:`magickit.mcp.system_alert_self_close`). The naysayer gate and
+        Conclair's owner check still run. Magickit checks the trailer's form
+        and its agreement with the caller and the thread only; whether
+        ``.mindwire-gate`` is really at that ref and sha is mindwire's
+        ``gate_bootstrap.py``'s to guarantee. When the carve-out does not
+        apply, the response is the unchanged ``RoleNotAllowedToClose``
+        envelope.
         """
         # T-reject-fermi-posts-without-role-embodiment D2: pure, first.
         declared_error = _check_role_embodiment_declared(
@@ -3600,7 +3758,22 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
         # the owner check.
         gate = await _check_close_permitted(author=author, role=role)
         if gate.error is not None:
-            return gate.error
+            # System-alert self-close carve-out (#180): may override this one
+            # refusal and nothing else; every other outcome returns it as is.
+            admitted = await _system_alert_self_close_admits(
+                gate_error=gate.error,
+                project=project,
+                thread_id=thread_id,
+                author=author,
+                role=role,
+                summary_content=summary_content,
+                settled_head_msg_id=settled_head_msg_id,
+                owner_override_reason=owner_override_reason,
+                naysayer_override_reason=naysayer_override_reason,
+            )
+            if not admitted:
+                return gate.error
+            gate = _ALLOW_WITHOUT_ROLE
 
         adapter = _adapter()
         try:

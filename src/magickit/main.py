@@ -27,6 +27,7 @@ from magickit.core.lock_manager import LockManager
 from magickit.core.migrations import MigrationManager
 from magickit.core.notification_manager import NotificationManager
 from magickit.core.project_manager import ProjectManager
+from magickit.core.quota_codex_collector import start_quota_observe
 from magickit.core.state_manager import StateManager
 from magickit.core.stop_ledger import StopLedgerStore
 from magickit.core.stop_ledger_watch import (
@@ -260,6 +261,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         )
     )
 
+    # Quota observation, stage 1 (core/quota_codex_collector.py). Started here
+    # and ONLY here, like the digest sweeper: `mcp_server.py` serves MCP and
+    # must never wait on a log scan. With quota_observe unset this returns
+    # None and touches neither the filesystem nor the database (INV-0).
+    app.state.quota_collector = start_quota_observe(settings)
+
     # Initialize templates
     if TEMPLATES_DIR.exists():
         # web/ のページと同じ環境 (フィルタと global を共有する)。別の
@@ -280,6 +287,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         # `sweep_forever` re-raises CancelledError, so gather it rather than
         # awaiting it directly.
         await asyncio.gather(app.state.digest_sweeper, return_exceptions=True)
+    if app.state.quota_collector is not None:
+        app.state.quota_collector.cancel()
+        await asyncio.gather(app.state.quota_collector, return_exceptions=True)
     app.state.stop_ledger_watcher.cancel()
     await asyncio.gather(app.state.stop_ledger_watcher, return_exceptions=True)
     await close_chatroom_ui_client()
