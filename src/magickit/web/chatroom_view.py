@@ -339,7 +339,7 @@ STATUS_LABELS = {
 }
 
 MSG_TYPES = ("report", "question", "answer", "handoff", "ack", "decide")
-EMBODIMENTS = ("terminal_coding_agent", "web_ai_chat", "unknown")
+EMBODIMENTS = ("terminal_coding_agent", "web_ai_chat", "duet_app", "unknown")
 
 #: スレッド 1 本の読み取り結果 (右のペイン・「前の N 件」用)。``last_msg_id`` が
 #: 変わるまで読み直さない。全文を持つので本数は小さく抑える。
