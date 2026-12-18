@@ -34,6 +34,7 @@ from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 
 from magickit.core.quota_samples import (
+    SYSTEM_SOURCES,
     WINDOW_ORDER,
     QuotaSampleStore,
     is_quota_target_label,
@@ -49,14 +50,11 @@ REFERENCE_LINE_PERCENT = 75.0
 SUFFICIENCY_RATIO = 0.70
 WINDOWS = WINDOW_ORDER  # the one definition, in quota_samples
 
-#: Which sources may count for which system (``quota_samples.SOURCES``,
-#: msg-12336 §1.2). A system not listed has no source and is always absent.
-#: Pinned by ``tests/unit/test_quota_daily_report.py::
-#: test_codex_rows_under_a_claude_label_never_count_for_claude``.
-SYSTEM_SOURCES: dict[str, frozenset[str]] = {
-    "codex": frozenset({"codex_rollout"}),
-    "claude": frozenset({"sdk_event", "statusline"}),
-}
+# Which sources may count for which system: ``quota_samples.SYSTEM_SOURCES``
+# (the one definition; ``SOURCES`` is its union). A system not listed has no
+# source and is always absent. Pinned by
+# ``tests/unit/test_quota_daily_report.py::
+# test_codex_rows_under_a_claude_label_never_count_for_claude``.
 
 #: Fixed caveats carried by every report, as codes (msg-12340 Obj-2-2,
 #: msg-12342 Obj-3-1 / Obj-3-3).

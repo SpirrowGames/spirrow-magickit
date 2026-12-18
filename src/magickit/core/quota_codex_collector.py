@@ -45,8 +45,11 @@ selected writes nothing (``::test_unreadable_file_makes_the_run_failed``).
   ``::test_scan_lock_is_released_when_its_process_exits``;
 - one run has a time limit. At the limit the worker is told to stop (it checks
   at every directory, between files and between read chunks); the run waits
-  at most ``stop_grace`` more for it and then ends as ``timeout`` either way.
-  Pinned by ``::test_run_past_the_time_limit_ends_as_timeout``;
+  at most ``stop_grace`` more for it and then ends as ``timeout`` either way,
+  even if the worker then raises some other error while it unwinds (that
+  error's type is recorded). Pinned by
+  ``::test_run_past_the_time_limit_ends_as_timeout`` and
+  ``::test_worker_error_after_the_limit_is_still_a_timeout``;
 - every failure (unreadable file, corrupt lines, DB write failure, timeout)
   ends the run with an outcome; the loop carries on. Pinned by
   ``::test_db_write_failure_ends_as_failed_and_the_loop_continues``.
@@ -137,8 +140,25 @@ OUTCOMES = ("completed", "failed", "aborted", "timeout")
 READ_CHUNK_BYTES = 1 << 20
 #: A line longer than this is dropped unread (a rate-limit record is tiny).
 MAX_LINE_BYTES = 4 << 20
-#: After the limit (or a cancel), how long a run waits for the worker to stop.
+#: After the time limit, how long a run waits for the worker to stop. (A
+#: cancelled run does not wait: it signals the worker and re-raises at once.)
 STOP_GRACE_SECONDS = 5.0
+
+#: The errnos that mean "another holder has the lock" (``flock`` with
+#: ``LOCK_NB`` gives EWOULDBLOCK/EAGAIN; ``msvcrt.locking`` with ``LK_NBLCK``
+#: gives EACCES/EDEADLOCK). Any other failure (``ENOLCK`` and the like) is not
+#: contention and is raised. Pinned by ``tests/unit/test_quota_codex_collector.py::
+#: test_lock_errors_other_than_contention_are_failures_not_skips``.
+_LOCK_CONTENDED = frozenset(
+    e
+    for e in (
+        getattr(errno, "EWOULDBLOCK", None),
+        errno.EAGAIN,
+        errno.EACCES,
+        getattr(errno, "EDEADLOCK", None),
+    )
+    if e is not None
+)
 
 _NOFOLLOW_OPEN = (
     hasattr(os, "fwalk")
@@ -571,6 +591,8 @@ class _ScanLock:
         self._path = path
         self._fd: int | None = None
         self._mu = threading.Lock()
+        #: Set once a worker owns the release; until then the run releases.
+        self.handed_off = False
 
     def try_acquire(self) -> bool:
         fd = os.open(self._path, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
@@ -579,9 +601,11 @@ class _ScanLock:
                 _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)  # type: ignore[attr-defined,unused-ignore]
             else:  # pragma: no cover - Windows (dev only)
                 _msvcrt.locking(fd, _msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined,unused-ignore]
-        except OSError:
+        except OSError as e:
             os.close(fd)
-            return False
+            if e.errno in _LOCK_CONTENDED:
+                return False
+            raise
         self._fd = fd
         return True
 
@@ -624,7 +648,14 @@ class CodexRolloutCollector:
     async def run_once(self) -> RunReport | None:
         """Run one collection. ``None`` = skipped (a scan is still running somewhere)."""
         lock = _ScanLock(self.config.lock_path)
-        if not lock.try_acquire():
+        try:
+            acquired = lock.try_acquire()
+        except OSError as e:
+            # Not contention: the lock itself is broken. Say so, distinctly
+            # from ``lock_held``, and let the caller's failure handling see it.
+            logger.warning("quota collector lock failed", error_type=type(e).__name__)
+            raise
+        if not acquired:
             logger.info("quota collector run skipped", reason="lock_held")
             return None
         started = time.monotonic()
@@ -634,9 +665,19 @@ class CodexRolloutCollector:
         except asyncio.CancelledError:
             report.outcome = "aborted"
             raise
+        except Exception as e:  # noqa: BLE001 - a failure before the worker is an outcome
+            report.outcome = "failed"
+            report.error_type = type(e).__name__
         finally:
+            # Until the worker has been submitted the lock is this run's; after
+            # that it is the worker's alone. ``release`` is idempotent, so a
+            # failure anywhere before submission cannot leave the lock held.
+            # Pinned by ``tests/unit/test_quota_codex_collector.py::
+            # test_a_failure_before_the_worker_starts_releases_the_lock``.
+            if not lock.handed_off:
+                lock.release()
             # Nothing is awaited here, so a cancellation cannot skip the
-            # terminal record. The lock is the worker's to release.
+            # terminal record.
             report.duration_seconds = round(time.monotonic() - started, 3)
             level = logger.info if report.outcome == "completed" else logger.warning
             level("quota collector run", **report.log_fields())
@@ -660,16 +701,15 @@ class CodexRolloutCollector:
             finally:
                 lock.release()  # only when the scan has really ended
 
-        try:
-            worker = asyncio.get_running_loop().run_in_executor(None, functools.partial(_work))
-        except BaseException:
-            lock.release()  # the worker never started
-            raise
+        worker = asyncio.get_running_loop().run_in_executor(None, functools.partial(_work))
+        lock.handed_off = True  # from here on only the worker releases it
         # A worker we stop waiting for may still raise later; collect it quietly.
         worker.add_done_callback(lambda f: f.cancelled() or f.exception())
+        timed_out = False
         try:
             await asyncio.wait({worker}, timeout=max(deadline - time.monotonic(), 0.0))
             if not worker.done():
+                timed_out = True
                 stop.set()  # past the limit
                 await asyncio.wait({worker}, timeout=self._stop_grace)
         except asyncio.CancelledError:
@@ -687,6 +727,13 @@ class CodexRolloutCollector:
             report.take_counts(progress)
             if isinstance(exc, (ScanTimeoutError, ScanStoppedError)):
                 report.outcome = "timeout"
+            elif timed_out:
+                # The limit was reached first: the run is a timeout however the
+                # worker then unwinds. Pinned by ``tests/unit/
+                # test_quota_codex_collector.py::
+                # test_worker_error_after_the_limit_is_still_a_timeout``.
+                report.outcome = "timeout"
+                report.error_type = type(exc).__name__
             else:
                 report.outcome = "failed"
                 report.error_type = type(exc).__name__

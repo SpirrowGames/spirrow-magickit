@@ -52,8 +52,14 @@ logger = get_logger(__name__)
 WINDOW_ORDER: tuple[str, ...] = ("5h", "7d")
 WINDOWS: frozenset[str] = frozenset(WINDOW_ORDER)
 
-#: Where a sample came from (msg-12336 §1.2).
-SOURCES: frozenset[str] = frozenset({"codex_rollout", "sdk_event", "statusline"})
+#: Where a sample came from (msg-12336 §1.2), per system: the single
+#: definition. The validator checks :data:`SOURCES` (their union); the daily
+#: report counts a row for a system only if its source is that system's.
+SYSTEM_SOURCES: dict[str, frozenset[str]] = {
+    "codex": frozenset({"codex_rollout"}),
+    "claude": frozenset({"sdk_event", "statusline"}),
+}
+SOURCES: frozenset[str] = frozenset().union(*SYSTEM_SOURCES.values())
 
 #: Reason codes (msg-12338 Obj-1-7 / Obj-1-17). ``ok`` is the only code the
 #: daily report counts.
@@ -336,6 +342,7 @@ __all__ = [
     "QuotaSampleStore",
     "RESULT_CODES",
     "SOURCES",
+    "SYSTEM_SOURCES",
     "WINDOWS",
     "WINDOW_ORDER",
     "is_approved_host",
