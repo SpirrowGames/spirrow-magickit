@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from typing import Any
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -142,26 +143,18 @@ class DecisionNextHintStore:
             )
             row = await cursor.fetchone()
 
-        if (
-            row is None
-            or row["head_msg_id"] != head_msg_id
-            or row["material_fp"] != material_fp
+        if row is None or not row_matches(
+            row["head_msg_id"], row["material_fp"], head_msg_id=head_msg_id, material_fp=material_fp
         ):
             return None
-        try:
-            raw = json.loads(row["hints_json"])
-        except json.JSONDecodeError:
+        hints = parse_hints_json(row["hints_json"])
+        if hints is None:
             logger.warning(
                 "decision next hints are not JSON",
                 project=project,
                 thread_id=thread_id,
             )
             return None
-        hints = (
-            {str(k): str(v) for k, v in raw.items() if isinstance(v, str)}
-            if isinstance(raw, dict)
-            else {}
-        )
         return NextHints(
             head_msg_id=row["head_msg_id"],
             material_fp=row["material_fp"],
@@ -172,4 +165,26 @@ class DecisionNextHintStore:
         )
 
 
-__all__ = ["DecisionNextHintStore", "NextHints"]
+def row_matches(
+    row_head_msg_id: Any, row_material_fp: Any, *, head_msg_id: str, material_fp: str
+) -> bool:
+    """保存行がこの head・この材料の推定か。``get`` と読み取り専用の reader
+    (:mod:`magickit.web.decision_inbox_api`) が同じ判定を使う (msg-3083 Obj-6-1)。
+    """
+    return row_head_msg_id == head_msg_id and row_material_fp == material_fp
+
+
+def parse_hints_json(text: Any) -> dict[str, str] | None:
+    """``hints_json`` → ``{option_id: name}``。JSON でなければ ``None``。"""
+    try:
+        raw = json.loads(text)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    return (
+        {str(k): str(v) for k, v in raw.items() if isinstance(v, str)}
+        if isinstance(raw, dict)
+        else {}
+    )
+
+
+__all__ = ["DecisionNextHintStore", "NextHints", "parse_hints_json", "row_matches"]
