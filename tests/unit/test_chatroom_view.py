@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+from html.parser import HTMLParser
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
@@ -477,6 +478,46 @@ async def test_post_form_goes_through_the_gated_route_with_registered_identities
     # 種類に propose は無い (スレッドを開くときだけのもの)
     assert '<option value="propose"' not in form
     assert 'value="T-a" id="chat-closes"' in form
+
+
+class _SelectOptionsParser(HTMLParser):
+    """Collects the ``value`` of each ``<option>`` inside ``<select name=...>``."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__()
+        self._name = name
+        self._inside = False
+        self.values: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        a = dict(attrs)
+        if tag == "select" and a.get("name") == self._name:
+            self._inside = True
+        elif tag == "option" and self._inside:
+            self.values.append(a.get("value") or "")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "select":
+            self._inside = False
+
+
+@pytest.mark.asyncio
+async def test_post_form_offers_duet_app_embodiment(conclair):
+    """R-2a (c), T-magickit-embodiment-duet-app: the embodiment select lists
+    ``duet_app`` (from ``EMBODIMENTS``)."""
+    text = (await _get(f"/dashboard/chatroom/_thread?project={PROJECT}&thread=T-a")).text
+    form = text[text.index('<form id="chat-post"') :]
+    # Parse the option elements rather than matching their serialisation, so an
+    # added attribute (e.g. ``class``) does not read as a missing option.
+    parser = _SelectOptionsParser("embodiment")
+    parser.feed(form)
+    assert parser.values == [
+        "",
+        "terminal_coding_agent",
+        "web_ai_chat",
+        "duet_app",
+        "unknown",
+    ]
 
 
 @pytest.mark.asyncio
