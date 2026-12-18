@@ -293,6 +293,39 @@ class DocumentTypeInfo(TypedDict, total=False):
     description: str
 
 
+def parse_list_identities(response: Any) -> list[str]:
+    """Names out of a Prismind ``list_identities`` response, or raise.
+
+    See :meth:`PrismindAdapter.list_identities` for the contract. Raises
+    ``RuntimeError`` on any deviation instead of skipping the odd record: a
+    dropped record would shrink the list the sender pushes to Conclair.
+    Pinned by tests/unit/test_identity_registry_sender.py::test_prismind_list_identities_contract.
+
+    The exception message names only a failure category and positions, never
+    a response value, so an identity record cannot reach a log through it.
+    Pinned by
+    tests/unit/test_identity_registry_sender.py::test_list_identities_errors_carry_no_identity_value.
+    """
+    if not isinstance(response, dict):
+        raise RuntimeError(
+            f"list_identities unusable: response is {type(response).__name__}, not dict"
+        )
+    if response.get("success") is not True:
+        raise RuntimeError("list_identities unusable: 'success' is not true")
+    records = response.get("identities")
+    if not isinstance(records, list):
+        raise RuntimeError("list_identities unusable: 'identities' is not a list")
+    names: list[str] = []
+    for index, record in enumerate(records):
+        name = record.get("identity_name") if isinstance(record, dict) else None
+        if not isinstance(name, str):
+            raise RuntimeError(
+                f"list_identities unusable: record {index} has no string identity_name"
+            )
+        names.append(name)
+    return names
+
+
 class Document(BaseModel):
     """Document model from knowledge search."""
 
@@ -1551,6 +1584,32 @@ class PrismindAdapter(MCPBaseAdapter):
             raise RuntimeError(f"get_identity failed: {result}")
 
         return self._parse_json_result(result)
+
+    async def list_identities(self) -> list[str]:
+        """Every registered identity name (Prismind ``list_identities``).
+
+        Used only by ``core.identity_registry_sender`` (T-chatroom-ops-pass-
+        identity PR-A1), over the loopback MCP endpoint. Not relayed to any
+        MCP tool of Magickit (ruling msg-3052: no OAuth relay in this PR).
+
+        Contract consumed (to be provided by spirrow-prismind PR-0):
+        ``{"success": true, "identities": [<record>, ...]}`` where each record
+        is the ``identity`` object ``get_identity`` returns, so it carries
+        ``identity_name: str``. Only ``identity_name`` is read here.
+
+        Fail-closed: anything else -- ``success`` not ``True``, a missing or
+        non-list ``identities``, a record without a string ``identity_name``
+        -- raises, so the sender never pushes a partial list. Pinned by
+        tests/unit/test_identity_registry_sender.py::test_prismind_list_identities_contract.
+
+        Raises:
+            RuntimeError: transport failure or a response outside the contract.
+        """
+        success, result = await self._call_tool_safe("list_identities", {})
+        if not success:
+            # The transport error text is not echoed (it may quote a response).
+            raise RuntimeError("list_identities failed: tool call error")
+        return parse_list_identities(self._parse_json_result(result))
 
     async def upsert_identity(
         self,
