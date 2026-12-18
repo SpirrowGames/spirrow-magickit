@@ -578,11 +578,12 @@ class _ScanLock:
 
     def try_acquire(self) -> bool:
         fd = os.open(self._path, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
-        contended = _FLOCK_CONTENDED if _fcntl is not None else _MSVCRT_CONTENDED
         try:
             if _fcntl is not None:
+                contended = _FLOCK_CONTENDED
                 _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)  # type: ignore[attr-defined,unused-ignore]
             else:  # pragma: no cover - Windows (dev only)
+                contended = _MSVCRT_CONTENDED
                 _msvcrt.locking(fd, _msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined,unused-ignore]
         except OSError as e:
             os.close(fd)
