@@ -559,8 +559,11 @@ async def test_source_failure_logs_no_identity_value(tmp_path: Path) -> None:
 
 
 #: Receiver-side boundary vectors for Conclair's ``api.relay.IDENTIFIER_RE``
-#: (``[A-Za-z0-9][A-Za-z0-9._-]{0,199}``, ASCII, fullmatch). If either side's
-#: rule changes, this table is where the drift shows.
+#: (``[A-Za-z0-9][A-Za-z0-9._-]{0,199}``, ASCII, fullmatch), as a snapshot
+#: copied from Conclair on 2026-12-18. These vectors run only Magickit's
+#: validator: a change on Magickit's side fails them, but a Conclair-only
+#: change leaves them passing. Re-copy this table from Conclair when its rule
+#: changes; a shared fixture waits for a cross-project mechanism to keep one.
 @pytest.mark.parametrize(
     ("name", "accepted"),
     [
