@@ -81,6 +81,23 @@ codepyxis:
   socket: "/run/codepyxis/codepyxis.sock"
   timeout: 30.0
 
+# 残り枠の観測 (段階 1)。Codex の rollout ログから枠ごとの最新値を quota_samples に
+# 入れる (core/quota_codex_collector.py、chatroom T-quota-samples-codex-collector)。
+# codex_mode: off = 何も起動しない・走査しない・書かない (INV-0)。
+#   once = 起動時に 1 回だけ (配備後の最初の手動実行)。
+#   scheduled = 15 分ごと + 日報。初回が completed で時間の上限内に終わり、
+#   確認 4 が成り立ったときだけ人が切り替える (msg-2950 / msg-2959 / msg-2961)。
+# codex_sessions_dir は配備時に入れる (空 = off と同じ)。
+quota_observe:
+  codex_mode: "off"
+  codex_sessions_dir: ""
+  codex_quota_target: "codex-pro-main"   # 確認 6 が済むまで暫定
+  codex_target_provisional: true
+  claude_quota_target: "claude-max-main"
+  host: "services"                       # 論理名。ホスト名は書かない
+  interval_minutes: 15
+  run_timeout_seconds: 300               # 緩めない。超えたら 8 日の範囲を親スレッドで見直す
+
 # Chatroom (/dashboard/chatroom) の一覧に出す NEXT。Conclair の一覧には次の担当が
 # 無いので、open のスレッドの最後の発言を読む (last_msg_id が変わるまでキャッシュ)。
 # キャッシュが空のとき (再起動の直後) に Conclair へ一度に押し寄せないための上限。
