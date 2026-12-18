@@ -4,10 +4,41 @@ Machine-facing, under ``/v1/executor-pool``. Executors call report /
 claim / reject / heartbeat / complete; the Conductor calls create /
 withdraw / lost and the reservation endpoints.
 
-No authentication, following ``PUT /v1/decisions/.../material``. The
-``instance_id`` check on heartbeat/complete only protects against a
-zombie's mistakes, not against impersonation: this surface must stay
-inside the private network. Recorded as a known limit of this unit.
+Claim token (T-executor-pool-claim-token, ruling D). A successful claim
+answers 200 ``{"transitioned": true, "turn_request": ..., "claim_token":
+...}``. The token appears at the top level of that one answer only, never
+inside a row, and the store keeps only its hash (see
+:mod:`magickit.executor_pool.store`). Heartbeat and complete require it as
+``claim_token``. A call without it is 422. A wrong token, a token from another
+claim, or a row claimed before tokens existed all answer the same 409
+``{"transitioned": false}`` as any other refused transition, so the
+answer does not show which check failed. ``completion_auth='token'`` on a
+``done`` row means only that the caller presented the token issued for that
+claim. It does not establish who the executor is.
+
+A claim must carry ``"claim_token_capable": true``, the JSON ``true``
+and nothing else. An executor built before tokens sends no such key, so its
+claim is 422 and the row stays ``queued``: once this server is deployed,
+no executor that cannot hold a token can make a ``claimed`` row. The
+declaration is self-asserted, so it is not authentication. It also cannot
+protect anything while the old server still runs: during an upgrade,
+reservations stop new claims (see the PR's migration steps), and this
+declaration is not a substitute for them.
+
+Still unauthenticated, and recorded as a known limit: claim itself,
+report, reject, and the Conductor's calls (create, withdraw, withdrawal,
+lost, ack, reservations). Anyone inside the private network who claims a
+``queued`` row first gets that turn and its token. What the token closes
+is writing a false ``done`` over a run that is still going. Authenticating
+the claimer would need per-executor secrets (option C, out of scope).
+This surface must stay inside the private network.
+
+422 answers on this router are redacted (:class:`_RedactedValidationRoute`):
+each error is ``{"type", "field"}`` only. ``type`` is pydantic's error type
+name. ``field`` is the last ``loc`` element when that element is a name the
+route declares, and null otherwise. Nothing from the request body, such as
+a token, an unknown key or an offending value, is echoed. Pins:
+test_422_never_echoes_the_token and test_422_names_declared_fields_only.
 
 INV-0: :func:`magickit.main.create_app` includes this router only when
 ``executor_pool_enabled`` is true. Off, every path here is 404 and
@@ -37,11 +68,14 @@ more.
 from __future__ import annotations
 
 import functools
+from collections.abc import Callable, Coroutine, Iterable, Sequence
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Path, Query
+from fastapi import APIRouter, Path, Query, Request, Response
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field
+from fastapi.routing import APIRoute
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
 from magickit.config import get_settings
 from magickit.executor_pool.store import (
@@ -53,7 +87,86 @@ from magickit.executor_pool.store import (
     PoolConflictError,
 )
 
-router = APIRouter(prefix="/v1/executor-pool", tags=["executor-pool"])
+#: ``loc`` sources FastAPI puts first; never request data.
+_LOC_SOURCES = frozenset({"body", "path", "query", "header", "cookie"})
+
+
+def _model_field_names(annotation: Any, seen: set[int]) -> set[str]:
+    """Every field name of every pydantic model reachable from
+    ``annotation`` (through nested models, ``list``/``dict``/``Optional``)."""
+    names: set[str] = set()
+    if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+        if id(annotation) in seen:
+            return names
+        seen.add(id(annotation))
+        for name, info in annotation.model_fields.items():
+            names.add(info.alias or name)
+            names |= _model_field_names(info.annotation, seen)
+        return names
+    for arg in getattr(annotation, "__args__", ()) or ():
+        names |= _model_field_names(arg, seen)
+    return names
+
+
+def _declared_names(route: APIRoute) -> frozenset[str]:
+    """Names a route declares: its path / query / header / cookie / body
+    parameters and, recursively, the fields of its body models. Taken from
+    the route's own definitions; no list is kept by hand."""
+    names = set(_LOC_SOURCES)
+    dep = route.dependant
+    params = (
+        list(dep.path_params) + list(dep.query_params) + list(dep.header_params)
+        + list(dep.cookie_params) + list(dep.body_params)
+    )
+    seen: set[int] = set()
+    for param in params:
+        names.add(param.alias)
+        names.add(param.name)
+        names |= _model_field_names(param.field_info.annotation, seen)
+    return frozenset(names)
+
+
+def redact_validation_errors(
+    errors: Iterable[dict[str, Any]], declared: frozenset[str]
+) -> list[dict[str, Any]]:
+    """Pure: the redacted form of FastAPI validation errors. Keeps ``type``
+    and, as ``field``, the last ``loc`` element only when it is a declared
+    name. Keeps nothing else: ``msg``, ``input``, ``ctx`` and ``url`` are
+    dropped. Unknown keys and list indexes become null."""
+    out: list[dict[str, Any]] = []
+    for err in errors:
+        loc: Sequence[Any] = err.get("loc") or ()
+        last = loc[-1] if loc else None
+        field = last if isinstance(last, str) and last in declared else None
+        out.append({"type": str(err.get("type", "")), "field": field})
+    return out
+
+
+class _RedactedValidationRoute(APIRoute):
+    """Answers this router's 422s in the redacted form. Only this router
+    uses it; the app's own validation handling is unchanged."""
+
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        handler = super().get_route_handler()
+        declared = _declared_names(self)
+
+        async def redacted(request: Request) -> Response:
+            try:
+                return await handler(request)
+            except RequestValidationError as exc:
+                return JSONResponse(
+                    status_code=422,
+                    content={"detail": redact_validation_errors(exc.errors(), declared)},
+                )
+
+        return redacted
+
+
+router = APIRouter(
+    prefix="/v1/executor-pool",
+    tags=["executor-pool"],
+    route_class=_RedactedValidationRoute,
+)
 
 _NAME_PATTERN = r"^[A-Za-z0-9_-]+$"
 ExecutorName = Annotated[str, Field(pattern=_NAME_PATTERN)]
@@ -103,10 +216,23 @@ class WithdrawalBody(_Strict):
     executor: ExecutorName
 
 
+def _must_be_true(value: bool) -> bool:
+    if value is not True:
+        raise ValueError("claim_token_capable must be true")
+    return value
+
+
+#: JSON ``true`` only: strict refuses ``1``, ``1.0`` and ``"true"``, and the
+#: validator refuses ``false``. Pin:
+#: test_claim_without_capability_is_422_and_row_stays_queued.
+TrueOnly = Annotated[bool, Field(strict=True), AfterValidator(_must_be_true)]
+
+
 class ClaimBody(_Strict):
     executor: ExecutorName
     instance_id: NonEmpty
     identity: NonEmpty
+    claim_token_capable: TrueOnly
 
 
 class RejectBody(_Strict):
@@ -117,6 +243,7 @@ class RejectBody(_Strict):
 class InstanceBody(_Strict):
     executor: ExecutorName
     instance_id: NonEmpty
+    claim_token: NonEmpty
 
 
 class CompleteBody(InstanceBody):
@@ -214,14 +341,16 @@ async def list_turn_requests(
 
 @router.post("/turn-requests/{request_id}/claim")
 async def claim(request_id: str, body: ClaimBody) -> Any:
-    return _transitioned(
-        await _get_store().claim(
-            request_id,
-            executor=body.executor,
-            instance_id=body.instance_id,
-            identity=body.identity,
-        )
+    claimed = await _get_store().claim(
+        request_id,
+        executor=body.executor,
+        instance_id=body.instance_id,
+        identity=body.identity,
     )
+    if claimed is None:
+        return _transitioned(None)
+    row, token = claimed
+    return {"transitioned": True, "turn_request": row, "claim_token": token}
 
 
 @router.post("/turn-requests/{request_id}/reject")
@@ -235,7 +364,10 @@ async def reject(request_id: str, body: RejectBody) -> Any:
 async def heartbeat(request_id: str, body: InstanceBody) -> Any:
     return _transitioned(
         await _get_store().heartbeat(
-            request_id, executor=body.executor, instance_id=body.instance_id
+            request_id,
+            executor=body.executor,
+            instance_id=body.instance_id,
+            claim_token=body.claim_token,
         )
     )
 
@@ -247,6 +379,7 @@ async def complete(request_id: str, body: CompleteBody) -> Any:
             request_id,
             executor=body.executor,
             instance_id=body.instance_id,
+            claim_token=body.claim_token,
             result=body.result,
         )
     )
