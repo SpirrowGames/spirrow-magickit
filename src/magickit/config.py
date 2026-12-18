@@ -84,6 +84,15 @@ class Settings(BaseSettings):
     # ``chatroom_relay_post``, and confined to it (M-4). Empty: every relay
     # is refused (fail-closed).
     chatroom_relay_principal: str = Field(default="")
+    # T-oauth-principal-allowlist (design v6 msg-3064): path of the host file
+    # listing the ``google:<email>`` principals the OAuth instance accepts,
+    # one per line, read on every MCP request (magickit.mcp.principal_allowlist).
+    # Empty: the eight allowlist-protected MCP methods are refused for every
+    # principal (fail-closed); token issuance and the other MCP methods are
+    # outside the allowlist's guarantee. Production
+    # points it at /etc/magickit/oauth-principals
+    # (docs/runbooks/principal-offboarding.md).
+    oauth_principals_file: str = Field(default="")
 
     # spirrow-codepyxis T-codepyxis-v1 stage 3: CodePyxis's Unix socket
     # (``magickit.mcp.tools.codepyxis``). Empty: the seven codepyxis_* tools
