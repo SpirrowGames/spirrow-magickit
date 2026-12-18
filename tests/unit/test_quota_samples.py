@@ -6,11 +6,8 @@ Thread T-quota-samples-codex-collector (msg-2950 "許可していない項目を
 
 from __future__ import annotations
 
-import asyncio
 import dataclasses
 import sqlite3
-import threading
-import time
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -133,20 +130,6 @@ async def test_c1_rows_with_null_observed_at_are_never_fetched(tmp_path: Path) -
     assert [r["quota_target"] for r in rows] == ["codex-pro-main"]
 
 
-async def test_lock_is_exclusive_until_released_or_expired(tmp_path: Path) -> None:
-    now = [T0]
-    store = QuotaSampleStore(str(tmp_path / "m.db"), clock=lambda: now[0])
-    lease = timedelta(minutes=10)
-    assert await store.try_acquire_lock("x", "a", lease=lease)
-    assert not await store.try_acquire_lock("x", "b", lease=lease)
-    await store.release_lock("x", "b")  # not the holder: no effect
-    assert not await store.try_acquire_lock("x", "b", lease=lease)
-    await store.release_lock("x", "a")
-    assert await store.try_acquire_lock("x", "b", lease=lease)
-    now[0] = T0 + timedelta(minutes=11)  # b crashed; the lease expired
-    assert await store.try_acquire_lock("x", "c", lease=lease)
-
-
 @pytest.mark.parametrize(
     "value",
     [
@@ -164,47 +147,6 @@ def test_labels_accept_the_stage1_names() -> None:
     assert is_quota_target_label("claude-max-main")
     assert APPROVED_HOSTS == frozenset({"services"})
     assert is_approved_host("services") and not is_approved_host("sg-server")
-
-
-async def test_lock_expiry_counts_from_after_the_write_lock_wait(tmp_path: Path) -> None:
-    """A lease is timed from when SQLite granted the write lock, not from before the wait."""
-    db = tmp_path / "m.db"
-    store = QuotaSampleStore(str(db))
-    await store.count_samples()  # create the tables
-    blocker = sqlite3.connect(db, isolation_level=None, check_same_thread=False)
-    blocker.execute("BEGIN IMMEDIATE")
-    released_at: list[datetime] = []
-
-    def _release_later() -> None:
-        time.sleep(1.0)
-        released_at.append(datetime.now(UTC))
-        blocker.execute("COMMIT")
-
-    thread = threading.Thread(target=_release_later)
-    thread.start()
-    try:
-        assert await store.try_acquire_lock("x", "a", lease=timedelta(milliseconds=500))
-    finally:
-        thread.join()
-        blocker.close()
-    expiry = await store.lock_expiry("x")
-    assert expiry is not None
-    # Timed from before the wait, it would already be ~0.5 s in the past here.
-    assert expiry > released_at[0]
-
-
-async def test_renew_extends_only_the_holders_lease(tmp_path: Path) -> None:
-    now = [T0]
-    store = QuotaSampleStore(str(tmp_path / "m.db"), clock=lambda: now[0])
-    lease = timedelta(minutes=10)
-    assert await store.try_acquire_lock("x", "a", lease=lease)
-    now[0] = T0 + timedelta(minutes=8)
-    assert not await store.renew_lock("x", "b", lease=lease)
-    assert await store.renew_lock("x", "a", lease=lease)
-    now[0] = T0 + timedelta(minutes=15)  # past the first expiry, inside the renewed one
-    assert not await store.try_acquire_lock("x", "b", lease=lease)
-    assert await store.lock_expiry("x") == T0 + timedelta(minutes=18)
-    await asyncio.sleep(0)
 
 
 async def test_samples_are_indexed_by_observed_at(tmp_path: Path) -> None:

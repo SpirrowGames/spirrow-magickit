@@ -12,6 +12,8 @@ import asyncio
 import json
 import os
 import sqlite3
+import subprocess
+import sys
 import threading
 import time
 from datetime import UTC, datetime, timedelta
@@ -77,9 +79,25 @@ def _collector(
     store = QuotaSampleStore(str(tmp_path / "m.db"), clock=lambda: NOW)
     config = CollectorConfig(
         sessions_dir=sessions, quota_target="codex-pro-main", host="services",
-        run_timeout_seconds=timeout,
+        run_timeout_seconds=timeout, lock_path=tmp_path / "scan.lock",
     )
     return CodexRolloutCollector(config, store, clock=lambda: NOW, **kw), store
+
+
+def _lock_free(tmp_path: Path) -> bool:
+    probe = qc._ScanLock(tmp_path / "scan.lock")
+    if not probe.try_acquire():
+        return False
+    probe.release()
+    return True
+
+
+async def _until_lock_free(tmp_path: Path) -> None:
+    for _ in range(500):
+        if _lock_free(tmp_path):
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("the scan lock was never released")
 
 
 def _rows(tmp_path: Path) -> list[tuple[Any, ...]]:
@@ -222,14 +240,14 @@ async def test_unreadable_file_makes_the_run_failed(
     sessions = tmp_path / "sessions"
     _write(sessions, "rollout-a.jsonl", [_event(NOW - timedelta(minutes=3), 50.0, 9.0)])
     _write(sessions, "rollout-b.jsonl", [_event(NOW - timedelta(minutes=2), 51.0, 9.0)])
-    real_open = qc._open_regular
+    real_open = qc._open_checked
 
-    def _open(dirpath: str, name: str, dirfd: Any) -> Any:
+    def _open(dirpath: str, name: str, dirfd: Any, lst: Any) -> Any:
         if name == "rollout-b.jsonl":
             raise PermissionError("denied")
-        return real_open(dirpath, name, dirfd)
+        return real_open(dirpath, name, dirfd, lst)
 
-    monkeypatch.setattr(qc, "_open_regular", _open)
+    monkeypatch.setattr(qc, "_open_checked", _open)
     collector, store = _collector(tmp_path, sessions)
     report = await collector.run_once()
     assert report is not None
@@ -289,9 +307,13 @@ async def test_lock_held_skips_the_run_without_scanning(tmp_path: Path) -> None:
         called.append(1)
         return ScanResult()
 
-    collector, store = _collector(tmp_path, tmp_path, scan=_scan)
-    assert await store.try_acquire_lock(qc.LOCK_NAME, "other", lease=timedelta(minutes=5))
-    assert await collector.run_once() is None
+    collector, _ = _collector(tmp_path, tmp_path, scan=_scan)
+    held = qc._ScanLock(tmp_path / "scan.lock")
+    assert held.try_acquire()
+    try:
+        assert await collector.run_once() is None
+    finally:
+        held.release()
     assert called == []
 
 
@@ -355,7 +377,10 @@ def test_shipped_config_keeps_the_collector_off() -> None:
     assert settings.quota_observe_codex_mode == "off"
 
 
-async def test_once_mode_runs_exactly_one_collection(tmp_path: Path) -> None:
+async def test_once_mode_runs_exactly_one_collection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(qc, "_platform_supported", lambda: True)  # dev hosts
     sessions = tmp_path / "sessions"
     _write(sessions, "rollout-a.jsonl", [_event(datetime.now(UTC), 5.0, 1.0)])
     settings = _settings(
@@ -379,20 +404,32 @@ def _imported_modules(path: Path) -> set[str]:
     return names
 
 
+def _references(path: Path, name: str) -> bool:
+    """Whether the module's code (not its comments) names ``name`` at all."""
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        if isinstance(node, ast.Name) and node.id == name:
+            return True
+        if isinstance(node, ast.Attribute) and node.attr == name:
+            return True
+        if isinstance(node, ast.ImportFrom) and any(a.name == name for a in node.names):
+            return True
+    return False
+
+
 def test_mcp_server_does_not_start_the_collector() -> None:
     src_root = Path(__file__).parents[2] / "src" / "magickit"
     quota = {"magickit.core.quota_codex_collector", "magickit.core.quota_daily_report"}
-    assert not quota & _imported_modules(src_root / "mcp_server.py")
-    # And no shared initializer starts it either: main.py is the only caller.
+    mcp_imports = _imported_modules(src_root / "mcp_server.py")
+    assert not quota & mcp_imports
+    assert "magickit.main" not in mcp_imports
+    # Who names the entry point in code -- an aliased import still names it
+    # in its ImportFrom. Comments do not count.
     callers = sorted(
         p.relative_to(src_root).as_posix()
         for p in src_root.rglob("*.py")
-        if "start_quota_observe(" in p.read_text(encoding="utf-8")
-        and p.name != "quota_codex_collector.py"
+        if p.name != "quota_codex_collector.py" and _references(p, "start_quota_observe")
     )
     assert callers == ["main.py"]
-    mcp_imports = _imported_modules(src_root / "mcp_server.py")
-    assert "magickit.main" not in mcp_imports
 
 
 def _line(ts: str, entry5: dict[str, Any] | None = None, **top: Any) -> str:
@@ -503,25 +540,41 @@ def test_long_line_is_dropped_and_streaming_keeps_offsets(
     assert result.latest["5h"].order == ("2026/12/17/rollout-a.jsonl", 1001)
 
 
-async def test_timeout_keeps_the_lease_until_the_worker_ends(tmp_path: Path) -> None:
+async def test_a_worker_that_outlives_its_run_keeps_every_other_run_out(
+    tmp_path: Path,
+) -> None:
+    """The run ends at its limit; its still-running worker keeps the lock."""
     release = threading.Event()
     entered = threading.Event()
+    scans: list[str] = []
 
     def _stuck(*_a: Any, **_k: Any) -> ScanResult:
+        scans.append("stuck")
         entered.set()
         release.wait(10)  # ignores the stop signal: a blocked syscall
         return ScanResult()
 
-    collector, store = _collector(tmp_path, tmp_path, timeout=0.2, scan=_stuck)
-    run = asyncio.create_task(collector.run_once())
-    await asyncio.sleep(0.5)  # well past the limit
-    assert entered.is_set() and not run.done()
-    other, _ = _collector(tmp_path, tmp_path)
-    assert await other.run_once() is None  # the lease is still held: no overlap
-    release.set()
-    report = await asyncio.wait_for(run, timeout=10)
-    assert report is not None and report.outcome == "timeout"
-    assert await store.lock_expiry(qc.LOCK_NAME) is None  # released only now
+    def _quick(*_a: Any, **_k: Any) -> ScanResult:
+        scans.append("other")
+        return ScanResult()
+
+    collector, _ = _collector(tmp_path, tmp_path, timeout=0.2, scan=_stuck, stop_grace=0.1)
+    try:
+        report = await asyncio.wait_for(collector.run_once(), timeout=5)
+        assert entered.is_set() and report is not None and report.outcome == "timeout"
+        # Long after the run ended: the worker still runs, so nobody else scans --
+        # not another collector, not this one.
+        await asyncio.sleep(0.5)
+        other, _ = _collector(tmp_path, tmp_path, scan=_quick)
+        assert await other.run_once() is None
+        assert await collector.run_once() is None
+        assert scans == ["stuck"]
+    finally:
+        release.set()
+    await _until_lock_free(tmp_path)
+    other, _ = _collector(tmp_path, tmp_path, scan=_quick)
+    again = await other.run_once()
+    assert again is not None and scans == ["stuck", "other"]
 
 
 async def test_timeout_reports_the_progress_made(tmp_path: Path) -> None:
@@ -563,29 +616,68 @@ async def test_cancel_during_insert_logs_one_aborted_report(
     runs = [e for e in logs if e["event"] == "quota collector run"]
     assert len(runs) == 1
     assert runs[0]["outcome"] == "aborted" and runs[0]["files_scanned"] == 1
-    assert await store.lock_expiry(qc.LOCK_NAME) is None
+    assert _lock_free(tmp_path)  # the worker had ended, so the lock is free
 
 
-async def test_cancel_with_a_stuck_worker_keeps_the_lease(tmp_path: Path) -> None:
+async def test_cancelled_run_keeps_the_lock_until_the_worker_ends(tmp_path: Path) -> None:
     release = threading.Event()
+    entered = threading.Event()
 
     def _stuck(*_a: Any, **_k: Any) -> ScanResult:
+        entered.set()
         release.wait(10)
         return ScanResult()
 
-    store = QuotaSampleStore(str(tmp_path / "m.db"))
-    config = CollectorConfig(sessions_dir=tmp_path, quota_target="codex-pro-main",
-                             host="services", run_timeout_seconds=30)
-    collector = CodexRolloutCollector(config, store, scan=_stuck, shutdown_grace=0.1)
-    run = asyncio.create_task(collector.run_once())
-    await asyncio.sleep(0.2)
-    run.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await run
-    assert await store.lock_expiry(qc.LOCK_NAME) is not None  # not released
-    assert await collector.run_once() is None  # worker_outstanding
-    release.set()
-    await asyncio.sleep(0.3)
+    collector, _ = _collector(tmp_path, tmp_path, scan=_stuck)
+    try:
+        with structlog.testing.capture_logs() as logs:
+            run = asyncio.create_task(collector.run_once())
+            for _ in range(500):
+                if entered.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            run.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await run
+        runs = [e for e in logs if e["event"] == "quota collector run"]
+        assert len(runs) == 1 and runs[0]["outcome"] == "aborted"
+        await asyncio.sleep(0.3)
+        other, _ = _collector(tmp_path, tmp_path)
+        assert await other.run_once() is None  # the worker still holds the lock
+        assert not _lock_free(tmp_path)
+    finally:
+        release.set()
+    await _until_lock_free(tmp_path)
+
+
+def test_scan_lock_is_released_when_its_process_exits(tmp_path: Path) -> None:
+    lock_path = tmp_path / "scan.lock"
+    child = subprocess.Popen(
+        [sys.executable, "-c",
+         "import sys, time\n"
+         "from pathlib import Path\n"
+         "from magickit.core.quota_codex_collector import _ScanLock\n"
+         "assert _ScanLock(Path(sys.argv[1])).try_acquire()\n"
+         "print('held', flush=True)\n"
+         "time.sleep(60)\n",
+         str(lock_path)],
+        stdout=subprocess.PIPE, text=True,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
+    )
+    try:
+        assert child.stdout is not None and child.stdout.readline().strip() == "held"
+        assert not _lock_free(tmp_path)  # held by another process
+    finally:
+        child.kill()
+        child.wait(10)
+        if child.stdout is not None:
+            child.stdout.close()
+    # The OS drops it with the process (Windows does so a moment later).
+    for _ in range(500):
+        if _lock_free(tmp_path):
+            break
+        time.sleep(0.01)
+    assert _lock_free(tmp_path)
 
 
 async def test_scheduled_mode_collects_then_reports_and_survives_a_report_failure(
@@ -603,6 +695,7 @@ async def test_scheduled_mode_collects_then_reports_and_survives_a_report_failur
         await real_sleep(0.01)
 
     monkeypatch.setattr(qc, "_sleep", _fast)
+    monkeypatch.setattr(qc, "_platform_supported", lambda: True)  # dev hosts
     events: list[str] = []
     real_run = CodexRolloutCollector.run_once
 
@@ -668,3 +761,108 @@ async def test_bad_labels_disable_the_collector_without_logging_them(
         if value not in ("scheduled", "codex-pro-main"):
             assert value not in dumped
     assert any(e.get("reason") in ("label_not_approved", "ambiguous_targets") for e in logs)
+
+
+def test_directory_only_tree_honours_stop_and_deadline(tmp_path: Path) -> None:
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    stop = threading.Event()
+    stop.set()
+    with pytest.raises(ScanStoppedError):  # empty tree, pre-set stop
+        scan_sessions(sessions, now=NOW, deadline=time.monotonic() + 60, stop=stop)
+    with pytest.raises(ScanTimeoutError):  # empty tree, deadline gone
+        scan_sessions(sessions, now=NOW, deadline=time.monotonic() - 1)
+    for k in range(50):
+        (sessions / f"d{k:02d}" / "sub").mkdir(parents=True)
+    calls = {"n": 0}
+    real_check = qc._check
+
+    def _counting(deadline: float, stop: Any) -> None:
+        calls["n"] += 1
+        real_check(deadline, stop)
+
+    import unittest.mock as um
+
+    with um.patch.object(qc, "_check", _counting):
+        scan_sessions(sessions, now=NOW, deadline=time.monotonic() + 60)
+    assert calls["n"] >= 101  # the root, 50 dirs, 50 subdirs (+ the entry check)
+    late = threading.Event()
+    seen = {"n": 0}
+
+    def _stop_midway(deadline: float, stop: Any) -> None:
+        seen["n"] += 1
+        if seen["n"] == 10:
+            late.set()
+        real_check(deadline, late)
+
+    with um.patch.object(qc, "_check", _stop_midway), pytest.raises(ScanStoppedError):
+        scan_sessions(sessions, now=NOW, deadline=time.monotonic() + 60)
+    assert seen["n"] == 10
+
+
+async def test_old_unreadable_file_does_not_fail_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sessions = tmp_path / "sessions"
+    old = _write(sessions, "rollout-old.jsonl", [_event(NOW - timedelta(days=9), 99.0, 99.0)])
+    stamp = (NOW - timedelta(days=9)).timestamp()
+    os.utime(old, (stamp, stamp))
+    _write(sessions, "rollout-new.jsonl", [_event(NOW - timedelta(minutes=3), 50.0, 9.0)])
+    real_open = qc._open_checked
+    opened: list[str] = []
+
+    def _open(dirpath: str, name: str, dirfd: Any, lst: Any) -> Any:
+        opened.append(name)
+        if name == "rollout-old.jsonl":
+            raise PermissionError("denied")
+        return real_open(dirpath, name, dirfd, lst)
+
+    monkeypatch.setattr(qc, "_open_checked", _open)
+    collector, _ = _collector(tmp_path, sessions)
+    report = await collector.run_once()
+    assert report is not None and report.outcome == "completed"
+    assert report.files_unreadable == 0 and opened == ["rollout-new.jsonl"]
+    assert [r[1] for r in _rows(tmp_path)] == [50.0, 9.0]
+
+
+def _sized(length: int, pct: float) -> str:
+    """A valid 5h rate-limit line of exactly ``length`` bytes."""
+    base = json.loads(_line("2026-12-17T11:50:00Z",
+                            {"used_percent": pct, "window_minutes": 300,
+                             "resets_at": RESETS_5H}))
+    base["pad"] = ""
+    pad = length - len(json.dumps(base))
+    assert pad >= 0
+    base["pad"] = "x" * pad
+    line = json.dumps(base)
+    assert len(line.encode()) == length
+    return line
+
+
+@pytest.mark.parametrize("chunk", [1, 7, 64, 299, 300, 301, 302, 4096])
+@pytest.mark.parametrize("prefix", [0, 1, 6, 150, 294])
+def test_line_size_limit_is_the_same_at_every_chunk_alignment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, chunk: int, prefix: int
+) -> None:
+    monkeypatch.setattr(qc, "READ_CHUNK_BYTES", chunk)
+    monkeypatch.setattr(qc, "MAX_LINE_BYTES", 300)
+    head = ["{" + " " * (prefix - 2) + "}"] if prefix >= 2 else (["x"] if prefix else [])
+    sessions = tmp_path / "sessions"
+    _write(sessions, "rollout-a.jsonl", [*head, _sized(300, 30.0)])
+    at = scan_sessions(sessions, now=NOW, deadline=time.monotonic() + 60)
+    assert at.lines_oversize == 0 and at.latest["5h"].used_percent == 30.0
+    _write(sessions, "rollout-a.jsonl", [*head, _sized(301, 31.0)])
+    over = scan_sessions(sessions, now=NOW, deadline=time.monotonic() + 60)
+    assert over.lines_oversize == 1 and "5h" not in over.latest
+
+
+def test_platform_without_nofollow_operations_disables_the_collector(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(qc, "_NOFOLLOW_OPEN", False)
+    settings = _settings(tmp_path, quota_observe_codex_mode="once",
+                         quota_observe_codex_sessions_dir=str(tmp_path))
+    with structlog.testing.capture_logs() as logs:
+        assert start_quota_observe(settings) is None
+    assert any(e.get("reason") == "platform_unsupported" for e in logs)
+    assert not (tmp_path / "db").exists()

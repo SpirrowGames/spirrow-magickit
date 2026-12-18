@@ -34,16 +34,27 @@ selected writes nothing (``::test_unreadable_file_makes_the_run_failed``).
 - the file scan runs in a worker thread, so the event loop serving HTTP keeps
   running while a scan is slow. Pinned by
   ``::test_slow_scan_does_not_block_the_event_loop``;
+- two scans never overlap. The exclusion is an OS file lock (``flock`` on
+  Linux, ``msvcrt.locking`` elsewhere) on a file next to the database, and it
+  is the worker thread that releases it, when the scan function has returned.
+  So a run that timed out or was cancelled leaves the lock held for as long as
+  its worker still runs, in this collector or any other, and the OS drops it
+  when the process exits. No lease, no renewal, no expiry. Pinned by
+  ``::test_a_worker_that_outlives_its_run_keeps_every_other_run_out``,
+  ``::test_cancelled_run_keeps_the_lock_until_the_worker_ends`` and
+  ``::test_scan_lock_is_released_when_its_process_exits``;
 - one run has a time limit. At the limit the worker is told to stop (it checks
-  between directory entries and between read chunks), and the run keeps the
-  lease -- renewing it -- until the worker has actually ended, so two scans
-  never overlap. Pinned by ``::test_timeout_keeps_the_lease_until_the_worker_ends``;
+  at every directory, between files and between read chunks); the run waits
+  at most ``stop_grace`` more for it and then ends as ``timeout`` either way.
+  Pinned by ``::test_run_past_the_time_limit_ends_as_timeout``;
 - every failure (unreadable file, corrupt lines, DB write failure, timeout)
   ends the run with an outcome; the loop carries on. Pinned by
   ``::test_db_write_failure_ends_as_failed_and_the_loop_continues``.
 
 **Run log** (msg-2950, msg-12514 Obj-7-1): every run that took the lock logs
 exactly one record with files scanned, bytes, duration and the outcome --
+(the record is written with no ``await`` before it, so a cancellation cannot
+skip it)
 ``completed`` / ``failed`` / ``aborted`` / ``timeout``. The counts are the
 progress so far, so a run that timed out or was cancelled still reports what
 it had read. Pinned by ``::test_timeout_reports_the_progress_made`` and
@@ -57,7 +68,12 @@ nothing, scans nothing and writes nothing. Pinned by
 ``::test_inv0_without_config_nothing_starts_scans_or_writes``. A label that is
 not an approved logical name, or the same target for Codex and Claude in
 ``scheduled`` mode, disables the collector the same way, without logging the
-value (``::test_bad_labels_disable_the_collector_without_logging_them``).
+value (``::test_bad_labels_disable_the_collector_without_logging_them``). So
+does a platform without descriptor-relative, no-follow file operations
+(``os.fwalk`` / ``dir_fd`` / ``O_NOFOLLOW``): there, a parent directory swapped
+for a symlink after listing could not be ruled out, so nothing is collected
+(``::test_platform_without_nofollow_operations_disables_the_collector``).
+Production is Linux.
 
 **Modes**: ``once`` runs exactly one collection at startup, inside the service
 (the first manual run after deploy, msg-2950 "有効化と配備"); ``scheduled``
@@ -70,6 +86,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import functools
 import hashlib
 import json
 import math
@@ -78,9 +95,8 @@ import re
 import stat
 import threading
 import time
-import uuid
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -92,6 +108,15 @@ from magickit.core.quota_samples import (
     is_quota_target_label,
 )
 from magickit.utils.logging import get_logger
+
+try:  # Linux (production): a lock per open file, released when the fd closes
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - Windows (dev only)
+    _fcntl = None  # type: ignore[assignment]
+try:  # pragma: no cover - Windows (dev only)
+    import msvcrt as _msvcrt
+except ImportError:
+    _msvcrt = None  # type: ignore[assignment]
 
 logger = get_logger(__name__)
 
@@ -106,15 +131,14 @@ _WINDOW_BY_MINUTES: dict[int, str] = {300: "5h", 10080: "7d"}
 _WINDOW_BY_SLOT: dict[str, str] = {"primary": "5h", "secondary": "7d"}
 
 _ROLLOUT_NAME = re.compile(r"^rollout-.*\.jsonl$")
-LOCK_NAME = "codex_rollout"
 OUTCOMES = ("completed", "failed", "aborted", "timeout")
 
 #: Read size: the worker checks the deadline and the stop signal between chunks.
 READ_CHUNK_BYTES = 1 << 20
 #: A line longer than this is dropped unread (a rate-limit record is tiny).
 MAX_LINE_BYTES = 4 << 20
-#: On shutdown, how long to wait for the worker to notice the stop signal.
-SHUTDOWN_GRACE_SECONDS = 5.0
+#: After the limit (or a cancel), how long a run waits for the worker to stop.
+STOP_GRACE_SECONDS = 5.0
 
 _NOFOLLOW_OPEN = (
     hasattr(os, "fwalk")
@@ -142,12 +166,9 @@ class _Candidate:
 
 
 @dataclass
-class ScanResult:
-    """Counts only. Never a path, a line or an error message.
-
-    The scan updates it as it goes, so the counts are the progress so far even
-    when the scan ends early.
-    """
+class ScanCounts:
+    """The scan's counters: the one definition, shared by :class:`ScanResult`
+    and :class:`RunReport`. Counts only -- never a path, a line or a message."""
 
     files_scanned: int = 0
     bytes_scanned: int = 0
@@ -162,6 +183,16 @@ class ScanResult:
     events_future: int = 0
     events_temporal_invalid: int = 0
     partial_lines_skipped: int = 0
+
+
+@dataclass
+class ScanResult(ScanCounts):
+    """The counters plus the latest candidate per window.
+
+    The scan updates it as it goes, so the counts are the progress so far even
+    when the scan ends early.
+    """
+
     latest: dict[str, _Candidate] = field(default_factory=dict)
 
 
@@ -338,7 +369,9 @@ def _read_lines(
             if nl < 0:
                 break
             if skipping:
-                skipping = False
+                skipping = False  # the tail of a line already counted below
+            elif nl - pos > MAX_LINE_BYTES:
+                result.lines_oversize += 1  # whole, but too long: same rule
             else:
                 line = buf[pos:nl]
                 if line.strip():
@@ -360,8 +393,15 @@ def _read_lines(
         result.partial_lines_skipped += 1  # being written: not read
 
 
-def _iter_rollouts(root: str, result: ScanResult) -> Iterator[tuple[str, str, int | None]]:
-    """``(directory path, file name, directory fd or None)``; symlinked dirs not entered."""
+def _iter_rollouts(
+    root: str, result: ScanResult, *, deadline: float, stop: threading.Event | None
+) -> Iterator[tuple[str, str, int | None]]:
+    """``(directory path, file name, directory fd or None)``; symlinked dirs not entered.
+
+    The deadline and the stop signal are checked at every directory, so a tree
+    of empty directories cannot run past them (``tests/unit/
+    test_quota_codex_collector.py::test_directory_only_tree_honours_stop_and_deadline``).
+    """
 
     def _on_walk_error(_err: OSError) -> None:
         result.walk_errors += 1
@@ -371,29 +411,34 @@ def _iter_rollouts(root: str, result: ScanResult) -> Iterator[tuple[str, str, in
         for dirpath, dirs, files, dirfd in fwalk(
             root, onerror=_on_walk_error, follow_symlinks=False
         ):
+            _check(deadline, stop)
             dirs.sort()
             for name in sorted(files):
                 yield dirpath, name, dirfd
-    else:  # pragma: no cover - platforms without fwalk (dev on Windows)
+    else:
+        # Tests on platforms without fwalk only: build_collector_config does
+        # not start the collector there (an enumerated parent could be swapped).
         for dirpath, dirs, files in os.walk(root, onerror=_on_walk_error, followlinks=False):
+            _check(deadline, stop)
             dirs.sort()
             for name in sorted(files):
                 yield dirpath, name, None
 
 
-def _open_regular(dirpath: str, name: str, dirfd: int | None) -> tuple[int, os.stat_result]:
-    """Open a regular file without following a symlink.
+def _lstat(dirpath: str, name: str, dirfd: int | None) -> os.stat_result:
+    """The entry's own metadata (a symlink is not followed)."""
+    if dirfd is not None:
+        return os.stat(name, dir_fd=dirfd, follow_symlinks=False)
+    return os.stat(os.path.join(dirpath, name), follow_symlinks=False)
+
+
+def _open_checked(dirpath: str, name: str, dirfd: int | None, lst: os.stat_result) -> int:
+    """Open the regular file ``lst`` describes, without following a symlink.
 
     Raises:
         _NotRegularError: a symlink, a FIFO, a device, or swapped since lstat.
         OSError: the file could not be read.
     """
-    if dirfd is not None:
-        lst = os.stat(name, dir_fd=dirfd, follow_symlinks=False)
-    else:
-        lst = os.stat(os.path.join(dirpath, name), follow_symlinks=False)
-    if not stat.S_ISREG(lst.st_mode):
-        raise _NotRegularError
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     flags |= getattr(os, "O_BINARY", 0)
     try:
@@ -412,7 +457,7 @@ def _open_regular(dirpath: str, name: str, dirfd: int | None) -> tuple[int, os.s
     except BaseException:
         os.close(fd)
         raise
-    return fd, lst
+    return fd
 
 
 class _NotRegularError(Exception):
@@ -439,16 +484,30 @@ def scan_sessions(
     cutoff = (now - SCAN_MAX_AGE).timestamp()
     # The configured root itself is trusted (an operator setting); below it,
     # nothing is followed.
+    _check(deadline, stop)
     root = os.path.realpath(sessions_dir)
     if not os.path.isdir(root):
         result.walk_errors += 1
         return result
-    for dirpath, name, dirfd in _iter_rollouts(root, result):
+    for dirpath, name, dirfd in _iter_rollouts(root, result, deadline=deadline, stop=stop):
         _check(deadline, stop)
         if not _ROLLOUT_NAME.match(name):
             continue
+        # Age is judged on the entry's own metadata BEFORE opening, so a file
+        # outside the 8 days is never opened, and its being unreadable cannot
+        # fail the run (``::test_old_unreadable_file_does_not_fail_the_run``).
         try:
-            fd, lst = _open_regular(dirpath, name, dirfd)
+            lst = _lstat(dirpath, name, dirfd)
+        except OSError:
+            result.files_unreadable += 1
+            continue
+        if not stat.S_ISREG(lst.st_mode):
+            result.files_not_regular += 1
+            continue
+        if lst.st_mtime < cutoff:
+            continue
+        try:
+            fd = _open_checked(dirpath, name, dirfd, lst)
         except _NotRegularError:
             result.files_not_regular += 1
             continue
@@ -456,8 +515,6 @@ def scan_sessions(
             result.files_unreadable += 1
             continue
         try:
-            if lst.st_mtime < cutoff:
-                continue
             file_id = os.path.relpath(os.path.join(dirpath, name), root).replace(os.sep, "/")
             try:
                 _read_lines(fd, result, file_id=file_id, now=now, deadline=deadline, stop=stop)
@@ -478,49 +535,76 @@ class CollectorConfig:
     quota_target: str
     host: str
     run_timeout_seconds: float
+    #: The scan lock's file (next to the database; see :class:`_ScanLock`).
+    lock_path: Path
 
 
 @dataclass
-class RunReport:
+class RunReport(ScanCounts):
     """The run log's fields (counts and codes only)."""
 
-    outcome: str
+    outcome: str = "aborted"
     observations: int = 0
     inserted: int = 0
-    files_scanned: int = 0
-    bytes_scanned: int = 0
     duration_seconds: float = 0.0
-    files_unreadable: int = 0
-    files_not_regular: int = 0
-    walk_errors: int = 0
-    lines_json_invalid: int = 0
-    lines_oversize: int = 0
-    events_seen: int = 0
-    events_schema_mismatch: int = 0
-    events_no_field: int = 0
-    events_future: int = 0
-    events_temporal_invalid: int = 0
-    partial_lines_skipped: int = 0
     error_type: str | None = None
 
-    def take_counts(self, result: ScanResult) -> None:
-        for name in (
-            "files_scanned", "bytes_scanned", "files_unreadable", "files_not_regular",
-            "walk_errors", "lines_json_invalid", "lines_oversize", "events_seen",
-            "events_schema_mismatch", "events_no_field", "events_future",
-            "events_temporal_invalid", "partial_lines_skipped",
-        ):
-            setattr(self, name, getattr(result, name))
+    def take_counts(self, result: ScanCounts) -> None:
+        for f in fields(ScanCounts):
+            setattr(self, f.name, getattr(result, f.name))
 
     def log_fields(self) -> dict[str, Any]:
         return {k: v for k, v in self.__dict__.items() if v is not None}
+
+
+class _ScanLock:
+    """An exclusive, non-blocking OS lock on one file, for one scan.
+
+    ``fcntl.flock`` belongs to the open file, not to the process (unlike
+    ``lockf``), so two collectors in the same process exclude each other as
+    well as two processes do; ``msvcrt.locking`` belongs to the handle. The OS
+    releases it when the process exits, so a crash cannot leave it held.
+    ``release`` is idempotent and safe from any thread.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+        self._fd: int | None = None
+        self._mu = threading.Lock()
+
+    def try_acquire(self) -> bool:
+        fd = os.open(self._path, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
+        try:
+            if _fcntl is not None:
+                _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)  # type: ignore[attr-defined,unused-ignore]
+            else:  # pragma: no cover - Windows (dev only)
+                _msvcrt.locking(fd, _msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined,unused-ignore]
+        except OSError:
+            os.close(fd)
+            return False
+        self._fd = fd
+        return True
+
+    def release(self) -> None:
+        with self._mu:
+            fd, self._fd = self._fd, None
+        if fd is None:
+            return
+        try:
+            if _fcntl is None:  # pragma: no cover - Windows (dev only)
+                os.lseek(fd, 0, os.SEEK_SET)
+                _msvcrt.locking(fd, _msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined,unused-ignore]
+        except OSError:
+            pass
+        finally:
+            os.close(fd)  # closing the fd drops a flock
 
 
 ScanFn = Callable[..., ScanResult]
 
 
 class CodexRolloutCollector:
-    """One collection run, guarded by a lease lock and a time limit."""
+    """One collection run, guarded by the scan lock and a time limit."""
 
     def __init__(
         self,
@@ -529,104 +613,74 @@ class CodexRolloutCollector:
         *,
         clock: Callable[[], datetime] | None = None,
         scan: ScanFn = scan_sessions,
-        shutdown_grace: float = SHUTDOWN_GRACE_SECONDS,
+        stop_grace: float = STOP_GRACE_SECONDS,
     ) -> None:
         self.config = config
         self.store = store
         self._clock = clock or (lambda: datetime.now(UTC))
         self._scan = scan
-        self._holder = uuid.uuid4().hex
-        self._shutdown_grace = shutdown_grace
-        #: A worker that outlived a cancelled run; no new run starts until it ends.
-        self._outstanding: asyncio.Future[ScanResult] | None = None
-
-    def _lease(self) -> timedelta:
-        return timedelta(seconds=self.config.run_timeout_seconds * 2)
+        self._stop_grace = stop_grace
 
     async def run_once(self) -> RunReport | None:
-        """Run one collection. ``None`` = skipped (lock held, or a worker still running)."""
-        if self._outstanding is not None and not self._outstanding.done():
-            logger.info("quota collector run skipped", reason="worker_outstanding")
-            return None
-        self._outstanding = None
-        if not await self.store.try_acquire_lock(LOCK_NAME, self._holder, lease=self._lease()):
+        """Run one collection. ``None`` = skipped (a scan is still running somewhere)."""
+        lock = _ScanLock(self.config.lock_path)
+        if not lock.try_acquire():
             logger.info("quota collector run skipped", reason="lock_held")
             return None
         started = time.monotonic()
         report = RunReport(outcome="aborted")
         try:
-            await self._run_locked(started, report)
+            await self._run_locked(started, report, lock)
         except asyncio.CancelledError:
             report.outcome = "aborted"
             raise
         finally:
-            if self._outstanding is None or self._outstanding.done():
-                try:
-                    await self.store.release_lock(LOCK_NAME, self._holder)
-                except Exception as e:  # noqa: BLE001 - the lease expires on its own
-                    logger.warning(
-                        "quota collector lock release failed", error_type=type(e).__name__
-                    )
-            # else: the worker still runs; keep the lease (it expires on its own).
+            # Nothing is awaited here, so a cancellation cannot skip the
+            # terminal record. The lock is the worker's to release.
             report.duration_seconds = round(time.monotonic() - started, 3)
             level = logger.info if report.outcome == "completed" else logger.warning
             level("quota collector run", **report.log_fields())
         return report
 
-    async def _await_worker(
-        self, worker: asyncio.Future[ScanResult], *, limit: float | None
-    ) -> bool:
-        """Wait for the worker thread to end, renewing the lease. ``True`` = it ended."""
-        renew_every = max(self._lease().total_seconds() / 3, 0.05)
-        until = None if limit is None else time.monotonic() + limit
-        while not worker.done():
-            wait = renew_every
-            if until is not None:
-                wait = min(wait, max(until - time.monotonic(), 0.0))
-            await asyncio.wait({worker}, timeout=wait)
-            if worker.done():
-                break
-            if until is not None and time.monotonic() >= until:
-                return False
-            try:
-                await self.store.renew_lock(LOCK_NAME, self._holder, lease=self._lease())
-            except Exception as e:  # noqa: BLE001
-                logger.warning("quota collector lock renew failed", error_type=type(e).__name__)
-        return True
-
-    async def _settle_after_cancel(
-        self, worker: asyncio.Future[ScanResult], stop: threading.Event
-    ) -> None:
-        stop.set()
-        if not await self._await_worker(worker, limit=self._shutdown_grace):
-            self._outstanding = worker  # run_once keeps the lease
-
-    async def _run_locked(self, started: float, report: RunReport) -> None:
+    async def _run_locked(self, started: float, report: RunReport, lock: _ScanLock) -> None:
         deadline = started + self.config.run_timeout_seconds
         now = self._clock()
         progress = ScanResult()
         stop = threading.Event()
-        worker: asyncio.Future[ScanResult] = asyncio.ensure_future(
-            asyncio.to_thread(
-                self._scan,
-                self.config.sessions_dir,
-                now=now,
-                deadline=deadline,
-                stop=stop,
-                result=progress,
-            )
-        )
+
+        def _work() -> ScanResult:
+            try:
+                return self._scan(
+                    self.config.sessions_dir,
+                    now=now,
+                    deadline=deadline,
+                    stop=stop,
+                    result=progress,
+                )
+            finally:
+                lock.release()  # only when the scan has really ended
+
+        try:
+            worker = asyncio.get_running_loop().run_in_executor(None, functools.partial(_work))
+        except BaseException:
+            lock.release()  # the worker never started
+            raise
+        # A worker we stop waiting for may still raise later; collect it quietly.
+        worker.add_done_callback(lambda f: f.cancelled() or f.exception())
         try:
             await asyncio.wait({worker}, timeout=max(deadline - time.monotonic(), 0.0))
             if not worker.done():
-                # Past the limit: tell the worker to stop and keep the lease
-                # until it has really ended -- no overlapping scan.
-                stop.set()
-                await self._await_worker(worker, limit=None)
+                stop.set()  # past the limit
+                await asyncio.wait({worker}, timeout=self._stop_grace)
         except asyncio.CancelledError:
-            await self._settle_after_cancel(worker, stop)
+            stop.set()
             report.take_counts(progress)
             raise
+        if not worker.done():
+            # Still blocked: the run ends now; the worker keeps the lock.
+            report.take_counts(progress)
+            report.outcome = "timeout"
+            return
 
         exc = worker.exception()
         if exc is not None:
@@ -747,12 +801,21 @@ def build_collector_config(settings: Any) -> CollectorConfig | None:
         if claude_target == codex_target:
             logger.warning("quota collector disabled", reason="ambiguous_targets")
             return None
+    if not _platform_supported():
+        logger.warning("quota collector disabled", reason="platform_unsupported")
+        return None
     return CollectorConfig(
         sessions_dir=Path(sessions),
         quota_target=str(codex_target),
         host=str(host),
         run_timeout_seconds=float(settings.quota_observe_run_timeout_seconds),
+        lock_path=Path(f"{settings.db_path}.quota-codex.lock"),
     )
+
+
+def _platform_supported() -> bool:
+    """Descriptor-relative, no-follow traversal is available (Linux: yes)."""
+    return _NOFOLLOW_OPEN
 
 
 def start_quota_observe(settings: Any) -> asyncio.Task[None] | None:
@@ -806,6 +869,7 @@ __all__ = [
     "OUTCOMES",
     "RunReport",
     "SCAN_MAX_AGE",
+    "ScanCounts",
     "ScanResult",
     "ScanStoppedError",
     "ScanTimeoutError",

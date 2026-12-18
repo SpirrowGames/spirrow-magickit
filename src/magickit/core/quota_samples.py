@@ -109,11 +109,6 @@ def _iso_z(value: datetime) -> str:
     return value.astimezone(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
-def _iso_us(value: datetime) -> str:
-    """UTC ISO-8601 to the microsecond: lease expiries only, never a sample column."""
-    return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
-
-
 def parse_iso_z(value: str | None) -> datetime | None:
     """Read back a stored time. ``None`` stays ``None``."""
     if value is None:
@@ -184,7 +179,7 @@ def validate_sample(sample: QuotaSample) -> None:
 
 
 class QuotaSampleStore:
-    """SQLite storage for ``quota_samples``, the collector lock and daily reports.
+    """SQLite storage for ``quota_samples`` and the daily reports.
 
     One connection per call, like :class:`magickit.core.stop_ledger.StopLedgerStore`.
     """
@@ -220,17 +215,6 @@ class QuotaSampleStore:
         await conn.execute(
             "CREATE INDEX IF NOT EXISTS quota_samples_by_observed_at "
             "ON quota_samples (observed_at)"
-        )
-        # The collector's lease. A lease, not a held connection, so a crashed
-        # process does not keep the lock forever.
-        await conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS quota_collector_lock (
-                name       TEXT PRIMARY KEY,
-                holder     TEXT NOT NULL,
-                expires_at TEXT NOT NULL
-            )
-            """
         )
         await conn.execute(
             """
@@ -311,74 +295,6 @@ class QuotaSampleStore:
             cursor = await conn.execute("SELECT COUNT(*) FROM quota_samples")
             row = await cursor.fetchone()
         return int(row[0]) if row else 0
-
-    async def try_acquire_lock(self, name: str, holder: str, *, lease: timedelta) -> bool:
-        """Take the named lease if it is free or expired. ``False`` = someone holds it.
-
-        The clock is read after ``BEGIN IMMEDIATE`` has the write lock, so time
-        spent waiting for SQLite does not eat the lease, and the expiry is kept
-        to the microsecond. Pinned by ``tests/unit/test_quota_samples.py::
-        test_lock_expiry_counts_from_after_the_write_lock_wait``.
-        """
-        async with self._connect() as conn:
-            await self._create_tables(conn)
-            await conn.execute("BEGIN IMMEDIATE")
-            try:
-                now = self._clock()
-                cursor = await conn.execute(
-                    "SELECT expires_at FROM quota_collector_lock WHERE name = ?", (name,)
-                )
-                row = await cursor.fetchone()
-                if row is not None and parse_iso_z(row[0]) > now:  # type: ignore[operator]
-                    await conn.execute("ROLLBACK")
-                    return False
-                await conn.execute(
-                    "INSERT OR REPLACE INTO quota_collector_lock (name, holder, expires_at) "
-                    "VALUES (?, ?, ?)",
-                    (name, holder, _iso_us(now + lease)),
-                )
-                await conn.execute("COMMIT")
-            except BaseException:
-                await conn.execute("ROLLBACK")
-                raise
-        return True
-
-    async def renew_lock(self, name: str, holder: str, *, lease: timedelta) -> bool:
-        """Push the lease's expiry to ``now + lease`` if ``holder`` still holds it."""
-        async with self._connect() as conn:
-            await self._create_tables(conn)
-            await conn.execute("BEGIN IMMEDIATE")
-            try:
-                now = self._clock()
-                cursor = await conn.execute(
-                    "UPDATE quota_collector_lock SET expires_at = ? "
-                    "WHERE name = ? AND holder = ?",
-                    (_iso_us(now + lease), name, holder),
-                )
-                await conn.execute("COMMIT")
-            except BaseException:
-                await conn.execute("ROLLBACK")
-                raise
-        return cursor.rowcount > 0
-
-    async def lock_expiry(self, name: str) -> datetime | None:
-        """The named lease's expiry, or ``None`` when nobody holds it (tests use it)."""
-        async with self._connect() as conn:
-            await self._create_tables(conn)
-            cursor = await conn.execute(
-                "SELECT expires_at FROM quota_collector_lock WHERE name = ?", (name,)
-            )
-            row = await cursor.fetchone()
-        return None if row is None else parse_iso_z(row[0])
-
-    async def release_lock(self, name: str, holder: str) -> None:
-        """Release the lease if ``holder`` still holds it."""
-        async with self._connect() as conn:
-            await self._create_tables(conn)
-            await conn.execute(
-                "DELETE FROM quota_collector_lock WHERE name = ? AND holder = ?",
-                (name, holder),
-            )
 
     async def has_report(self, report_date: str) -> bool:
         """Whether the daily report for ``report_date`` (``YYYY-MM-DD``) exists."""

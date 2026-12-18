@@ -32,6 +32,9 @@ def _row(target: str, window: str, observed: datetime, pct: float, **kw: Any) ->
         "collected_at": z(kw.get("collected", observed)),
         "resets_at": z(kw.get("resets", observed + timedelta(days=2))),
         "result_code": kw.get("code", "ok"),
+        "source": kw.get(
+            "source", "codex_rollout" if target.startswith("codex") else "statusline"
+        ),
     }
 
 
@@ -146,3 +149,23 @@ async def test_write_due_report_with_shared_targets_stores_nothing(tmp_path: Pat
     with pytest.raises(ValueError):
         await write_due_report(store, settings, now=D0 + timedelta(days=1, hours=1))
     assert await store.read_report("2026-12-17") is None
+
+
+def test_codex_rows_under_a_claude_label_never_count_for_claude() -> None:
+    """A ``once`` run stored Codex rows under ``claude-max-main``; the targets
+    then moved. Those rows are Codex's observations and never Claude's."""
+    rows = []
+    for window in ("5h", "7d"):
+        rows += _every_15("codex-pro-main", window, 80.0)
+        rows += [
+            {**r, "source": "codex_rollout"} for r in _every_15("claude-max-main", window, 80.0)
+        ]
+    report = build_daily_report(rows, day=DAY, targets=TARGETS)
+    assert report["claude_formal_observation"] == "absent"
+    assert _slot(report, "claude", "5h")["observed_intervals"] == 0
+    assert report["verdict"] == "insufficient_material"
+    assert report["both_systems_over_reference_intervals"] == 0
+    # and a Claude source under the Codex label never counts for Codex
+    claude_rows = [{**r, "source": "statusline"} for r in _every_15("codex-pro-main", "5h", 9.0)]
+    rep = build_daily_report(claude_rows, day=DAY, targets=TARGETS)
+    assert _slot(rep, "codex", "5h")["observed_intervals"] == 0

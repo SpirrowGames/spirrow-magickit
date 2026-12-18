@@ -13,7 +13,11 @@ at its END ``t``. For each slot (system x window) the valid observation at
 - ``t < resets_at``,
 - ``collected_at <= t`` (collector clock: an approximation, msg-12342 Obj-3-1).
 
-Rows with ``observed_at`` null (C1, msg-12347 Obj-5-3) never count.
+Rows with ``observed_at`` null (C1, msg-12347 Obj-5-3) never count. A row
+counts for a system only if its ``source`` is one of that system's sources
+(:data:`SYSTEM_SOURCES`): a target label says which quota, the source says
+which system observed it, so rows stored under a label that later moves to the
+other system cannot count for it.
 
 **Output** (numbers and codes only): per slot the observed / unknown interval
 counts, the intervals at or above the 75 % reference line, and the observed
@@ -44,6 +48,15 @@ FRESHNESS = timedelta(minutes=30)
 REFERENCE_LINE_PERCENT = 75.0
 SUFFICIENCY_RATIO = 0.70
 WINDOWS = WINDOW_ORDER  # the one definition, in quota_samples
+
+#: Which sources may count for which system (``quota_samples.SOURCES``,
+#: msg-12336 §1.2). A system not listed has no source and is always absent.
+#: Pinned by ``tests/unit/test_quota_daily_report.py::
+#: test_codex_rows_under_a_claude_label_never_count_for_claude``.
+SYSTEM_SOURCES: dict[str, frozenset[str]] = {
+    "codex": frozenset({"codex_rollout"}),
+    "claude": frozenset({"sdk_event", "statusline"}),
+}
 
 #: Fixed caveats carried by every report, as codes (msg-12340 Obj-2-2,
 #: msg-12342 Obj-3-1 / Obj-3-3).
@@ -96,9 +109,14 @@ def build_daily_report(
     ends = [start + INTERVAL * (k + 1) for k in range(96)]
     by_slot: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for system, target in targets.items():
+        sources = SYSTEM_SOURCES.get(system, frozenset())
         for window in WINDOWS:
             by_slot[(system, window)] = [
-                r for r in rows if r["quota_target"] == target and r["window"] == window
+                r
+                for r in rows
+                if r["quota_target"] == target
+                and r["window"] == window
+                and r.get("source") in sources
             ]
 
     slots: list[dict[str, Any]] = []
@@ -201,4 +219,4 @@ async def write_due_report(
     return None
 
 
-__all__ = ["CONSTRAINTS", "build_daily_report", "write_due_report"]
+__all__ = ["CONSTRAINTS", "SYSTEM_SOURCES", "build_daily_report", "write_due_report"]
