@@ -101,14 +101,8 @@ class Settings(BaseSettings):
     quota_observe_codex_quota_target: str = Field(default="codex-pro-main")
     quota_observe_codex_target_provisional: bool = Field(default=True)
     quota_observe_claude_quota_target: str = Field(default="claude-max-main")
-    # Label strings are checked when the collector starts, not here, so a
-    # string that is not an approved label disables only the collector (with a
-    # reason code, never the value) and does not stop Magickit itself. A value
-    # that is not a string at all (e.g. ``host: null``) fails Settings
-    # validation like any other typed field. quota_target labels are
-    # ``[a-z][a-z0-9-]{0,31}``, host must be one of quota_samples.APPROVED_HOSTS,
-    # and in ``scheduled`` mode the Codex and Claude targets must differ.
-    # Logical machine label (never a host name).
+    # Label strings are checked at collector start (a bad one disables only
+    # the collector); a non-string value fails Settings validation here.
     quota_observe_host: str = Field(default="services")
     quota_observe_interval_minutes: int = Field(default=15, gt=0)
     # One run's limit. Not to be loosened to let a slow scan pass: past it,

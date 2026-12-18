@@ -1,9 +1,7 @@
 """``quota_samples``: the observed remaining-quota time series (stage 1).
 
-Thread: spirrow-magickit/T-quota-samples-codex-collector (msg-2950), child of
-spirrow-mindwire/T-quota-aware-backend-swap-claude-codex. The design is the
-parent's msg-12338 / msg-12340 / msg-12342 / msg-12345 / msg-12347 /
-msg-12512 and this thread's msg-2950.
+Thread: spirrow-magickit/T-quota-samples-codex-collector (msg-2950); design in
+the parent's msg-12338 .. msg-12512.
 
 **What it holds**: one row per (quota target, window, source event). The
 columns are fixed by msg-2950 (with Bohr's correction in msg-12673):
@@ -13,10 +11,8 @@ columns are fixed by msg-2950 (with Bohr's correction in msg-12673):
 ``(quota_target, window, event_hash)`` (msg-12340 Obj-2-1).
 
 **Only allowed items are stored** (msg-12338 Obj-1-7): numbers, UTC times,
-logical names, enum reason codes. There is no free-text column, and
-:func:`validate_sample` refuses a value that is not one of those shapes, so an
-exception string, a raw log line or a path cannot reach the table through this
-module. Pinned by ``tests/unit/test_quota_samples.py::
+logical names, enum reason codes; no free-text column, and
+:func:`validate_sample` refuses any other shape. Pinned by ``tests/unit/test_quota_samples.py::
 test_table_has_exactly_the_allowed_columns`` and ``::
 test_validate_refuses_values_outside_the_allowed_shapes``.
 

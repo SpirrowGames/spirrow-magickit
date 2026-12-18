@@ -4,27 +4,21 @@ Thread: spirrow-magickit/T-quota-samples-codex-collector (msg-2950). Design:
 spirrow-mindwire msg-12338 Obj-1-3, msg-12340 Obj-2-2 / Obj-2-7, msg-12342
 Obj-3-3, msg-12347 Obj-5-2 / Obj-5-5 / Obj-5-8, msg-12514 Obj-7-1.
 
-**What it reads**: regular ``rollout-*.jsonl`` files under the configured Codex
-sessions directory whose last modification is within 8 days (7-day window +
-1 day). Nothing else -- not ``auth.json``, not the usage endpoint. A symlink
-(file or directory) under the sessions directory is never followed, so a
-rollout-named link cannot make the service read a file outside the tree.
-Pinned by ``tests/unit/test_quota_codex_collector.py::
-test_symlinked_rollout_is_not_followed``. Each run reads every selected file
-in full, streamed in bounded chunks (no cursor, no offset state), keeps only
-complete lines (a line not yet ended by ``\\n`` is being written and is
-skipped), and takes the **latest valid** rate-limit event per window: an event
-stamped after the run's clock, or whose reset is not after its own time, is
-not a candidate (``::test_future_and_inconsistent_events_do_not_displace_a_
-usable_one``).
+**What it reads**: regular ``rollout-*.jsonl`` files under the Codex sessions
+directory modified within 8 days -- not ``auth.json``, not the usage endpoint.
+Symlinks are never followed (``tests/unit/test_quota_codex_collector.py::
+test_symlinked_rollout_is_not_followed``). Each run streams every selected
+file in full (no cursor), skips a line not yet ended by ``\\n``, and keeps the
+**latest valid** event per window: one stamped after the run's clock, or whose
+reset is not after its own time, is not a candidate
+(``::test_future_and_inconsistent_events_do_not_displace_a_usable_one``).
 
 **What it writes**: at most one row per window per run, through
 :class:`~magickit.core.quota_samples.QuotaSampleStore`, by a function call in
 this process. There is no HTTP or MCP entry point and no loopback call.
-Duplicates are refused by the unique key, so a restart neither duplicates nor
-needs state. It does lose events between runs (the latest-value sample, msg-12340
-Obj-2-2) -- the daily report says so. A scan that could not read everything it
-selected writes nothing (``::test_unreadable_file_makes_the_run_failed``).
+The unique key refuses duplicates, so a restart needs no state. Events between
+runs are lost (msg-12340 Obj-2-2); the daily report says so. A scan that could
+not read everything it selected writes nothing (``::test_unreadable_file_makes_the_run_failed``).
 
 **Isolation from Magickit's own work** (msg-12347 Obj-5-5):
 
@@ -53,8 +47,8 @@ selected writes nothing (``::test_unreadable_file_makes_the_run_failed``).
 **Run log** (msg-2950, msg-12514 Obj-7-1): every run that took the lock logs
 exactly one record with files scanned, bytes, duration and the outcome --
 ``completed`` / ``failed`` / ``aborted`` / ``timeout``. The counts are the
-progress so far, so a run that timed out or was cancelled still reports what
-it had read. Pinned by ``::test_timeout_reports_the_progress_made`` and
+progress so far, even for a timed-out or cancelled run. Pinned by
+``::test_timeout_reports_the_progress_made`` and
 ``::test_cancel_during_insert_logs_one_aborted_report``. A clean scan that
 found no event is ``completed`` with ``observations=0``, not a failure. No
 path, line, label or exception text is logged: only counts and reason codes.
@@ -65,18 +59,14 @@ nothing, scans nothing and writes nothing. Pinned by
 ``::test_inv0_without_config_nothing_starts_scans_or_writes``. A label that is
 not an approved logical name, or the same target for Codex and Claude in
 ``scheduled`` mode, disables the collector the same way, without logging the
-value (``::test_bad_labels_disable_the_collector_without_logging_them``). So
-does a platform without descriptor-relative, no-follow file operations
-(``os.fwalk`` / ``dir_fd`` / ``O_NOFOLLOW``): there, a parent directory swapped
-for a symlink after listing could not be ruled out, so nothing is collected
+value (``::test_bad_labels_disable_the_collector_without_logging_them``), and
+so does a platform without ``os.fwalk`` / ``dir_fd`` / ``O_NOFOLLOW``, where a
+swapped parent directory could not be ruled out
 (``::test_platform_without_nofollow_operations_disables_the_collector``).
-Production is Linux.
 
-**Modes**: ``once`` runs exactly one collection at startup, inside the service
-(the first manual run after deploy, msg-2950 "有効化と配備"); ``scheduled``
-runs every interval and writes the daily report. Turning ``scheduled`` on is a
-human decision after the first run, under the conditions of msg-2950 /
-msg-2959 / msg-2961 -- this code does not decide it.
+**Modes**: ``once`` = one collection at startup (the first manual run after
+deploy); ``scheduled`` = every interval plus the daily report, switched on by a
+person (msg-2950 / msg-2959 / msg-2961), never by this code.
 """
 
 from __future__ import annotations
@@ -808,10 +798,9 @@ async def collect_forever(
 def build_collector_config(settings: Any) -> CollectorConfig | None:
     """The collector's config, or ``None`` when it must not run (INV-0).
 
-    Not configured, a label that is not an approved logical name, or the same
-    target for Codex and Claude in ``scheduled`` mode (the report could not
-    tell them apart) all give ``None``. The value is never logged, only a
-    reason code -- a mistyped label may be an address or a path.
+    Not configured, an unapproved label, a target shared with Claude in
+    ``scheduled`` mode, or an unsupported platform all give ``None``. Only a
+    reason code is logged -- a mistyped label may be an address or a path.
     """
     mode = getattr(settings, "quota_observe_codex_mode", "off")
     sessions = getattr(settings, "quota_observe_codex_sessions_dir", "") or ""
