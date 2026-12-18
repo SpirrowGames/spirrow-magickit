@@ -338,6 +338,8 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
                 project=project,
                 limit=100,
                 user=effective_user,
+                # A count of the project's knowledge, not a search.
+                include_opt_in=True,
             )
             knowledge_list = _parse_list_result(knowledge_result)
             knowledge_stats["total"] = len(knowledge_list)
@@ -471,6 +473,8 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
                         project=source_project,
                         limit=500,
                         user=effective_user,
+                        # A copy must not lose the opt-in rows.
+                        include_opt_in=True,
                     )
                     knowledge_list = _parse_list_result(knowledge_result)
 
@@ -826,6 +830,8 @@ async def _export_project_impl(project: str, prismind: PrismindAdapter, user: st
             project=project,
             limit=1000,
             user=user,
+            # An export must not lose the opt-in rows.
+            include_opt_in=True,
         )
         knowledge_list = _parse_list_result(knowledge_result)
         (export_dir / "knowledge.json").write_text(

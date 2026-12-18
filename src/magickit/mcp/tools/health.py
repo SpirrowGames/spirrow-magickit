@@ -18,6 +18,8 @@ from magickit.adapters.lexora import LexoraAdapter
 from magickit.config import Settings
 from magickit.mcp.github_dispatch import upstream_health as _github_upstream_health
 from magickit.mcp.pr_gate_ledger import ledger_proof_status
+from magickit.mcp.tools import codepyxis as _codepyxis
+from magickit.mcp.tools import verimend as _verimend
 from magickit.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -69,10 +71,20 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
             _check_lexora(_settings),
             _check_conclair(_settings),
             _check_github_mcp(),
+            _check_verimend(_settings),
+            _check_codepyxis(_settings),
             return_exceptions=True,
         )
 
-        service_names = ["cognilens", "prismind", "lexora", "conclair", "github_mcp"]
+        service_names = [
+            "cognilens",
+            "prismind",
+            "lexora",
+            "conclair",
+            "github_mcp",
+            "verimend",
+            "codepyxis",
+        ]
         healthy_count = 0
         active_count = 0  # services that count toward overall status
 
@@ -237,6 +249,26 @@ async def _check_conclair(settings: Settings) -> dict[str, Any]:
             "url": settings.conclair_url,
             "error": str(e),
         }
+
+
+async def _check_verimend(settings: Settings) -> dict[str, Any]:
+    """Check the verimend status API (``GET {board.verimend_url}/health``).
+
+    Counts toward the health ratio: the API is an always-on unit
+    (spirrow-verimend msg-428). ``disabled`` (and so outside the ratio) only
+    when ``board.verimend_url`` is empty.
+    """
+    return await _verimend.check_health(settings)
+
+
+async def _check_codepyxis(settings: Settings) -> dict[str, Any]:
+    """Check CodePyxis (``GET /health`` on its Unix socket).
+
+    Counts toward the health ratio: an always-on system unit
+    (spirrow-codepyxis T-codepyxis-v1 stage 3). ``disabled`` (outside the
+    ratio) only when ``codepyxis.socket`` is empty.
+    """
+    return await _codepyxis.check_health(settings)
 
 
 async def _check_github_mcp() -> dict[str, Any]:

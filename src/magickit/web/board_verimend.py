@@ -63,6 +63,8 @@ REASON_LABELS = {
     "too_many_prs": "PR 草稿がしきい値を超えた",
     "escalation_error": "escalation の記録に失敗した",
     "escalation_missing": "escalation の記録が無い",
+    # verimend (g) precision gate。閾値は verimend が持つので題名に数値を書かない。
+    "precision_gate": "精度ゲートで停止（基準未満 / 判定不能）",
 }
 
 #: テストが httpx.MockTransport を差し込む口。本番は None (実際のネットワーク)。

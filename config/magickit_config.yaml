@@ -71,6 +71,33 @@ board:
   # 空文字にすると読まない。
   verimend_url: "http://localhost:8118"
 
+# CodePyxis (spirrow-codepyxis): the code findings store, on its Unix socket.
+# The seven codepyxis_* tools and service_health's codepyxis item read it.
+# CodePyxis checks the connecting uid (SO_PEERCRED): this host's Magickit runs
+# as sgadmin, which is in /etc/codepyxis/codepyxis.env's CODEPYXIS_PEER_UIDS
+# and in the codepyxis-client group (T-codepyxis-v1 msg-065).
+# Empty: the tools answer CodePyxisNotConfigured.
+codepyxis:
+  socket: "/run/codepyxis/codepyxis.sock"
+  timeout: 30.0
+
+# 残り枠の観測 (段階 1)。Codex の rollout ログから枠ごとの最新値を quota_samples に
+# 入れる (core/quota_codex_collector.py、chatroom T-quota-samples-codex-collector)。
+# codex_mode: off = 何も起動しない・走査しない・書かない (INV-0)。
+#   once = 起動時に 1 回だけ (配備後の最初の手動実行)。
+#   scheduled = 15 分ごと + 日報。初回が completed で時間の上限内に終わり、
+#   確認 4 が成り立ったときだけ人が切り替える (msg-2950 / msg-2959 / msg-2961)。
+# codex_sessions_dir は配備時に入れる (空 = off と同じ)。
+quota_observe:
+  codex_mode: "off"
+  codex_sessions_dir: ""
+  codex_quota_target: "codex-pro-main"   # 確認 6 が済むまで暫定
+  codex_target_provisional: true
+  claude_quota_target: "claude-max-main"
+  host: "services"                       # 論理名。許可した名前（services）だけ
+  interval_minutes: 15
+  run_timeout_seconds: 300               # 緩めない。超えたら 8 日の範囲を親スレッドで見直す
+
 # Chatroom (/dashboard/chatroom) の一覧に出す NEXT。Conclair の一覧には次の担当が
 # 無いので、open のスレッドの最後の発言を読む (last_msg_id が変わるまでキャッシュ)。
 # キャッシュが空のとき (再起動の直後) に Conclair へ一度に押し寄せないための上限。
@@ -109,6 +136,15 @@ prs:
 # tagged device (sg-tomtebo-01 = 自律ループ) はユーザログインを持たないので
 # ここに書いても一致しない ∴ ループの自己承認は構造的に起こらない。
 deploy:
+  approver_logins:
+    - "takayan0908@gmail.com"
+
+# 判例 (/dashboard/precedents) の承認・却下・取り下げ・昇格ができる tailnet ログイン。
+# deploy.approver_logins とは別の key (design v1 B-4, msg-2312): deploy の承認者を
+# 足しても、判例を承認できる人は広がらない。空 = ページは読み取り専用。
+# Takahito を入れたのは 2026-12-18 の本人の指示 (承認はほぼ使わない見込みだが、
+# 権限としては持っておく)。照合は deploy と同じ web/identity.py::is_approver。
+precedents:
   approver_logins:
     - "takayan0908@gmail.com"
 

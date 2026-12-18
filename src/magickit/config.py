@@ -3,11 +3,13 @@
 import functools
 import logging
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from magickit.core.tierc_rules_source import DEFAULT_PATH as TIERC_DEFAULT_PATH
 
 _config_logger = logging.getLogger(__name__)
 
@@ -82,6 +84,42 @@ class Settings(BaseSettings):
     # ``chatroom_relay_post``, and confined to it (M-4). Empty: every relay
     # is refused (fail-closed).
     chatroom_relay_principal: str = Field(default="")
+
+    # spirrow-codepyxis T-codepyxis-v1 stage 3: CodePyxis's Unix socket
+    # (``magickit.mcp.tools.codepyxis``). Empty: the seven codepyxis_* tools
+    # answer CodePyxisNotConfigured and service_health reports it disabled.
+    # Production sets ``codepyxis.socket`` in config/magickit_config.yaml.
+    codepyxis_socket: str = Field(default="")
+    codepyxis_timeout: float = Field(default=30.0, gt=0)
+
+    # Quota observation, stage 1 (core/quota_codex_collector.py, thread
+    # T-quota-samples-codex-collector msg-2950). ``off`` (the default) or no
+    # sessions dir = INV-0: nothing starts, nothing is scanned or written.
+    # ``once`` = one run at startup inside the service (the first manual run
+    # after deploy); ``scheduled`` = every interval, plus the daily report.
+    # Turning ``scheduled`` on is a human step after that first run.
+    quota_observe_codex_mode: Literal["off", "once", "scheduled"] = Field(default="off")
+    quota_observe_codex_sessions_dir: str = Field(default="")
+    # Provisional until check 6 (msg-2950): which account's quota this is.
+    quota_observe_codex_quota_target: str = Field(default="codex-pro-main")
+    quota_observe_codex_target_provisional: bool = Field(default=True)
+    quota_observe_claude_quota_target: str = Field(default="claude-max-main")
+    # Label strings are checked at collector start (a bad one disables only
+    # the collector); a non-string value fails Settings validation here.
+    quota_observe_host: str = Field(default="services")
+    quota_observe_interval_minutes: int = Field(default=15, gt=0)
+    # One run's limit. Not to be loosened to let a slow scan pass: past it,
+    # the 8-day scan range goes back to the parent thread (msg-2950).
+    quota_observe_run_timeout_seconds: int = Field(default=300, gt=0)
+
+    # Tier-C rules (六ヶ条) source: the spirrow-docs checkout Prismind syncs
+    # (T-tierc-rules-served-by-magickit rev.2 msg-2476 §1). Empty dir = not
+    # configured: every read answers TierCRulesUnavailable(not_configured).
+    # Read only with rev-parse / merge-base / cat-file; see
+    # core/tierc_rules_source.py.
+    tierc_docs_dir: str = Field(default="")
+    tierc_docs_ref: str = Field(default="origin/main")
+    tierc_docs_path: str = Field(default=TIERC_DEFAULT_PATH)
 
     # Database
     db_path: str = Field(default="data/magickit.db")
@@ -347,6 +385,13 @@ class Settings(BaseSettings):
     # 推定がまだ無い材料を画面で開いたとき、推定を待つ上限。超えたら推定は裏で
     # 続け、今回は下の fallback で描く (次に開いたときには入っている)。
     decision_next_hint_wait_seconds: float = Field(default=6.0, ge=0)
+    # 判例のヒント (web/decision_precedent_hints.py、T-precedent-hints-on-
+    # decision-cards)。Lexora light で判例を照合する。**既定は false**: 設計
+    # v2〜v4 の「light の評価」に通った PR で true にする。定型文 (R6 /
+    # absent_next) は LLM を使わないので、この設定に関係なく出る。
+    decision_precedent_hint_enabled: bool = Field(default=False)
+    decision_precedent_hint_timeout_seconds: float = Field(default=30.0, gt=0)
+    decision_precedent_hint_wait_seconds: float = Field(default=6.0, ge=0)
     # 推定の候補と、モデルに渡す役割の説明。**Prismind の persona_description は
     # 使えない** (Heisenberg は "Heisenberg persona" としか書いていない)。
     # Fermi と human を入れないのは、`NEXT: Fermi` / `NEXT: human` はループを
@@ -491,6 +536,10 @@ class Settings(BaseSettings):
     # notice も出ない)。既定を空にしているのは、``Settings()`` を直に作る
     # テストや開発機が、無いサービスを毎回叩いて「読めない」notice を出さない
     # ため。本番は ``config/magickit_config.yaml`` の ``board.verimend_url`` で入れる。
+    # 同じ値を ``service_health`` の verimend 項目 (``GET /health``) と
+    # ``get_reconciliation_status`` (``GET /runs/latest``) も使う
+    # (``magickit.mcp.tools.verimend``)。空なら health は ``disabled``、
+    # status は ``not_configured``。名前の ``board_`` は設定互換のため残す。
     board_verimend_url: str = Field(default="")
     board_verimend_timeout: float = Field(default=5.0, gt=0)
 
@@ -535,6 +584,13 @@ class Settings(BaseSettings):
     # queue this page is belongs to the deployment, not to the code.
     prs_release_heads: list[str] = Field(default_factory=lambda: ["develop"])
     prs_merge_assignees: list[str] = Field(default_factory=list)
+    # Who owns an open PR into an unprotected base (web/develop_prs.py).
+    # `prs_ownership_command` is the argv of mindwire's `pr-ownership`
+    # (no shell; `--pr` / `--projects` are appended), `prs_ownership_projects`
+    # the chatroom projects it searches. Either empty -> every such PR reads
+    # as 読み取り失敗 (fail-closed), never as "nobody owns it".
+    prs_ownership_command: list[str] = Field(default_factory=list)
+    prs_ownership_projects: list[str] = Field(default_factory=list)
 
     # knowledge_add / knowledge_delete (mcp/tools/knowledge.py) may touch
     # only these Prismind categories. The rest are records that Magickit's
@@ -555,6 +611,41 @@ class Settings(BaseSettings):
             "voxel-mesh-inspection",
         ]
     )
+    # Opt-in categories: a knowledge search returns rows of these only when
+    # the caller names that category. Every search that leaves the category
+    # empty (knowledge_search, research_and_summarize, generate_with_context,
+    # resume / begin_task, ...) leaves them out. They stop pushing other
+    # knowledge out of the results only where Prismind takes
+    # ``exclude_categories`` (status ``server``); with an older Prismind they
+    # are dropped after Prismind's own cut to ``limit``, so a result can be
+    # short (status ``post_filter``). The rule lives in
+    # PrismindAdapter (adapters/prismind.py). Separate from
+    # writable_categories: one says who may write, this says who is searched
+    # by default. Chatroom spirrow-magickit
+    # T-knowledge-category-voxel-mesh-inspection-opt-in. An explicit empty
+    # list (YAML ``knowledge.opt_in_categories: []``) turns it off.
+    knowledge_opt_in_categories: list[str] = Field(
+        default_factory=lambda: ["voxel-mesh-inspection"]
+    )
+
+    @field_validator("knowledge_opt_in_categories", mode="before")
+    @classmethod
+    def _opt_in_is_a_list_of_names(cls, value: Any) -> Any:
+        # A bare string would otherwise be refused only by pydantic's list
+        # check; a blank entry can never match a category. Both refused at
+        # load time (tests/unit/test_knowledge_opt_in.py::
+        # test_yaml_opt_in_refuses_malformed_values).
+        if not isinstance(value, (list, tuple)):
+            raise ValueError(
+                "knowledge.opt_in_categories must be a list of category names"
+            )
+        for name in value:
+            if not isinstance(name, str) or not name.strip() or name != name.strip():
+                raise ValueError(
+                    f"knowledge.opt_in_categories entry {name!r} is not a "
+                    "non-blank category name without surrounding whitespace"
+                )
+        return list(value)
     # How long one GitHub read is reused. The page polls far more often
     # than this; each poll re-renders the cached result so the relative
     # ages keep moving without spending API calls.
@@ -576,6 +667,19 @@ class Settings(BaseSettings):
     # that anybody on the tailnet can press. A tagged device such as the
     # development loop has no user login and so can never appear here.
     deploy_approver_logins: list[str] = Field(default_factory=list)
+
+    # T-human-work-labels-and-discretion-precedents B-2: the most discretion
+    # precedents that may be active at once. Only a transition that raises
+    # the active count (candidate -> active) is refused at this limit.
+    precedents_max_active: int = Field(default=30, ge=0)
+
+    # T-human-work-labels-and-discretion-precedents B-4: tailnet logins
+    # allowed to approve / reject / withdraw / promote a discretion precedent
+    # from `/dashboard/precedents`. A key of its own, not shared with
+    # `deploy_approver_logins`, so adding a deploy approver does not widen who
+    # may approve precedents (design v1 B-4, msg-2312). Empty by default, and
+    # empty means the page is read-only.
+    precedents_approver_logins: list[str] = Field(default_factory=list)
 
     # ADR-2026-10-09-23 unit 4, Magickit side (D10 tag path, D12 switch
     # reports, D13 reservations). One switch for all of it. OFF by default,
@@ -967,6 +1071,9 @@ class Settings(BaseSettings):
                 ("next_hint_enabled", "decision_next_hint_enabled"),
                 ("next_hint_timeout_seconds", "decision_next_hint_timeout_seconds"),
                 ("next_hint_wait_seconds", "decision_next_hint_wait_seconds"),
+                ("precedent_hint_enabled", "decision_precedent_hint_enabled"),
+                ("precedent_hint_timeout_seconds", "decision_precedent_hint_timeout_seconds"),
+                ("precedent_hint_wait_seconds", "decision_precedent_hint_wait_seconds"),
             ):
                 if yaml_key in decisions_cfg:
                     flat_config[field] = decisions_cfg.get(yaml_key)
@@ -1021,6 +1128,26 @@ class Settings(BaseSettings):
             if "verimend_timeout" in board:
                 flat_config["board_verimend_timeout"] = board.get("verimend_timeout")
 
+        if (quota_cfg := yaml_config.get("quota_observe")) is not None:
+            for yaml_key, fld in (
+                ("codex_mode", "quota_observe_codex_mode"),
+                ("codex_sessions_dir", "quota_observe_codex_sessions_dir"),
+                ("codex_quota_target", "quota_observe_codex_quota_target"),
+                ("codex_target_provisional", "quota_observe_codex_target_provisional"),
+                ("claude_quota_target", "quota_observe_claude_quota_target"),
+                ("host", "quota_observe_host"),
+                ("interval_minutes", "quota_observe_interval_minutes"),
+                ("run_timeout_seconds", "quota_observe_run_timeout_seconds"),
+            ):
+                if yaml_key in quota_cfg:
+                    flat_config[fld] = quota_cfg.get(yaml_key)
+
+        if codepyxis_cfg := yaml_config.get("codepyxis"):
+            if "socket" in codepyxis_cfg:
+                flat_config["codepyxis_socket"] = codepyxis_cfg.get("socket") or ""
+            if "timeout" in codepyxis_cfg:
+                flat_config["codepyxis_timeout"] = codepyxis_cfg.get("timeout")
+
         # Chatroom ページ。キーがあるときだけ写す (無ければ上の既定値)。
         if (chat_view := yaml_config.get("chatroom_view")) is not None:
             for yaml_key, field in (
@@ -1042,6 +1169,8 @@ class Settings(BaseSettings):
                 ("exclude_repos", "prs_exclude_repos"),
                 ("release_heads", "prs_release_heads"),
                 ("merge_assignees", "prs_merge_assignees"),
+                ("ownership_command", "prs_ownership_command"),
+                ("ownership_projects", "prs_ownership_projects"),
             ):
                 if yaml_key in prs:
                     raw = prs.get(yaml_key)
@@ -1054,6 +1183,21 @@ class Settings(BaseSettings):
                 flat_config["knowledge_writable_categories"] = list(
                     knowledge.get("writable_categories") or []
                 )
+            if "opt_in_categories" in knowledge:
+                # The raw value goes to the field validator: a scalar or a
+                # null must not turn into "something else" quietly (a
+                # string became a list of characters before; gate objection
+                # round 1 #1 on PR #178). Null is refused here because
+                # None values are dropped below and would fall back to the
+                # default. Pinned by tests/unit/test_knowledge_opt_in.py::
+                # test_yaml_opt_in_refuses_malformed_values.
+                raw_opt_in = knowledge.get("opt_in_categories")
+                if raw_opt_in is None:
+                    raise ValueError(
+                        "knowledge.opt_in_categories is null; write a list, "
+                        "or [] to turn opt-in categories off"
+                    )
+                flat_config["knowledge_opt_in_categories"] = raw_opt_in
 
         # Who may approve a deploy from the dashboard. An explicit empty
         # list is meaningful (nobody), so this reads the key rather than
@@ -1062,6 +1206,17 @@ class Settings(BaseSettings):
             if "approver_logins" in deploy:
                 flat_config["deploy_approver_logins"] = list(
                     deploy.get("approver_logins") or []
+                )
+
+        # Discretion precedents (B-2): the active limit, only when present.
+        if (precedents := yaml_config.get("precedents")) is not None:
+            if "max_active" in precedents:
+                flat_config["precedents_max_active"] = int(precedents.get("max_active"))
+            # B-4: read the key rather than truth-testing it; an explicit
+            # empty list (nobody) is meaningful, as for deploy.approver_logins.
+            if "approver_logins" in precedents:
+                flat_config["precedents_approver_logins"] = list(
+                    precedents.get("approver_logins") or []
                 )
 
         # Stall-ledger stale notice. Each key only when present, so an env

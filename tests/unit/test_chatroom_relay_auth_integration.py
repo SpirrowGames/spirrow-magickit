@@ -385,3 +385,52 @@ async def test_mcp_writes_forward_token_principal(
         ("post_message", expected),
         ("close_thread", expected),
     ]
+
+
+@pytest.mark.parametrize(
+    "upstream,expected", [("g-human", f"google:{HUMAN_EMAIL}"), ("g-relay-unverified", None)]
+)
+async def test_codepyxis_public_writes_carry_the_token_principal(
+    authed_mcp: Any, monkeypatch: pytest.MonkeyPatch, upstream: str, expected: Any
+) -> None:
+    """spirrow-codepyxis T-codepyxis-v1 stage 3 (magickit PR #189 gate round 1
+    Obj-3): a CodePyxis write over the authenticated instance sends the
+    principal derived from the request's real token, through the real
+    ``current_principal()``. An unverified email yields no principal, and the
+    write is refused before anything reaches CodePyxis.
+
+    Only CodePyxis (its socket) and the identity registry are faked.
+    """
+    from magickit.mcp.tools import chatroom as ch
+    from magickit.mcp.tools import codepyxis as cp
+
+    sent: list[httpx.Request] = []
+
+    def codepyxis(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(201, json={"id": "F-9", "state": "draft"})
+
+    async def registered(name: str) -> Any:
+        return ch._IdentityLookup(unavailable_reason=None, found=True, allowed_roles=("proposer",))
+
+    monkeypatch.setattr(cp, "_transport", httpx.MockTransport(codepyxis))
+    monkeypatch.setattr(ch, "_lookup_identity", registered)
+    args = {
+        "identity": "Bohr",
+        "role": "proposer",
+        "embodiment": "web_ai_chat",
+        "question": "q",
+        "conclusion": "c",
+        "sources": ["ue"],
+    }
+    async with _serving(authed_mcp) as app:
+        token = await _mint(authed_mcp.auth, upstream)
+        async with _client(app, token) as c:
+            out = (await c.call_tool("codepyxis_add_finding", args)).data
+    if expected is None:
+        assert out["error_type"] == "PrincipalUnavailable"
+        assert sent == []
+    else:
+        assert out == {"id": "F-9", "state": "draft"}
+        assert [r.headers[cp.ENTRY_HEADER] for r in sent] == ["public"]
+        assert [r.headers[cp.PRINCIPAL_HEADER] for r in sent] == [expected]

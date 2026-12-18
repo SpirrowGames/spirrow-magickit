@@ -18,6 +18,7 @@ from magickit.mcp.tools import (
     agent_session,
     chatroom,
     chatroom_relay,
+    codepyxis,
     deploy,
     document,
     document_maintenance,
@@ -31,6 +32,7 @@ from magickit.mcp.tools import (
     lifecycle,
     loop_control,
     orchestration,
+    precedents,
     progress,
     project,
     quality,
@@ -42,6 +44,8 @@ from magickit.mcp.tools import (
     specification,
     summon,
     task,
+    tierc_rules,
+    verimend,
 )
 from magickit.utils.logging import configure_logging, get_logger
 
@@ -179,6 +183,17 @@ rather than calling individual services separately.""",
     # A-4: the remediation ledger is written only from the dashboard and the
     # OAuth instance; the loop instance gets neither a write nor a read tool.
     remediation_ledger.register_tools(mcp, settings, allow_write=not auth_disabled())
+    # B-3 / B-5: precedents_active (read) is on both instances;
+    # precedent_propose (candidates only) only where the caller authenticated.
+    # No instance gets a tool that approves or withdraws a precedent (ruling 2).
+    # 6a (T-precedent-hints-on-decision-cards): precedent_search is a read
+    # tool, but only the OAuth instance gets it; the loop instance does not,
+    # and it is not added to mindwire-readonly (ADR-2026-12-06-26).
+    # One evaluation for both flags (round-1 advisory 2), so they cannot diverge.
+    caller_authenticated = not auth_disabled()
+    precedents.register_tools(
+        mcp, settings, allow_write=caller_authenticated, allow_search=caller_authenticated
+    )
 
     # T-knowledge-category-voxel-mesh-inspection (msg-2417): searching is on
     # both instances; adding and deleting only where the caller
@@ -188,13 +203,29 @@ rather than calling individual services separately.""",
     # T-chatroom-relay-authenticated-post M-1 / M-4: the relay tool and the
     # middleware confining the relay credential exist only where the caller
     # had to authenticate, like deploy_approve above.
+    # T-verimend-m4-b-service-health: get_reconciliation_status returns
+    # verimend's /runs/latest body unchanged, so it shares that condition.
+    # Not on the tailnet / loop instance, and not in mindwire-readonly (that
+    # proxy lists tools by name; ADR-2026-12-06-26).
     if not auth_disabled():
         chatroom_relay.register_tools(mcp, settings)
+        verimend.register_tools(mcp, settings)
+
+    # CodePyxis (spirrow-codepyxis T-codepyxis-v1 msg-064 ruling 2): the same
+    # seven tools on both instances. Writes name the entry they came through:
+    # public (OAuth; the verified principal goes with it) or tailnet.
+    codepyxis.register_tools(
+        mcp, settings, entry="tailnet" if auth_disabled() else "public"
+    )
 
     # Host tasks, step 1 (T-host-task-request-with-human-approval): typed,
     # read-only probes. Registered on both instances: nothing here changes
     # the host, and the cost is bounded by hosts.limits.
     host.register_tools(mcp, settings)
+
+    # Tier-C rules (T-tierc-rules-served-by-magickit rev.2): read-only git
+    # plumbing on the spirrow-docs checkout. Both instances, like host.
+    tierc_rules.register_tools(mcp, settings)
 
     # ADR-2026-10-09-23 unit 4 (Magickit side). INV-0: registers nothing
     # unless settings.executor_pool_enabled is true.

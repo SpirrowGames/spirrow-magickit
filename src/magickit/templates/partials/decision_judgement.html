@@ -101,6 +101,25 @@
    form ブロックだけを差し替える (材料表示は残す).
 #}
 {% if thread_write_state == "open" %}
+{# 判例のヒントの「前例どおり送る」(T-precedent-hints-on-decision-cards 設計 v4 C).
+   提案の計画そのものを送る別の form. ボタンは下の判断 form の中にあり,
+   ``form=`` 属性でこの form を送る (form は入れ子にできない).
+   ``_adopted_proposal`` を入れるのは, この form と「提案を下書きに使う」(サーバ描画) だけ. #}
+{% set ph_ = precedent_hints %}
+{% if ph_ and ph_.buttons %}
+<form method="post" id="precedent-send-form"
+      action="/ui/projects/{{ project }}/threads/{{ thread_id }}/messages"
+      accept-charset="UTF-8" hidden>
+  <input type="hidden" name="_decision_form" value="1">
+  <input type="hidden" name="type" value="decide">
+  <input type="hidden" name="author" value="human">
+  <input type="hidden" name="_return_to" value="{{ return_to }}">
+  <input type="hidden" name="content" value="{{ ph_.proposal.option_id }}">
+  <input type="hidden" name="_freeform" value="{{ ph_.proposal.body }}">
+  <input type="hidden" name="next_participant" value="{{ ph_.proposal.target }}">
+  <input type="hidden" name="_adopted_proposal" value="{{ ph_.proposal.adopted_value }}">
+</form>
+{% endif %}
 <form method="post"
       action="/ui/projects/{{ project }}/threads/{{ thread_id }}/messages"
       class="decision-form"
@@ -123,6 +142,10 @@
      受け付ける値は chatroom_writes._safe_return_to が決める. 右ペインでは
      inbox.js が送信の直前に今のタブ・絞り込みへ書き換える. #}
   <input type="hidden" name="_return_to" value="{{ return_to }}">
+  {# 「提案を下書きに使う」(GET ?adopt=) で描いたときだけ, サーバが値を入れて有効にする.
+     disabled の間は送られない (= 通常の手動の送信). #}
+  <input type="hidden" name="_adopted_proposal" value="{{ adopted_value or '' }}"
+         {% if not adopted_value %}disabled{% endif %} data-adopted-proposal>
 
   {# J-fresh の choice_options + I-12 sentinel radio.
      全て `name="content"` の radio group で, 単一 submit で送る.
@@ -205,6 +228,9 @@
        to the choices / default target. #}
     {% if material.jev %}
       <div class="decision-jev">Jev: should_ask_human={{ material.jev.should_ask_human }}（未検証、AUC 未確立）— {{ material.jev.rule }}</div>
+    {% endif %}
+    {% if ph_ and (ph_.proposal or ph_.decision.reference or ph_.blocked) %}
+      {% include "partials/decision_precedent_hints.html" %}
     {% endif %}
     {% if material.recommendation or material.recommendation_reason %}
       {# Every meaningful line is written as ONE physical line so no

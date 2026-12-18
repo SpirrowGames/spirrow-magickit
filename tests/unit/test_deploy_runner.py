@@ -18,6 +18,9 @@ holding are:
 
 from __future__ import annotations
 
+import dataclasses
+import os
+import subprocess
 import sys
 from contextlib import contextmanager
 from pathlib import Path
@@ -452,6 +455,150 @@ def test_a_failed_restart_is_a_failure_even_if_health_passes(store, wiring, monk
 
     assert result.ok is False
     assert "restart failed" in result.error
+
+
+# ── a target with more than one unit (conclair + its principal) ──
+
+_REAL_RESTART = runner._restart
+_MAIN_UNIT = "spirrow-conclair.service"
+_PRINCIPAL_UNIT = "spirrow-conclair-principal.service"
+
+
+@pytest.fixture
+def two_unit_target(monkeypatch, target, wiring) -> DeployTarget:
+    two = dataclasses.replace(target, services=(_MAIN_UNIT, _PRINCIPAL_UNIT))
+    monkeypatch.setattr(runner, "resolve_target", lambda name: two)
+    return two
+
+
+@pytest.mark.parametrize(
+    ("failing", "attempted"),
+    [
+        # The main unit migrates in ExecStartPre: when it fails, `_restart`
+        # stops there and the principal is never started against a
+        # pre-migration schema.
+        pytest.param(_MAIN_UNIT, [_MAIN_UNIT], id="main-fails-principal-not-attempted"),
+        pytest.param(_PRINCIPAL_UNIT, [_MAIN_UNIT, _PRINCIPAL_UNIT], id="principal-fails"),
+    ],
+)
+def test_a_failed_restart_stops_at_that_unit_and_fails_the_deploy(
+    store, two_unit_target, monkeypatch, failing, attempted
+):
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        assert cmd[:4] == ["sudo", "-n", "systemctl", "restart"], cmd
+        calls.append(cmd)
+        rc = 1 if cmd[4] == failing else 0
+        return subprocess.CompletedProcess(cmd, rc, stdout="", stderr="unit failed")
+
+    monkeypatch.setattr(runner, "_restart", _REAL_RESTART)
+    monkeypatch.setattr(runner.subprocess, "run", fake_run)
+    request = _approved(store)
+
+    result = runner.run(request.request_id, store=store)
+
+    # Restarted in registry order (the main unit, which migrates, first),
+    # one unit per invocation, and nothing after the first failure is
+    # attempted. The whole argument tail is compared so a single command
+    # naming several units cannot pass.
+    assert [c[4:] for c in calls] == [[unit] for unit in attempted]
+    assert result.ok is False
+    assert result.status == records.STATUS_FAILED
+    assert result.services == [_MAIN_UNIT, _PRINCIPAL_UNIT]
+    restart = next(s for s in result.steps if s["name"] == "restart")
+    assert restart["ok"] is False
+    assert failing in restart["detail"]
+    assert "restart failed" in result.error
+
+
+def _inactive_units_part(detail: str) -> set[str]:
+    marker = "; inactive units: "
+    assert marker in detail, detail
+    return {u.strip() for u in detail.split(marker, 1)[1].split(",")}
+
+
+@pytest.mark.parametrize(
+    "down",
+    [
+        pytest.param({_PRINCIPAL_UNIT}, id="principal-only"),
+        pytest.param({_MAIN_UNIT}, id="main-only"),
+        pytest.param({_MAIN_UNIT, _PRINCIPAL_UNIT}, id="both"),
+    ],
+)
+def test_every_inactive_unit_is_named_and_every_unit_is_asked(
+    store, two_unit_target, wiring, monkeypatch, down
+):
+    # Restart succeeds and the main unit's HTTP health answers 200 (the
+    # `wiring` defaults); only the units in `down` are not active.
+    asked: list[str] = []
+
+    def is_active(unit):
+        asked.append(unit)
+        return unit not in down
+
+    monkeypatch.setattr(runner, "_is_active", is_active)
+    request = _approved(store)
+
+    result = runner.run(request.request_id, store=store)
+
+    # No short-circuit, and no repeat: each registered unit is asked
+    # exactly once, in registry order, even when the first is down.
+    assert asked == list(two_unit_target.services)
+    assert result.service_state == SERVICE_DOWN
+    assert result.health_ok is True
+    assert result.ok is False
+    assert result.status == records.STATUS_FAILED
+    verify = next(s for s in result.steps if s["name"] == "verify")
+    assert verify["ok"] is False
+    # Exactly the inactive units are named -- in the result and in what
+    # the diagnosis agent is told.
+    assert _inactive_units_part(result.health_detail) == down
+    wiring._diagnose.assert_called_once()
+    observed = wiring._diagnose.call_args.kwargs["observed"]
+    assert _inactive_units_part(observed.split("; tree is on")[0]) == down
+    assert "not every unit" in result.error
+
+
+@pytest.mark.parametrize(
+    "health_url",
+    [
+        pytest.param("http://127.0.0.1:8113/health", id="health-ok"),
+        pytest.param(None, id="no-health-endpoint"),
+    ],
+)
+def test_a_single_unit_target_that_is_not_active_fails_skips_post_hook_and_is_diagnosed(
+    store, wiring, monkeypatch, target, health_url
+):
+    lexora_like = dataclasses.replace(
+        target,
+        name="spirrow-lexora",
+        services=("spirrow-lexora.service",),
+        health_url=health_url,
+        post_restart_script=Path("scripts/post_restart.sh"),
+    )
+    monkeypatch.setattr(runner, "resolve_target", lambda name: lexora_like)
+    run_hook = MagicMock(return_value=(True, "reopened"))
+    monkeypatch.setattr(runner, "_run_hook", run_hook)
+    monkeypatch.setattr(runner, "_is_active", lambda unit: False)
+    request = _approved(store)
+
+    result = runner.run(request.request_id, store=store)
+
+    assert result.ok is False
+    assert result.status == records.STATUS_FAILED
+    assert result.service_state == SERVICE_DOWN
+    assert result.health_ok is (True if health_url else None)
+    # The post-restart hook (codex reopen for lexora) presumes success.
+    run_hook.assert_not_called()
+    assert not any(s["name"] == "post-restart" for s in result.steps)
+    wiring._diagnose.assert_called_once()
+    assert "spirrow-lexora.service" in wiring._diagnose.call_args.kwargs["observed"]
+    # The message states the observation only: nothing about HTTP health
+    # succeeding (with no endpoint it never ran) and no unit names.
+    assert "not every unit" in result.error
+    assert "health" not in result.error.replace("health_detail", "")
+    assert "spirrow-lexora.service" not in result.error
 
 
 def test_a_tree_that_moved_under_the_deploy_is_caught_on_read_back(store, wiring, monkeypatch):
@@ -916,3 +1063,343 @@ def test_lexora_declares_its_codex_recovery_hooks():
     lexora = resolve_target("spirrow-lexora")
     assert lexora.pre_restart_script == Path("scripts/pre_restart.sh")
     assert lexora.post_restart_script == Path("scripts/post_restart.sh")
+
+
+# ── the target's own exclusive lock ──────────────────────────────
+#
+# Lock state is judged from another process (tests/unit/_flock_probe.py);
+# none of these opens a FIFO, so a regression in hold()'s O_NONBLOCK
+# cannot hang the suite here -- that case lives in a child process in
+# test_deploy_exclusive.py.
+
+
+@pytest.fixture
+def locked_target(monkeypatch, target, tmp_path) -> DeployTarget:
+    lock = tmp_path / "svc-state" / "svc.lock"
+    lock.parent.mkdir()
+    lock.write_text("")
+    locked = dataclasses.replace(target, exclusive_lock=lock)
+    monkeypatch.setattr(runner, "resolve_target", lambda name: locked)
+    return locked
+
+
+def _probe_into(seen: list[str], lock: Path, result=None):
+    from ._flock_probe import probe
+
+    def _stub(*args, **kwargs):
+        seen.append(probe(lock))
+        return result
+
+    return _stub
+
+
+def test_a_target_without_an_exclusive_lock_records_no_such_step(store, wiring):
+    result = runner.run(_approved(store).request_id, store=store)
+
+    assert result.ok is True
+    assert "exclusive-lock" not in [s["name"] for s in result.steps]
+
+
+@requires_real_flock
+def test_a_lock_held_by_the_service_refuses_the_deploy_before_the_pin(
+    store, wiring, locked_target
+):
+    import time
+
+    from ._flock_probe import HOLDER_LIFETIME_S, Holder
+
+    # Bounded by the holder's lifetime: a runner that waited for the lock
+    # would get it once the holder gave up, deploy, and fail the asserts.
+    with Holder(locked_target.exclusive_lock):
+        started = time.monotonic()
+        result = runner.run(_approved(store).request_id, store=store)
+        assert time.monotonic() - started < HOLDER_LIFETIME_S / 2
+
+    assert result.ok is False
+    assert "Nothing was changed" in result.error
+    step = [s for s in result.steps if s["name"] == "exclusive-lock"][0]
+    assert step["ok"] is False
+    wiring.pin_mod.pin.assert_not_called()
+    wiring._restart.assert_not_called()
+    assert store.load(result.request_id).status == STATUS_FAILED
+
+
+def test_a_refused_exclusive_lock_stops_before_the_pin(store, wiring, locked_target, monkeypatch):
+    """The wiring alone, with the refusal injected: runs on any host."""
+
+    @contextmanager
+    def refused(path):
+        raise runner.exclusive.ExclusiveLockError(f"{path} is not a regular file")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(runner.exclusive, "hold", refused)
+    result = runner.run(_approved(store).request_id, store=store)
+
+    assert result.ok is False
+    assert "Nothing was changed" in result.error
+    wiring.pin_mod.pin.assert_not_called()
+
+
+@requires_real_flock
+def test_the_lock_is_held_through_a_clean_deploy_and_released_after(
+    store, wiring, locked_target, monkeypatch
+):
+    seen: list[str] = []
+    monkeypatch.setattr(
+        runner, "_restart", _probe_into(seen, locked_target.exclusive_lock, (True, "ok"))
+    )
+    from ._flock_probe import probe
+
+    result = runner.run(_approved(store).request_id, store=store)
+
+    assert result.ok is True
+    assert seen == ["busy"]
+    names = [s["name"] for s in result.steps]
+    assert names.index("exclusive-lock") < names.index("pin")
+    assert probe(locked_target.exclusive_lock) == "free"
+
+
+@requires_real_flock
+def test_the_lock_is_held_through_a_failed_restart_and_its_diagnosis(
+    store, wiring, locked_target, monkeypatch
+):
+    lock = locked_target.exclusive_lock
+    at_restart: list[str] = []
+    at_diagnosis: list[str] = []
+    monkeypatch.setattr(runner, "_restart", _probe_into(at_restart, lock, (False, "unit failed")))
+    monkeypatch.setattr(runner, "_is_active", lambda unit: False)
+    monkeypatch.setattr(runner, "_diagnose", _probe_into(at_diagnosis, lock, "diagnosis"))
+    from ._flock_probe import probe
+
+    result = runner.run(_approved(store).request_id, store=store)
+
+    assert result.ok is False
+    assert at_restart == ["busy"]
+    assert at_diagnosis == ["busy"]
+    assert probe(lock) == "free"
+
+
+@requires_real_flock
+def test_the_lock_is_held_through_a_failed_verify_and_its_diagnosis(
+    store, wiring, locked_target, monkeypatch
+):
+    lock = locked_target.exclusive_lock
+    seen: list[str] = []
+    monkeypatch.setattr(runner, "_poll_health", lambda url, grace_s: (False, "503"))
+    monkeypatch.setattr(runner, "_diagnose", _probe_into(seen, lock, "diagnosis"))
+    from ._flock_probe import probe
+
+    result = runner.run(_approved(store).request_id, store=store)
+
+    assert result.ok is False
+    assert seen == ["busy"]
+    assert probe(lock) == "free"
+
+
+@requires_real_flock
+def test_the_lock_is_held_while_a_crash_after_the_switch_is_recorded(
+    store, wiring, locked_target, monkeypatch
+):
+    lock = locked_target.exclusive_lock
+    seen: list[str] = []
+    monkeypatch.setattr(runner, "_restart", MagicMock(side_effect=RuntimeError("odd")))
+    real_fail = runner._fail
+    from ._flock_probe import probe
+
+    def watching_fail(*args, **kwargs):
+        if "failed unexpectedly" in kwargs.get("error", ""):
+            seen.append(probe(lock))
+        return real_fail(*args, **kwargs)
+
+    monkeypatch.setattr(runner, "_fail", watching_fail)
+
+    result = runner.run(_approved(store).request_id, store=store)
+
+    assert "failed unexpectedly" in result.error
+    assert seen == ["busy"]
+    assert probe(lock) == "free"
+
+
+@requires_real_flock
+def test_an_oserror_while_held_is_a_crash_not_a_lock_refusal(
+    store, wiring, locked_target, monkeypatch
+):
+    from ._flock_probe import probe
+
+    monkeypatch.setattr(runner, "_restart", MagicMock(side_effect=OSError("disk full")))
+
+    result = runner.run(_approved(store).request_id, store=store)
+
+    assert "failed unexpectedly" in result.error
+    assert "Nothing was changed" not in result.error
+    assert [s["ok"] for s in result.steps if s["name"] == "exclusive-lock"] == [True]
+    assert store.load(result.request_id).status == STATUS_FAILED
+    assert probe(locked_target.exclusive_lock) == "free"
+
+
+@requires_real_flock
+def test_an_oserror_inside_the_crash_record_is_recorded_while_held(
+    store, wiring, locked_target, monkeypatch
+):
+    """The first attempt to record the crash fails; the retry happens --
+    and succeeds -- with the lock still held, never after letting go."""
+    from ._flock_probe import probe
+
+    lock = locked_target.exclusive_lock
+    monkeypatch.setattr(runner, "_restart", MagicMock(side_effect=RuntimeError("odd")))
+    real_fail = runner._fail
+    seen: list[str] = []
+
+    def failing_once(*args, **kwargs):
+        if "failed unexpectedly" in kwargs.get("error", ""):
+            seen.append(probe(lock))
+            if len(seen) == 1:
+                raise OSError("disk full while recording")
+        return real_fail(*args, **kwargs)
+
+    monkeypatch.setattr(runner, "_fail", failing_once)
+    logged: list[tuple[str, object]] = []
+
+    class _RecordingLogger:
+        def exception(self, event, **kw):
+            logged.append((event, kw.get("exc_info")))
+
+        def __getattr__(self, name):
+            return lambda *a, **k: None
+
+    monkeypatch.setattr(runner, "logger", _RecordingLogger())
+
+    result = runner.run(_approved(store).request_id, store=store)
+
+    assert seen == ["busy", "busy"]
+    # Each log event names its own exception: both "crashed" events carry
+    # the deploy's RuntimeError, the recording event carries the OSError.
+    assert [e for e, _ in logged] == [
+        "Deploy runner crashed",
+        "Recording the deploy crash failed; retrying while the locks are held",
+        "Deploy runner crashed",
+    ]
+    crashes = [x for e, x in logged if e == "Deploy runner crashed"]
+    assert all(isinstance(x, RuntimeError) and str(x) == "odd" for x in crashes)
+    assert crashes[0] is crashes[1]
+    recording = logged[1][1]
+    assert isinstance(recording, OSError) and str(recording) == "disk full while recording"
+    assert "failed unexpectedly" in result.error
+    # The retry records the deploy's own crash, not the recording error.
+    assert "RuntimeError: odd" in result.error
+    assert "disk full while recording" not in result.error
+    persisted = store.load(result.request_id).result["error"]
+    assert "RuntimeError: odd" in persisted
+    assert "disk full while recording" not in persisted
+    assert "Nothing was changed" not in result.error
+    assert [s["ok"] for s in result.steps if s["name"] == "exclusive-lock"] == [True]
+    assert store.load(result.request_id).status == STATUS_FAILED
+    assert probe(lock) == "free"
+
+
+@requires_real_flock
+def test_a_crash_that_cannot_be_recorded_is_not_recorded_unlocked(
+    store, wiring, locked_target, monkeypatch
+):
+    """Both held attempts fail: the error escapes rather than a third
+    attempt being made after the lock is released. The request stays
+    `running`, for the next deploy to reap as `interrupted`."""
+    from ._flock_probe import probe
+
+    lock = locked_target.exclusive_lock
+    monkeypatch.setattr(runner, "_restart", MagicMock(side_effect=RuntimeError("odd")))
+    seen: list[str] = []
+
+    def always_failing(*args, **kwargs):
+        seen.append(probe(lock))
+        raise OSError("disk gone")
+
+    monkeypatch.setattr(runner, "_fail", always_failing)
+    request = _approved(store)
+
+    with pytest.raises(OSError, match="disk gone"):
+        runner.run(request.request_id, store=store)
+
+    assert seen == ["busy", "busy"]
+    assert store.load(request.request_id).status == records.STATUS_RUNNING
+    assert probe(lock) == "free"
+
+
+def test_a_failing_lock_release_does_not_overwrite_a_recorded_success(
+    store, wiring, locked_target, monkeypatch
+):
+    """Releasing the lock raises after the result is on record: the
+    recorded success stands, and no crash is recorded over it."""
+
+    @contextmanager
+    def release_fails(path):
+        yield
+        raise OSError("release failed")
+
+    monkeypatch.setattr(runner.exclusive, "hold", release_fails)
+    request = _approved(store)
+
+    result = runner.run(request.request_id, store=store)
+
+    assert result.ok is True
+    assert result.status == STATUS_SUCCEEDED
+    stored = store.load(request.request_id)
+    assert stored.status == STATUS_SUCCEEDED
+    assert "failed unexpectedly" not in (stored.result.get("error") or "")
+    finished = [e for e in store.read_audit() if e["event"] == "finished"]
+    assert len(finished) == 1
+
+
+@requires_real_flock
+def test_a_failing_close_keeps_a_recorded_success(store, wiring, locked_target, monkeypatch):
+    """The real hold(), with close() releasing the descriptor and then
+    reporting an error."""
+    from ._flock_probe import probe
+
+    real_close = os.close
+    lock_id = _inode(locked_target.exclusive_lock)
+    failed: list[int] = []
+
+    def close_then_fail(fd):
+        # Only the descriptor open on the lock file fails; every other
+        # close in the process behaves normally.
+        is_lock = _fd_inode(fd) == lock_id
+        real_close(fd)
+        if is_lock:
+            failed.append(fd)
+            raise OSError(5, "close reported an error")
+
+    monkeypatch.setattr(runner.exclusive.os, "close", close_then_fail)
+    request = _approved(store)
+
+    result = runner.run(request.request_id, store=store)
+    monkeypatch.undo()
+
+    assert len(failed) == 1
+    assert result.ok is True
+    assert store.load(request.request_id).status == STATUS_SUCCEEDED
+    assert probe(locked_target.exclusive_lock) == "free"
+
+
+def _inode(path) -> tuple[int, int]:
+    st = os.stat(path)
+    return (st.st_dev, st.st_ino)
+
+
+def _fd_inode(fd: int) -> tuple[int, int] | None:
+    try:
+        st = os.fstat(fd)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+def test_no_registered_target_declares_an_exclusive_lock_yet():
+    """Registering one asserts an installation invariant (registry
+    docstring); that is a per-target decision, not part of the mechanism."""
+    from magickit.deploy.registry import resolve_target, target_names
+
+    assert DeployTarget(
+        name="x", repo_path=Path("/x"), services=(), health_url=None
+    ).exclusive_lock is None
+    assert all(resolve_target(n).exclusive_lock is None for n in target_names())

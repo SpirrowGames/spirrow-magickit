@@ -147,6 +147,36 @@ Prismind の knowledge をそのまま入れる・探す・消す口。chatroom 
 - `knowledge_add` / `knowledge_delete` は検証済みの OAuth 主体 (`sub`) が無ければ拒否する
 - `knowledge_search` は返ってきた行の category を magickit 側でも照合し直し、違うものは落として
   `dropped_other_category` に数える (prismind#44 より前の Prismind は project を伴うと category を無視する)
+- **opt-in category** (`knowledge.opt_in_categories`、既定: `voxel-mesh-inspection`。`[]` で無効)
+  の行は、その category を明示した検索にだけ返る。category を空にした検索や、knowledge を文脈と
+  して引く口 (下の一覧) からは外れる。chatroom spirrow-magickit
+  `T-knowledge-category-voxel-mesh-inspection-opt-in`。規則は `PrismindAdapter` の 1 か所
+  (`opt_in_plan` / `opt_in_drop`) にある
+  - Prismind の `search_knowledge` が `exclude_categories` を受け付けるなら、件数で切る前に除外を
+    頼む (`opt_in_exclusion: "server"`)。受け付けない Prismind では、返った行から後で落とす
+    (`"post_filter"`。件数が `limit` に満たないことがある)。外すものが無いとき (唯一の opt-in
+    category を明示した / 設定が `[]`) は何も送らない (`"none_needed"`)
+  - 1 行は多くとも 1 回だけ数える。先に category の照合をする: 明示した category と違う行は、
+    opt-in の category でも `dropped_other_category` に数える。`dropped_opt_in` は照合を通った後に
+    opt-in だから落とした行の数 (category が空の検索でだけ起きる)。どちらも返ってきた行のうちの数で、
+    全件での数ではない
+  - `exclude_categories` を送った呼び出しを Prismind がその引数を理由に断ったら (同じ URL で
+    古い版に戻された場合)、受け付けるかどうかの記憶を捨てて、除外なしで 1 回だけ呼び直す (`"post_filter"`)。
+    断りは、呼び出しの失敗でも `{"success": false, "error": ...}` の返事でも同じに扱う。断りとみなすのは、
+    その引数を名指しした検証エラー (「unexpected keyword argument 'exclude_categories'」など) のときだけで、
+    ほかの失敗 (タイムアウトなど) の文に引数名が出ているだけなら呼び直さず、記憶も捨てない。
+    引数は受け付けたうえで値を断った場合 (「Invalid argument: exclude_categories must ...」など) も
+    断りとはみなさない。
+    受け付けるかどうかの答えは、どちらも 300 秒で聞き直す
+  - 外れる口: `knowledge_search` (category 空)、`research_and_summarize`、`generate_with_context`、
+    `resume` / `begin_task`、`start_task` と `get_task(include_related_knowledge)` の関連
+    knowledge、`intelligent_route` / `orchestrate_workflow` の knowledge 検索、
+    `PrismindAdapter.search` / `get_context`
+  - 外さない口 (全件を数える・写す処理。adapter の `include_opt_in=True`。MCP の引数には無い):
+    `get_project_status` の件数、`clone_project`、`delete_project` が消す前に書き出す
+    `_export_project_impl`、`smart_delete_document`、
+    `detect_orphan_knowledge`
+  - `precedent_search` という口は magickit に無い (escalation label の先例は SQLite で、knowledge を通らない)
 - `KnowledgeUnavailable` は「探せなかった」で、「0 件」ではない
 
 ```python
@@ -1338,14 +1368,96 @@ github(operation="list_issues", arguments={"owner": "SpirrowGames", "repo": "spi
 
 | ツール | 用途 |
 |--------|------|
-| `service_health` | Cognilens / Prismind / Lexora / Conclair / github-mcp の稼働状況を一括チェック |
+| `service_health` | Cognilens / Prismind / Lexora / Conclair / github-mcp / verimend / CodePyxis の稼働状況を一括チェック |
 
 ```python
 service_health()
 # -> {"status": "healthy", "services": {
 #      "cognilens": {...}, "prismind": {...}, "lexora": {...}, "conclair": {...},
-#      "github_mcp": {"status": "healthy", "operation_count": 35, ...}}}
+#      "github_mcp": {"status": "healthy", "operation_count": 35, ...},
+#      "verimend": {"status": "healthy", "response_time_ms": 3.1, "url": "..."},
+#      "codepyxis": {"status": "healthy", "response_time_ms": 4.0, "socket": "/run/codepyxis/codepyxis.sock"}}}
 # github_mcp は GITHUB_MCP_PAT 未設定時 status="disabled"（表示はするが健全性比率からは除外）
+# verimend は board.verimend_url の GET /health。200 → healthy、それ以外 → unhealthy、
+# 例外 → error。比率に数える。board.verimend_url が空なら status="disabled"（比率の外）
+# verimend の url は userinfo・query・fragment を落として返す（認証の無い instance にも出るため）。
+# 実際に読む URL は設定値の path の後ろに /health（/runs/latest）を足したもの。設定値の query は残し、fragment は送らない。
+# scheme が http / https でない、または host が空の設定値は url="<unparseable>" にする。
+# error の形は status で分かれる:
+#   status="unhealthy" → error="HTTP <status_code>"（例: "HTTP 503"）
+#   status="error"     → error は固定の分類名（timeout / connect_error / http_error / unexpected_error）
+# どちらの場合も例外の文字列は応答に入れず log にだけ出す
+# codepyxis は codepyxis.socket (Unix socket) の GET /health。200 かつ本文の status が "ok" のときだけ
+# healthy (CodePyxis は store が使えないと "degraded" を返す)、それ以外 → unhealthy、例外 → error
+# (固定の分類名)。比率に数える。codepyxis.socket が空なら status="disabled"（比率の外）
+```
+
+### CodePyxis (`codepyxis.py`)
+
+根拠付きのコード知見ストア CodePyxis (spirrow-codepyxis) を読む・書く口。
+chatroom spirrow-codepyxis `T-codepyxis-v1` の段階 3（裁定 msg-064・msg-065、Takahito 承認済み 2026-12-18）。
+CodePyxis 側の規則は spirrow-codepyxis の `docs/design.md` 7・13・14 章。
+
+| ツール | 面 | 用途 |
+|--------|----|------|
+| `codepyxis_search` | 両方 | 知見をキーワードで探す（段階 4 まで埋め込みなし）。結果に引用は入らない |
+| `codepyxis_get_finding` | 両方 | 知見 1 件と根拠・検証・疑義。`public_safe` で引用を省く |
+| `codepyxis_list_sources` | 両方 | source と snapshot（根拠に使える版）の一覧 |
+| `codepyxis_list_review_queue` | 両方 | 未検証・古い可能性あり・疑義ありの一覧 |
+| `codepyxis_add_finding` | 両方 | 根拠付きの知見を保存する。根拠が無い・検査に通らないものは下書き |
+| `codepyxis_verify_finding` | 両方 | 他の identity の知見を検証済み・反証にする（反証は根拠が必須） |
+| `codepyxis_flag_finding` | 両方 | 疑義の申し立てと解決 |
+
+- **CodePyxis への道は Unix socket 1 本** (`codepyxis.socket`、本番は `/run/codepyxis/codepyxis.sock`)。
+  CodePyxis は接続相手の uid (`SO_PEERCRED`) を確かめ、Magickit の実行ユーザー (sgadmin) を中継として許す。
+  空なら全ツールが、引数や登録簿を見る前に `CodePyxisNotConfigured` を返す
+- **書き込みは入口を名乗る**。認証のある面は `X-CodePyxis-Entry: public` と、アクセストークンから取った
+  検証済みの主体 (`google:<email>`) を `X-CodePyxis-Principal` で送る。主体が取れなければ
+  `PrincipalUnavailable` で送らない。無認証の面は `tailnet` だけを送る。CodePyxis は両方を追記だけの
+  監査に残す。これは「Magickit がそう言った」以上の保証ではない (sgadmin のどのプロセスでも socket に届く)
+- **書き込みは identity / role / embodiment が必須**。identity は自己申告 (chatroom と同じ)。role は
+  chatroom の段 1 (`_check_role_allowed`) で identity の `allowed_roles` と照合する。**登録簿に無い
+  identity は拒否** (`IdentityNotRegistered`) — chatroom の投稿は role を落として通すが、CodePyxis は
+  role を記録するので検証していない role を送らない。identity `human` (ADR-11 の key で比べる) は
+  `HumanWritesAreCliOnly`: 人の書き込みはサーバ上の CodePyxis CLI だけ
+- 知見の id は `F-` に、先頭が 0 でない 19 桁までの正の 10 進数を続けたものだけを受け付ける
+  (`F-12` など。`F-0` / `F-01` / `12` は `InvalidFindingId`)。呼び出し側の値で request の path を
+  変えられないようにするため
+- **本文は加工しない**。成功は CodePyxis の本文そのまま。CodePyxis の拒否は
+  `{"error_type": "CodePyxisRefused", "status": n, "body": ...}`。`body` は JSON として読めた値そのまま
+  (object でも list でも文字列でも)。JSON として読めない本文 (HTML、生のスタックトレースなど) は `null` にする。
+  これは JSON かどうかの規則であって、中身の選別ではない (JSON の値の中の文字列はそのまま渡る)。届かなければ
+  `{"error_type": "CodePyxisUnavailable", "error": "timeout" | "connect_error" | "http_error" | "unexpected_error"}`
+  (例外の文字列は log だけ)。成功なのに JSON の object でなければ `CodePyxisMalformed`
+- 状態は draft / unverified / verified / refuted / superseded。「古い可能性あり」「疑義あり」は状態ではなく
+  各知見の `flags` (`stale` / `disputed`)
+
+```python
+codepyxis_search(q="UpdateAsset", source=["ue"], verified_only=True)
+codepyxis_get_finding(finding_id="F-1")
+codepyxis_add_finding(identity="Bohr", role="proposer", embodiment="web_ai_chat",
+    question="BehaviorTree の正本はどちら？", conclusion="エディタのグラフ側。…",
+    evidence=[{"source": "ue", "commit": "5.7.3", "path": "Engine/Source/.../BehaviorTree.h",
+               "line_start": 15, "line_end": 27, "symbol": "UBehaviorTree", "quote": "<読んだ行>"}])
+codepyxis_verify_finding(finding_id="F-2", identity="Fermi", role="reviewer",
+    embodiment="terminal_coding_agent", verdict="verified", note="BehaviorTreeGraph.cpp を読んで確認")
+```
+
+### verimend の照合状況 (`verimend.py`)
+
+**認証が要る instance にだけある**（tailnet / loop instance と mindwire-readonly には無い）。
+
+| ツール | 用途 |
+|--------|------|
+| `get_reconciliation_status` | verimend の最新 run（`GET {board.verimend_url}/runs/latest`）を読むだけ |
+
+```python
+get_reconciliation_status()
+# 成功:   {"url": "...", "run": {...verimend の本文をそのまま...}}
+# 失敗:   {"error": "not_configured"}                       # board.verimend_url が空
+#         {"error": "malformed", "url": ...}                # 200 だが標準の JSON の object ではない（NaN / Infinity、1e400 のように有限の float にならない数も含む）
+#         {"error": "http_status", "status_code": n, "url": ...}  # 404 も含む。404 を「run 0 件」とは読まない
+#         {"error": "unreachable", "url": ...}              # 接続できない・timeout
 ```
 
 ### ホストの調査 (`host.py`)

@@ -32,7 +32,8 @@ from magickit.mcp.github_dispatch import (
     _execute_operation,
     human_merge_bases,
 )
-from magickit.web import board, prs
+from magickit.core import develop_pr_classify as dpc
+from magickit.web import board, develop_prs, prs
 from tests.unit.test_board import (
     NOW,
     _adapter,
@@ -109,12 +110,14 @@ def _pr(repo: str, number: int, *, hours_ago: float, draft: bool = False) -> prs
 
 
 def _overview(rows: list[prs.PrRow], loop_merge: set | None = None) -> prs.Overview:
+    merge_keys = {r.key for r in rows} if loop_merge is None else loop_merge
     return prs.Overview(
         checked_at=NOW,
         rows=rows,
         approved=set(),
         notices=[],
-        loop_merge={r.key for r in rows} if loop_merge is None else loop_merge,
+        develop={k: develop_prs.DevelopRead(k, "develop", dpc.Classification(dpc.KIND_MERGE))
+                 for k in merge_keys},
     )
 
 
