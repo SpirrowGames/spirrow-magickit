@@ -6,7 +6,8 @@ Obj-3-3, msg-12347 Obj-5-2 / Obj-5-5 / Obj-5-8, msg-12514 Obj-7-1.
 
 **What it reads**: regular ``rollout-*.jsonl`` files under the Codex sessions
 directory modified within 8 days -- not ``auth.json``, not the usage endpoint.
-Symlinks are never followed (``tests/unit/test_quota_codex_collector.py::
+Below the configured directory (itself trusted, as an operator setting),
+symlinks are never followed (``tests/unit/test_quota_codex_collector.py::
 test_symlinked_rollout_is_not_followed``). Each run streams every selected
 file in full (no cursor), skips a line not yet ended by ``\\n``, and keeps the
 **latest valid** event per window: one stamped after the run's clock, or whose
@@ -37,7 +38,8 @@ not read everything it selected writes nothing (``::test_unreadable_file_makes_t
 - one run has a time limit. At the limit the worker is told to stop (it checks
   at every directory, between files and between read chunks); the run waits
   at most ``stop_grace`` more for it and then ends as ``timeout`` either way,
-  even if the worker then raises (its error type is kept). Pinned by
+  even if the worker then raises (the error type is kept only when the error
+  arrives within the grace). Pinned by
   ``::test_run_past_the_time_limit_ends_as_timeout`` and
   ``::test_worker_error_after_the_limit_is_still_a_timeout``;
 - every failure (unreadable file, corrupt lines, DB write failure, timeout)
@@ -128,18 +130,17 @@ MAX_LINE_BYTES = 4 << 20
 #: cancelled run does not wait: it signals the worker and re-raises at once.)
 STOP_GRACE_SECONDS = 5.0
 
-#: Errnos meaning "held by another"; any other lock error (ENOLCK, ...) is
-#: raised. Pinned by ``tests/unit/test_quota_codex_collector.py::
+#: Errnos meaning "held by another", per locking API; any other lock error
+#: (ENOLCK, a policy's EACCES on ``flock``, ...) is raised. ``flock`` reports
+#: contention only as EWOULDBLOCK (EAGAIN on some platforms); EACCES and
+#: EDEADLOCK are contention for ``msvcrt.locking`` only. Pinned by
+#: ``tests/unit/test_quota_codex_collector.py::
 #: test_lock_errors_other_than_contention_are_failures_not_skips``.
-_LOCK_CONTENDED = frozenset(
-    e
-    for e in (
-        getattr(errno, "EWOULDBLOCK", None),
-        errno.EAGAIN,
-        errno.EACCES,
-        getattr(errno, "EDEADLOCK", None),
-    )
-    if e is not None
+_FLOCK_CONTENDED = frozenset(
+    e for e in (getattr(errno, "EWOULDBLOCK", None), errno.EAGAIN) if e is not None
+)
+_MSVCRT_CONTENDED = frozenset(
+    e for e in (errno.EACCES, getattr(errno, "EDEADLOCK", None)) if e is not None
 )
 
 _NOFOLLOW_OPEN = (
@@ -577,6 +578,7 @@ class _ScanLock:
 
     def try_acquire(self) -> bool:
         fd = os.open(self._path, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
+        contended = _FLOCK_CONTENDED if _fcntl is not None else _MSVCRT_CONTENDED
         try:
             if _fcntl is not None:
                 _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)  # type: ignore[attr-defined,unused-ignore]
@@ -584,7 +586,7 @@ class _ScanLock:
                 _msvcrt.locking(fd, _msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined,unused-ignore]
         except OSError as e:
             os.close(fd)
-            if e.errno in _LOCK_CONTENDED:
+            if e.errno in contended:
                 return False
             raise
         self._fd = fd

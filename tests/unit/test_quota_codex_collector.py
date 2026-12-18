@@ -19,6 +19,7 @@ import threading
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -870,18 +871,20 @@ def test_platform_without_nofollow_operations_disables_the_collector(
 
 
 
+@pytest.mark.parametrize("code", ["ENOLCK", "EACCES"])
 async def test_lock_errors_other_than_contention_are_failures_not_skips(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: str
 ) -> None:
-    def _enolck(*_a: Any, **_k: Any) -> None:
-        raise OSError(errno.ENOLCK, "no locks")
+    # flock (the production backend) is faked so this runs on every host; an
+    # EACCES from it is a policy denial, not contention.
+    def _flock(*_a: Any, **_k: Any) -> None:
+        raise OSError(getattr(errno, code), code)
 
-    mod, name = (qc._fcntl, "flock") if qc._fcntl is not None else (qc._msvcrt, "locking")
-    monkeypatch.setattr(mod, name, _enolck)
+    monkeypatch.setattr(qc, "_fcntl", SimpleNamespace(flock=_flock, LOCK_EX=2, LOCK_NB=4))
     collector, _ = _collector(tmp_path, tmp_path, scan=pytest.fail)
     with structlog.testing.capture_logs() as logs, pytest.raises(OSError) as info:
         await collector.run_once()
-    assert info.value.errno == errno.ENOLCK
+    assert info.value.errno == getattr(errno, code)
     assert [(e["event"], e.get("reason")) for e in logs] == [("quota collector lock failed", None)]
     monkeypatch.undo()
     held = qc._ScanLock(tmp_path / "scan.lock")
