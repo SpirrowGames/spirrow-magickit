@@ -12,6 +12,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
+
 from magickit.core.quota_daily_report import build_daily_report, write_due_report
 from magickit.core.quota_samples import QuotaSample, QuotaSampleStore
 
@@ -114,3 +116,33 @@ async def test_write_due_report_once_per_day(tmp_path: Path) -> None:
     assert _slot(report, "codex", "5h")["observed_intervals"] == 5
     assert await write_due_report(store, settings, now=now) is None
     assert (await store.read_report("2026-12-17"))["verdict"] == "insufficient_material"
+
+
+@pytest.mark.parametrize(
+    "targets",
+    [
+        {"codex": "codex-pro-main", "claude": "codex-pro-main"},
+        {"codex": "codex-pro-main", "claude": "someone@example.com"},
+        {"codex": "/home/user/.codex", "claude": "claude-max-main"},
+    ],
+)
+def test_shared_or_bad_targets_are_refused(targets: dict[str, str]) -> None:
+    # Codex-only rows under a shared target would otherwise fill the Claude slots too.
+    rows = _every_15("codex-pro-main", "5h", 80.0) + _every_15("codex-pro-main", "7d", 80.0)
+    with pytest.raises(ValueError) as info:
+        build_daily_report(rows, day=DAY, targets=targets)
+    for value in targets.values():
+        if value != "codex-pro-main" and value != "claude-max-main":
+            assert value not in str(info.value)
+
+
+async def test_write_due_report_with_shared_targets_stores_nothing(tmp_path: Path) -> None:
+    store = QuotaSampleStore(str(tmp_path / "m.db"))
+    settings = SimpleNamespace(
+        quota_observe_codex_quota_target="codex-pro-main",
+        quota_observe_claude_quota_target="codex-pro-main",
+        quota_observe_codex_target_provisional=True,
+    )
+    with pytest.raises(ValueError):
+        await write_due_report(store, settings, now=D0 + timedelta(days=1, hours=1))
+    assert await store.read_report("2026-12-17") is None

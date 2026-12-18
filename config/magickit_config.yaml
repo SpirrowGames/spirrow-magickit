@@ -94,7 +94,7 @@ quota_observe:
   codex_quota_target: "codex-pro-main"   # 確認 6 が済むまで暫定
   codex_target_provisional: true
   claude_quota_target: "claude-max-main"
-  host: "services"                       # 論理名。ホスト名は書かない
+  host: "services"                       # 論理名。許可した名前（services）だけ
   interval_minutes: 15
   run_timeout_seconds: 300               # 緩めない。超えたら 8 日の範囲を親スレッドで見直す
 

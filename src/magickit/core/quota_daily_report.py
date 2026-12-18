@@ -29,7 +29,12 @@ from __future__ import annotations
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 
-from magickit.core.quota_samples import QuotaSampleStore, parse_iso_z
+from magickit.core.quota_samples import (
+    WINDOW_ORDER,
+    QuotaSampleStore,
+    is_quota_target_label,
+    parse_iso_z,
+)
 from magickit.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -38,7 +43,7 @@ INTERVAL = timedelta(minutes=15)
 FRESHNESS = timedelta(minutes=30)
 REFERENCE_LINE_PERCENT = 75.0
 SUFFICIENCY_RATIO = 0.70
-WINDOWS = ("5h", "7d")
+WINDOWS = WINDOW_ORDER  # the one definition, in quota_samples
 
 #: Fixed caveats carried by every report, as codes (msg-12340 Obj-2-2,
 #: msg-12342 Obj-3-1 / Obj-3-3).
@@ -74,7 +79,19 @@ def build_daily_report(
     targets: dict[str, str],
     codex_target_provisional: bool = True,
 ) -> dict[str, Any]:
-    """Aggregate one UTC day. ``targets`` maps system (``codex``/``claude``) to quota_target."""
+    """Aggregate one UTC day. ``targets`` maps system (``codex``/``claude``) to quota_target.
+
+    Raises:
+        ValueError: a target is not an approved logical name, or two systems
+            share one target (one system's rows would count for both). The
+            message never carries the value. Pinned by
+            ``tests/unit/test_quota_daily_report.py::
+            test_shared_or_bad_targets_are_refused``.
+    """
+    if not all(is_quota_target_label(t) for t in targets.values()):
+        raise ValueError("quota target is not an approved logical name")
+    if len(set(targets.values())) != len(targets):
+        raise ValueError("two systems share one quota target")
     start = datetime.combine(day, time(0), UTC)
     ends = [start + INTERVAL * (k + 1) for k in range(96)]
     by_slot: dict[tuple[str, str], list[dict[str, Any]]] = {}
