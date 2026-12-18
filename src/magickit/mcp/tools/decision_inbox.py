@@ -60,9 +60,14 @@ def register_tools(mcp: FastMCP, settings: Settings, *, allow_read: bool) -> Non
     async def decision_inbox_list(type: str = "", project: str = "") -> dict[str, Any]:  # noqa: A002
         """List the cards waiting for Takahito now (judgements and human tasks). Read-only.
 
-        Returns every current card each call; there is no cursor. To find new
-        or changed cards, compare `key` and `head_msg_id` with the previous
-        call. Nothing is marked read and nothing is written.
+        Returns every current card each call; there is no cursor. Comparing
+        `key` and `head_msg_id` with the previous call finds cards that are new
+        and cards whose thread received a new message, and nothing more: the
+        judgement material can be saved again (or appear for the first time)
+        under an unchanged head, which that comparison does not show. Compare
+        the returned fields (material_state, title, note) as well, and call
+        decision_card_get again before acting on material-dependent fields.
+        Nothing is marked read and nothing is written.
 
         Args:
             type: "" (both), "decision" or "human_task".
@@ -93,7 +98,11 @@ def register_tools(mcp: FastMCP, settings: Settings, *, allow_read: bool) -> Non
         """Read one card of the current inbox in detail. Read-only.
 
         Refused with error_type "not_in_inbox" unless the thread is a card in
-        the current inbox. Material-derived fields (choices_display,
+        the current inbox; with "membership_unavailable" when the inbox could
+        not be read completely (the card may or may not be there); with
+        "head_moved" when the thread received a new message after the inbox
+        was read (list again); with "thread_unreadable" when the thread could
+        not be read. Material-derived fields (choices_display,
         next_participant_default / next_participant_choices, next_by_choice,
         unknowns, jev) are returned only when material_state is "fresh".
         choices_display is for display only: it is not a submission format.

@@ -283,31 +283,89 @@ async def test_stored_next_hints_only_for_this_head_and_material(
 # --- read-only --------------------------------------------------------------
 
 
+def _trace_every_connection(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Trace every SQLite connection opened in this process, not only the module's own.
+
+    ``sqlite3.connect`` itself is wrapped, so a connection opened by an existing store
+    (aiosqlite calls ``sqlite3.connect`` too) is traced as well (PR #197 gate Obj-1-11).
+    """
+    traced: list[str] = []
+    real_connect = sqlite3.connect
+
+    def connect(*a: Any, **kw: Any) -> sqlite3.Connection:
+        conn = real_connect(*a, **kw)
+        conn.set_trace_callback(traced.append)
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    return traced
+
+
+@pytest.fixture
+def prismind_registered(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Replace only the Prismind lookup; ``_participant_choices_registered`` runs for real."""
+
+    async def verdict(name: str, deadline: float) -> str:
+        return decisions._LookupVerdict.REGISTERED
+
+    monkeypatch.setattr(decisions, "_lookup_one_with_budget", verdict)
+
+
 @pytest.mark.parametrize("state", ["rows", "no_tables", "no_file"])
 async def test_no_sql_but_select_on_any_path(
-    db: str, registered: None, monkeypatch: pytest.MonkeyPatch, state: str
+    db: str, prismind_registered: None, monkeypatch: pytest.MonkeyPatch, state: str
 ) -> None:
     if state == "rows":
         await _put_material(db, "T-a", "msg-10")
-        await _put_parked(db, [("T-p", "msg-5", "decision")])
-        await _put_hints(db, "msg-10", "x")
+        await _put_parked(db, [("T-p", "msg-5", "decision"), ("T-h", "msg-6", "operator_work")])
+        material = await DecisionMaterialStore(db_path=db).get_material(project=P, thread_id="T-a")
+        await _put_hints(db, "msg-10", decision_next.material_fingerprint(material))
     elif state == "no_tables":
         sqlite3.connect(db).close()
-    traced: list[str] = []
-    monkeypatch.setattr(api, "_ON_CONNECT", lambda c: c.set_trace_callback(traced.append))
+    traced = _trace_every_connection(monkeypatch)
     before = os.path.exists(db) and open(db, "rb").read()
     adapter = FakeAdapter(
-        {"T-a": _thread("T-a", "msg-10"), "T-p": _thread("T-p", "msg-5")},
-        {"T-a": _parked_msg("msg-10"), "T-p": _parked_msg("msg-5")},
+        {
+            "T-a": _thread("T-a", "msg-10"),
+            "T-p": _thread("T-p", "msg-5"),
+            "T-h": _thread("T-h", "msg-6"),
+        },
+        {
+            "T-a": _parked_msg("msg-10"),
+            "T-p": _parked_msg("msg-5"),
+            "T-h": _parked_msg("msg-6", "x\nHUMAN-TASK: y\nTIER-C-CHECK: none\nNEXT: human"),
+        },
     )
     await api.inbox_list(_settings(db), adapter)
-    await api.card_get(_settings(db), adapter, project=P, thread_id="T-a")
+    detail = await api.card_get(_settings(db), adapter, project=P, thread_id="T-a")
     await api.card_get(_settings(db), adapter, project=P, thread_id="T-p")
     assert all(s.lstrip().upper().startswith("SELECT") for s in traced), traced
     if state == "rows":
         assert traced
+        # The fresh-detail path ran for real, including the hint read.
+        assert detail["material_state"] == "fresh"
+        assert detail["next_by_choice"] == {"A": "Heisenberg"}
+        assert [c["name"] for c in detail["next_participant_choices"]]
     assert (os.path.exists(db) and open(db, "rb").read()) == before
     assert "mark_read" not in adapter.calls
+
+
+async def test_sql_trace_catches_ddl_on_an_independent_connection(
+    db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Negative control: the trace sees DDL from a connection this module never opened,
+    including an existing store getter's ``CREATE TABLE IF NOT EXISTS`` on an initialised DB."""
+    await _put_material(db, "T-a", "msg-10")
+    traced = _trace_every_connection(monkeypatch)
+    before = open(db, "rb").read()
+    await DecisionMaterialStore(db_path=db).get_material(project=P, thread_id="T-a")
+    assert open(db, "rb").read() == before  # the bytes do not show it ...
+    assert any(not s.lstrip().upper().startswith("SELECT") for s in traced)  # ... the trace does
+    traced.clear()
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE IF NOT EXISTS decision_materials (x)")
+    conn.close()
+    assert any(s.lstrip().upper().startswith("CREATE") for s in traced)
 
 
 async def test_tools_never_mark_read(db: str, registered: None) -> None:
@@ -459,3 +517,252 @@ def test_tld_snapshot_resolves_through_importlib_resources() -> None:
     text = (resources.files("magickit.redact") / "data" / "tlds.txt").read_text("utf-8")
     assert "com" in text.split()
     assert readonly_redact.redact_result("on svc.example.com now") == "on <HOST_1> now"
+
+
+# --- PR #197 gate round 1 -------------------------------------------------------
+
+
+class MovedAdapter(FakeAdapter):
+    """The thread lists at one head, then ``get_thread`` answers a newer one."""
+
+    def __init__(self, *a: Any, moved: dict[str, tuple[dict, list[dict]]], **kw: Any) -> None:
+        super().__init__(*a, **kw)
+        self.moved = moved
+
+    async def get_thread(self, *, project: str, thread_id: str, **kw: Any) -> dict[str, Any]:
+        if thread_id in self.moved:
+            self.calls.append("get_thread")
+            thread, messages = self.moved[thread_id]
+            return {"thread": thread, "messages": messages}
+        return await super().get_thread(project=project, thread_id=thread_id, **kw)
+
+
+async def test_card_get_refuses_when_the_head_moved_after_collection(
+    db: str, registered: None
+) -> None:
+    """Obj-1-1: collected at msg-10, fresh material for msg-11 by the time detail reads."""
+    await _put_material(db, "T-a", "msg-11", question="NEW-QUESTION")
+    await _put_parked(db, [("T-a", "msg-10", "decision")])
+    adapter = MovedAdapter(
+        {"T-a": _thread("T-a", "msg-10")},
+        {"T-a": _parked_msg("msg-10")},
+        moved={"T-a": (_thread("T-a", "msg-11"), _parked_msg("msg-11"))},
+    )
+    # The list sees msg-10 (stale material), detail sees msg-11 (fresh material).
+    (item,) = (await api.inbox_list(_settings(db), adapter))["items"]
+    assert item["head_msg_id"] == "msg-10"
+    out = await api.card_get(_settings(db), adapter, project=P, thread_id="T-a")
+    assert out["ok"] is False and out["error_type"] == "head_moved"
+    assert "NEW-QUESTION" not in json.dumps(out) and "msg-11" not in json.dumps(out)
+
+
+async def test_list_does_not_attach_a_newer_human_task(db: str) -> None:
+    """Obj-1-2: a task collected at msg-3 never shows msg-4's HUMAN-TASK line."""
+    await _put_parked(db, [("T-h", "msg-3", "operator_work")])
+    newer = [
+        *_parked_msg("msg-3", "old\nHUMAN-TASK: old task\nTIER-C-CHECK: none\nNEXT: human"),
+        {"msg_id": "msg-4", "author": "Bohr", "body": "HUMAN-TASK: NEWER-TASK\nNEXT: human"},
+    ]
+    adapter = MovedAdapter(
+        {"T-h": _thread("T-h", "msg-3")},
+        {"T-h": _parked_msg("msg-3")},
+        moved={"T-h": (_thread("T-h", "msg-4"), newer)},
+    )
+    out = await api.inbox_list(_settings(db), adapter, type_="human_task")
+    (item,) = out["items"]
+    assert item["human_task"] is None
+    assert out["partial"] is True
+    assert api._notice_human_task_unverified(1) in out["notices"]
+    assert "NEWER-TASK" not in json.dumps(out, ensure_ascii=False)
+
+
+class FailingAdapter(FakeAdapter):
+    def __init__(self, *a: Any, how: str, **kw: Any) -> None:
+        super().__init__(*a, **kw)
+        self.how = how
+
+    async def get_thread(self, *, project: str, thread_id: str, **kw: Any) -> dict[str, Any]:
+        self.calls.append("get_thread")
+        if self.how == "raise":
+            raise RuntimeError("boom svc.example.invalid")
+        if self.how == "no_messages":
+            return {"thread": self.threads[thread_id]}
+        return {"error_type": "Unreachable", "error": "down"}
+
+
+@pytest.mark.parametrize("how", ["raise", "error_envelope", "no_messages"])
+async def test_unreadable_human_task_is_partial_not_silent(db: str, how: str) -> None:
+    """Obj-1-3: a failed read is counted and marks the list partial; it never aborts it."""
+    await _put_parked(db, [("T-h", "msg-3", "operator_work"), ("T-d", "msg-4", "decision")])
+    adapter = FailingAdapter(
+        {"T-h": _thread("T-h", "msg-3"), "T-d": _thread("T-d", "msg-4")},
+        {"T-h": _parked_msg("msg-3"), "T-d": _parked_msg("msg-4")},
+        how=how,
+    )
+    out = await api.inbox_list(_settings(db), adapter)
+    assert out["ok"] is True
+    assert sorted(i["thread_id"] for i in out["items"]) == ["T-d", "T-h"]
+    assert out["partial"] is True
+    assert out["notices"] == [api._notice_human_task_unverified(1)]
+    assert "svc.example.invalid" not in json.dumps(out)
+
+
+async def test_human_task_reads_run_concurrently(db: str) -> None:
+    """Obj-1-15: the per-card reads overlap (bounded), instead of one round trip each."""
+    import asyncio
+
+    tids = [f"T-h{i}" for i in range(6)]
+    await _put_parked(db, [(t, "msg-1", "operator_work") for t in tids])
+    adapter = FakeAdapter(
+        {t: _thread(t, "msg-1") for t in tids}, {t: _parked_msg("msg-1") for t in tids}
+    )
+    active = 0
+    peak = 0
+    real = adapter.get_thread
+
+    async def slow(**kw: Any) -> dict[str, Any]:
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0.01)
+        active -= 1
+        return await real(**kw)
+
+    adapter.get_thread = slow  # type: ignore[method-assign]
+    out = await api.inbox_list(_settings(db), adapter, type_="human_task")
+    assert len(out["items"]) == 6 and out["partial"] is False
+    assert 1 < peak <= api._HUMAN_TASK_READS
+
+
+async def test_unreadable_hint_store_keeps_the_card(db: str, registered: None) -> None:
+    """Obj-1-4: a malformed hints table does not abort an otherwise readable detail."""
+    await _put_material(db, "T-a", "msg-10")
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE decision_next_hints (project TEXT, head_msg_id TEXT)")
+    conn.commit()
+    conn.close()
+    adapter = FakeAdapter({"T-a": _thread("T-a", "msg-10")}, {"T-a": _parked_msg("msg-10")})
+    out = await api.card_get(_settings(db), adapter, project=P, thread_id="T-a")
+    assert out["ok"] is True and out["material_state"] == "fresh"
+    assert out["choices_display"] and out["next_by_choice"] == {}
+    assert "next_participant_default" in out
+    assert out["partial"] is True
+    assert any(n.startswith(api.NOTICE_HINTS + ":") for n in out["notices"])
+
+
+async def test_incomplete_inbox_does_not_claim_non_membership(
+    db: str, registered: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Obj-1-5: a card known only to an unreadable material store is not 'not in inbox'."""
+    await _put_material(db, "T-a", "msg-10")
+    adapter = FakeAdapter({"T-a": _thread("T-a", "msg-10")}, {"T-a": _parked_msg("msg-10")})
+
+    async def unreadable(_db: str) -> Any:
+        raise api.StoreUnreadable("database_error")
+
+    monkeypatch.setattr(api, "read_materials", unreadable)
+    out = await api.card_get(_settings(db), adapter, project=P, thread_id="T-a")
+    assert out["ok"] is False and out["error_type"] == "membership_unavailable"
+    assert "choices_display" not in out
+
+
+async def test_parked_snapshot_is_one_select_and_matches_the_store(
+    db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Obj-1-6: sync metadata and rows come from ONE statement (one SQLite snapshot)."""
+    await _put_parked(db, [("T-p", "msg-5", "decision"), ("T-q", "msg-6", "operator_work")])
+    async with aiosqlite.connect(db) as conn:  # a project synced with an empty set
+        await conn.execute(
+            "INSERT INTO parked_index_sync VALUES ('other', 1, 'all', ?, 86400, ?, 0)", (NOW, NOW)
+        )
+        await conn.execute(  # rows without a sync row are dropped, as the store does
+            "INSERT INTO parked_index_rows VALUES ('nosync', 'T-z', 'msg-1', 'decision', ?, 0)",
+            (NOW,),
+        )
+        await conn.commit()
+    expected = await ParkedIndexStore(db_path=db).read_snapshot()
+    traced = _trace_every_connection(monkeypatch)
+    got = await api.read_parked_snapshot(db)
+    data = [s for s in traced if "parked_index_rows" in s and "sqlite_master" not in s
+            and "LIMIT 0" not in s]  # fmt: skip
+    assert len(data) == 1 and "parked_index_sync" in data[0]
+    assert set(got) == set(expected) == {P, "other"}
+    for project in got:
+        assert got[project]["rows"] == expected[project]["rows"]
+        for k in ("generated_at", "stale_after_seconds", "received_at", "row_count"):
+            assert got[project][k] == expected[project][k]
+
+
+_DEEP = "[" * 100_000 + "]" * 100_000
+
+
+@pytest.mark.parametrize(
+    "raw", [b'"\xff\xfe"', _DEEP, "{not json"], ids=["bad-utf8", "too-deep", "not-json"]
+)
+def test_malformed_stored_json_degrades_to_none(raw: Any) -> None:
+    """Obj-1-10: invalid UTF-8 BLOBs and over-deep nesting are an unavailable field."""
+    from magickit.core.decision_next_hints import parse_hints_json
+
+    assert api._json_or_none(raw) is None
+    assert parse_hints_json(raw) is None
+
+
+async def test_malformed_material_row_does_not_abort_detail(db: str, registered: None) -> None:
+    await _put_material(db, "T-a", "msg-10")
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "UPDATE decision_materials SET unknowns_json = ?, jev_json = ?",
+        (b'"\xff\xfe"', "[" * 100_000 + "]" * 100_000),
+    )
+    conn.commit()
+    conn.close()
+    adapter = FakeAdapter({"T-a": _thread("T-a", "msg-10")}, {"T-a": _parked_msg("msg-10")})
+    out = await api.card_get(_settings(db), adapter, project=P, thread_id="T-a")
+    assert out["ok"] is True
+    assert out["unknowns"] == [] and out["jev"] is None
+
+
+def test_built_wheel_ships_the_tld_snapshot_and_imports(tmp_path: Any) -> None:
+    """Obj-1-12: build the wheel, install it alone into a target dir, and import from there.
+
+    ``magickit.redact.readonly_redact`` loads ``data/tlds.txt`` at import, and
+    ``magickit.mcp_server`` imports it; a wheel missing the file would break both.
+    """
+    import shutil
+    import subprocess
+    import sys
+    import zipfile
+    from pathlib import Path
+
+    uv = shutil.which("uv")
+    if uv is None:
+        pytest.skip("uv is not on PATH (the gate runs under uv, so it is there)")
+    root = Path(__file__).resolve().parents[2]
+    dist = tmp_path / "dist"
+    subprocess.run([uv, "build", "--wheel", "-o", str(dist), str(root)], check=True,
+                   capture_output=True)  # fmt: skip
+    (wheel,) = dist.glob("*.whl")
+    with zipfile.ZipFile(wheel) as z:
+        assert "magickit/redact/data/tlds.txt" in z.namelist()
+    target = tmp_path / "site"
+    subprocess.run(
+        [uv, "pip", "install", "--no-deps", "--python", sys.executable, "--target", str(target),
+         str(wheel)],
+        check=True, capture_output=True,
+    )  # fmt: skip
+    probe = (
+        "import sys; sys.path.insert(0, sys.argv[1]);"
+        "import magickit.redact.readonly_redact as r, magickit.mcp_server as m;"
+        "import magickit.mcp.tools.decision_inbox as t, magickit.web.decision_inbox_api as a;"
+        "from pathlib import Path;"
+        "assert all(Path(x.__file__).is_relative_to(sys.argv[1]) for x in (r, m, t, a));"
+        "print(r.redact_result('on svc.example.com now'))"
+    )
+    # The module-level server needs OAuth env to build its provider; the import itself
+    # is what is checked here, so boot it the unauthenticated way.
+    env = {**os.environ, "MAGICKIT_AUTH_DISABLED": "1"}
+    out = subprocess.run(
+        [sys.executable, "-c", probe, str(target)], check=True, capture_output=True, text=True,
+        cwd=tmp_path, env=env,
+    )  # fmt: skip
+    assert out.stdout.strip().splitlines()[-1] == "on <HOST_1> now"  # logs also go to stdout

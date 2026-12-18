@@ -3,7 +3,15 @@
 # daed1cd4af56a36c0948d5b96cdd30fb51efb106 (blob 5c4d93dfe5731530d5ead40edbbd94f86f96c0cc),
 # with data/tlds.txt (blob b37458f831b3f4bedd1c1c7347dfe1cb78018c27). Copied rather than
 # imported: mindwire is a different repository and service (same as hosts/secretscan.py and
-# Lexora). Only this comment block is added; the code below is unchanged.
+# Lexora). LOCAL CHANGES against that blob (PR #197 gate round 1; the same defects are in the
+# upstream copy and must be carried back to spirrow-mindwire):
+#   - every pattern with ``\w`` / ``\b`` is compiled with ``re.ASCII``, so Japanese text
+#     written right against a host / address / URL / e-mail / path / secret no longer hides it
+#     (Obj-1-7; tests/unit/test_readonly_redact.py::test_japanese_adjacent_values_are_redacted);
+#   - the ``name.ext`` file exemption applies to a match carrying a port (``x.py:12``) only when
+#     it is the last segment of a path (``src/x.py:12``); a bare ``service.zip:8443`` is a host
+#     (Obj-1-8);
+#   - dict keys go through ``Redactor.string`` (embedded-JSON inspection), not ``text`` (Obj-1-9).
 # When a redaction rule is fixed, check that the fix was applied in BOTH spirrow-mindwire and
 # magickit (msg-3082 Obj-6-3).
 """Read-time redaction for the role read-only Magickit tools (ADR-2026-12-06-26).
@@ -98,38 +106,41 @@ _TOKEN_SHAPES = re.compile(
 )
 
 # ``Authorization: Bearer x`` / ``Bearer x``.
-_BEARER = re.compile(r"(?i)\b(Bearer|Basic|token)\s+([A-Za-z0-9._~+/=-]{12,})")
+_BEARER = re.compile(r"(?i)\b(Bearer|Basic|token)\s+([A-Za-z0-9._~+/=-]{12,})", re.ASCII)
 
 # ``password=x`` / ``api_key: x`` / ``"secret": "x"`` in free text: keep the name, drop the value.
 _SECRET_ASSIGNMENT = re.compile(
     r"(?i)\b([A-Za-z0-9_-]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|"
     r"private[_-]?key|credential)s?)"
     r"(\s*[\"']?\s*[:=]\s*[\"']?)"
-    r"([^\s\"'<>,;]{4,})"
+    r"([^\s\"'<>,;]{4,})",
+    re.ASCII,
 )
 
 # --- endpoints, addresses, paths, hosts ---------------------------------------------------------
 
 # Any ``scheme://...`` — the whole thing, so a host cannot survive inside a path or query.
 # ``chatroom://<project>/<thread>`` is mindwire's own thread locator (no host in it) and is kept.
-_URL = re.compile(r"(?i)\b(?!chatroom://)[a-z][a-z0-9+.-]{1,15}://[^\s\"'<>`)\]}]+")
+_URL = re.compile(r"(?i)\b(?!chatroom://)[a-z][a-z0-9+.-]{1,15}://[^\s\"'<>`)\]}]+", re.ASCII)
 
-_EMAIL = re.compile(r"(?i)(?<![\w.+-])[\w.+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+\b")
+_EMAIL = re.compile(r"(?i)(?<![\w.+-])[\w.+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+\b", re.ASCII)
 
 # Absolute filesystem paths that identify a host or a user: Windows drive paths, UNC paths, and
 # POSIX paths under the usual host roots. Repo-relative paths (``src/x.py``) and API routes
 # (``/v1/projects/...``) are not touched.
-_WINDOWS_PATH = re.compile(r"(?i)(?<![\w/\\])[a-z]:[\\/][^\s\"'<>|*?`]*")
-_UNC_PATH = re.compile(r"(?<![\w\\])\\\\[^\s\\\"'<>|]+\\[^\s\"'<>|`]*")
+_WINDOWS_PATH = re.compile(r"(?i)(?<![\w/\\])[a-z]:[\\/][^\s\"'<>|*?`]*", re.ASCII)
+_UNC_PATH = re.compile(r"(?<![\w\\])\\\\[^\s\\\"'<>|]+\\[^\s\"'<>|`]*", re.ASCII)
 _POSIX_HOST_PATH = re.compile(
     r"(?<![\w./~-])(?:~/[^\s\"'<>|`]*|/(?:home|Users|root|srv|opt|var|etc|mnt|media|data|tmp|"
-    r"private|usr/local)(?:/[^\s\"'<>|`]*)?(?=$|[\s\"'<>|`,;)\]}]))"
+    r"private|usr/local)(?:/[^\s\"'<>|`]*)?(?=$|[\s\"'<>|`,;)\]}]))",
+    re.ASCII,
 )
 
-_IPV4 = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?:/\d{1,2})?(?!\w|\.\d)")
+_IPV4 = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?:/\d{1,2})?(?!\w|\.\d)", re.ASCII)
 # Candidates only; each is confirmed with :mod:`ipaddress`, so ``12:34:56`` or ``std::x`` stay.
 _IPV6 = re.compile(
-    r"(?<![\w:.])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?:%[\w.]+)?(?:/\d{1,3})?(?![\w:])"
+    r"(?<![\w:.])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?:%[\w.]+)?(?:/\d{1,3})?(?![\w:])",
+    re.ASCII,
 )
 
 
@@ -177,9 +188,10 @@ FILE_EXTENSIONS: frozenset[str] = frozenset(
 
 _DOTTED_NAME = re.compile(
     r"(?i)(?<![\w.@-])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+([a-z][a-z0-9-]{0,62})"
-    r"(?::\d{2,5})?(?![\w-])(?!\.\w)"
+    r"(?::\d{2,5})?(?![\w-])(?!\.\w)",
+    re.ASCII,
 )
-_LOCALHOST = re.compile(r"(?i)(?<![\w.-])localhost(?::\d{2,5})?\b")
+_LOCALHOST = re.compile(r"(?i)(?<![\w.-])localhost(?::\d{2,5})?\b", re.ASCII)
 
 # Bounds on JSON found inside strings (an MCP text envelope, a message body holding a config).
 # Exceeding any of them FAILS CLOSED with RedactionError — never a raw pass-through.
@@ -285,9 +297,16 @@ class Redactor:
         last = match.group(1).lower()
         if last not in TLDS:
             return raw  # ``conductor.handoff``, ``settings.local.json``: not a TLD at the end
-        name = raw.split(":", 1)[0]
-        if last in FILE_EXTENSIONS and name.count(".") == 1:
-            return raw  # plain ``name.ext``: a file, not a host
+        if last in FILE_EXTENSIONS and raw.split(":", 1)[0].count(".") == 1:
+            # A plain ``name.ext`` is a file. With a ``:NNN`` suffix it is a file only as the
+            # last segment of a path (``src/x.py:12``, a line reference); a bare
+            # ``service.zip:8443`` is a host and port (PR #197 gate round 1, Obj-1-8;
+            # tests/unit/test_readonly_redact.py::test_filename_exemption_refused_with_port).
+            if ":" not in raw:
+                return raw
+            start = match.start()
+            if start > 0 and match.string[start - 1] == "/":
+                return raw
         return self.placeholder("HOST", raw)
 
     def _url(self, raw: str) -> str:
@@ -332,7 +351,10 @@ class Redactor:
             for key, item in value.items():
                 if not isinstance(key, str):
                     raise RedactionError("result has a non-string key")
-                new_key = self.text(key)
+                # A key gets the same structural inspection as a value, so JSON embedded in a
+                # key is walked with the key rules too (PR #197 gate round 1, Obj-1-9;
+                # tests/unit/test_readonly_redact.py::test_embedded_json_in_dict_key_is_walked).
+                new_key = self.string(key, embed=embed, depth=depth)
                 if new_key in out:
                     raise RedactionError("two keys collapsed to one placeholder")
                 out[new_key] = self.walk(item, under=key, depth=depth + 1, embed=embed)

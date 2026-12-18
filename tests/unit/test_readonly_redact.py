@@ -341,3 +341,60 @@ def test_tld_snapshot_is_bundled_and_complete_enough() -> None:
 
     assert {"com", "app", "dev", "py", "md", "zip", "jp", "invalid", "internal"} <= TLDS
     assert len(TLDS) > 1000
+
+
+# --- local changes (PR #197 gate round 1); not in the upstream copy ------------------------------
+
+
+@pytest.mark.parametrize(
+    ("text", "raw"),
+    [
+        ("接続先は192.0.2.10です", "192.0.2.10"),
+        ("接続先はsvc.example.invalidです", "svc.example.invalid"),
+        ("接続先はsvc.example.invalid:8443です", "svc.example.invalid:8443"),
+        ("宛先はhttps://svc.example.invalid/xです", "https://svc.example.invalid/x"),
+        ("連絡はuser@example.invalidまで", "user@example.invalid"),
+        ("アドレスは2001:db8::1です", "2001:db8::1"),
+        ("パスはC:\\Users\\taro\\x.txtです", "C:\\Users\\taro"),
+        ("ホストはlocalhost:8080です", "localhost:8080"),
+    ],
+)
+def test_japanese_adjacent_values_are_redacted(text: str, raw: str) -> None:
+    """Obj-1-7: Unicode ``\\w`` made Japanese characters count as word characters."""
+    out = _text(text)
+    assert raw not in out
+    assert "<" in out
+
+
+def test_japanese_adjacent_secret_assignment_is_redacted() -> None:
+    out = _text("鍵はpassword=hunter2hunter2です")
+    assert "hunter2" not in out
+
+
+@pytest.mark.parametrize("raw", ["service.zip:8443", "build.py:8000", "notes.md:9000"])
+def test_filename_exemption_refused_with_port(raw: str) -> None:
+    """Obj-1-8: a bare ``name.ext`` with a port is an endpoint, not a file."""
+    assert _text(f"on {raw} now") == "on <HOST_1> now"
+    assert _text("接続はservice.zip:8443") == "接続は<HOST_1>"
+
+
+@pytest.mark.parametrize("raw", ["src/x.py:12", "a/b/handoff.py:2075"])
+def test_line_reference_in_a_path_is_kept(raw: str) -> None:
+    assert _text(f"edit {raw} now") == f"edit {raw} now"
+
+
+@pytest.mark.parametrize("raw", ["service.zip", "build.py", "notes.md"])
+def test_filename_exemption_kept_without_port(raw: str) -> None:
+    assert _text(f"on {raw} now") == f"on {raw} now"
+
+
+def test_embedded_json_in_dict_key_is_walked() -> None:
+    """Obj-1-9: a key gets the same structural inspection as a value."""
+    out = redact_result({'{"host":"boxname"}': 1})
+    assert isinstance(out, dict)
+    assert all("boxname" not in k for k in out)
+
+
+def test_embedded_json_keys_that_collapse_still_fail_closed() -> None:
+    with pytest.raises(RedactionError):
+        redact_result({'{"host":"boxa"}': 1, '{"host":"boxa"} ': 2, '{"host": "boxa"}': 3})

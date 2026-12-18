@@ -175,10 +175,15 @@ def row_matches(
 
 
 def parse_hints_json(text: Any) -> dict[str, str] | None:
-    """``hints_json`` → ``{option_id: name}``。JSON でなければ ``None``。"""
+    """``hints_json`` → ``{option_id: name}``。JSON でなければ ``None``。
+
+    壊れた保存値 (BLOB の不正な UTF-8 = ``UnicodeDecodeError``、深すぎる入れ子 =
+    ``RecursionError``) も ``None``
+    (``tests/unit/test_decision_inbox_api.py::test_malformed_stored_json_degrades_to_none``)。
+    """
     try:
         raw = json.loads(text)
-    except (json.JSONDecodeError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         return None
     return (
         {str(k): str(v) for k, v in raw.items() if isinstance(v, str)}
