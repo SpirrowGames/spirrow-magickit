@@ -316,6 +316,19 @@ def test_install_logs_activation_event(tmp_path: Path, monkeypatch: pytest.Monke
     pa.install(_Mcp(), Settings(oauth_principals_file=path))
     assert order == ["middleware", pa.ACTIVATION_EVENT]
     assert events == [(pa.ACTIVATION_EVENT, {"path": path})]
+    # The operational string, written out: Procedure B greps for this literal,
+    # so a rename of the constant must fail here, not silently in production.
+    assert pa.ACTIVATION_EVENT == "oauth principal allowlist active"
+
+
+def test_runbook_greps_the_activation_event() -> None:
+    """Procedure B step 2b must grep for exactly ACTIVATION_EVENT, filtered by
+    the unit's invocation ID as well as the PID (PR #196 gate round 2)."""
+    runbook = (
+        Path(__file__).resolve().parents[2] / "docs" / "runbooks" / "principal-offboarding.md"
+    ).read_text(encoding="utf-8")
+    assert f"grep -cF '{pa.ACTIVATION_EVENT}'" in runbook
+    assert '_SYSTEMD_INVOCATION_ID="$INV" _PID="$PID"' in runbook
 
 
 def test_unusable_warning_states_the_eight_method_scope() -> None:

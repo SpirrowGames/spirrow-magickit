@@ -43,13 +43,15 @@ is authorization for the eight methods, not a switch for all OAuth access.
 
 - Path (production convention): `/etc/magickit/oauth-principals`.
   The code reads the path from `MAGICKIT_OAUTH_PRINCIPALS_FILE`; unset or empty
-  refuses everything.
+  refuses the eight protected methods to everyone (see "What the allowlist
+  guarantees").
 - Ownership: file `root:root 0644`, directory `/etc/magickit` `root:root 0755`.
   The service user (`{{USER_SERVICES}}`) only reads it. **No symlinks.** The code does not
   check ownership or mode; this runbook does (`stat` below), on every change.
 - Syntax: one principal per line, `google:<local>@<domain>`; surrounding
   whitespace is ignored; empty lines and lines starting with `#` are ignored.
-  One invalid line makes the whole file invalid (everything refused).
+  One invalid line makes the whole file invalid (the eight protected methods
+  are refused to everyone).
   Matching is exact; case is not folded.
 - The relay principal (`MAGICKIT_CHATROOM_RELAY_PRINCIPAL`) must be listed
   explicitly like anyone else; it is not implied. Removing its line revokes
@@ -101,21 +103,25 @@ Order: OAuth first (it takes effect on the next request and is under our
 control), then tailnet.
 
 1. **OAuth**: remove the person's `google:<email>` line with Procedure A.
-2. **Check the running instance enforces that file.** Two checks, both
-   mandatory, against the same running process:
+2. **Check the running instance enforces that file.** Run steps 2 and 3 in
+   **one** shell (the variables carry over). Both checks are mandatory and are
+   tied to the unit's current invocation, not only to a PID:
 
    ```bash
-   set -eu
-   PID=$(systemctl show -p MainPID --value <magickit OAuth unit>)
+   set -euo pipefail
+   UNIT=<magickit OAuth unit>
+   INV=$(systemctl show -p InvocationID --value "$UNIT")
+   [ -n "$INV" ] || exit 1
+   PID=$(systemctl show -p MainPID --value "$UNIT")
    [ -n "$PID" ] && [ "$PID" != 0 ] || exit 1
    # 2a. The process received the expected path.
    COUNT=$(sudo grep -zFxc \
      'MAGICKIT_OAUTH_PRINCIPALS_FILE=/etc/magickit/oauth-principals' \
      "/proc/$PID/environ") || exit 1
    [ "$COUNT" = 1 ] || exit 1
-   # 2b. That same process is running a release with the allowlist active.
-   ACTIVE=$(sudo journalctl _PID="$PID" -o cat --no-pager \
-     | grep -cF 'oauth principal allowlist active') || exit 1
+   # 2b. This invocation's main process logged the allowlist activation.
+   ACTIVE=$(sudo journalctl _SYSTEMD_INVOCATION_ID="$INV" _PID="$PID" \
+     -o cat --no-pager | grep -cF 'oauth principal allowlist active') || exit 1
    [ "$ACTIVE" -ge 1 ] || exit 1
    ```
 
@@ -125,11 +131,15 @@ control), then tailnet.
    allowlist can carry the same variable and ignore it. 2b is the evidence that
    this process installed the middleware: `install()` logs the event
    `oauth principal allowlist active` once at startup, after adding the
-   middleware (pinned by
-   `tests/unit/test_principal_allowlist.py::test_install_logs_activation_event`),
-   and the journal is filtered to this PID, so a line from an earlier process
-   does not count. If 2b finds nothing (including because the journal has
-   rotated past the start), restart the service and run step 2 again; until it
+   middleware (the event and the literal string above are pinned by
+   `tests/unit/test_principal_allowlist.py::test_install_logs_activation_event`
+   and `::test_runbook_greps_the_activation_event`). The journal is filtered
+   by both the unit's current `InvocationID` and the main PID; the two
+   journal fields are ANDed. A PID alone is not enough: PIDs are reused and
+   the journal keeps entries across process lifetimes, so an activation line
+   from an earlier process that had the same PID would otherwise count. The
+   invocation ID is new for every start of the unit. If 2b finds nothing
+   (including because the journal has rotated past the start), restart the service and run step 2 again; until it
    passes, the offboarding is *incomplete*. If the path is ever changed,
    restart the service and repeat both checks before relying on the new path.
 
@@ -144,8 +154,18 @@ control), then tailnet.
      --check /etc/magickit/oauth-principals --assert-absent
    ```
 
-   Exit codes: `0` = not in the list (`present: 0 of 1`), `1` = still listed
-   (`present: 1 of 1`), `2` = invalid file or invalid input (stdin must hold
+   Then, still in the same shell, confirm the service was not restarted
+   during steps 2–3 (otherwise the checks describe a process that is gone):
+
+   ```bash
+   [ "$(systemctl show -p InvocationID --value "$UNIT")" = "$INV" ] || exit 1
+   [ "$(systemctl show -p MainPID --value "$UNIT")" = "$PID" ] || exit 1
+   ```
+
+   If either differs, run steps 2 and 3 again.
+
+   Exit codes of the `--assert-absent` call: `0` = not in the list
+   (`present: 0 of 1`), `1` = still listed (`present: 1 of 1`), `2` = invalid file or invalid input (stdin must hold
    exactly one valid `google:<email>` line; empty input, a missing prefix or two
    lines are all exit 2). Only `0` passes.
 

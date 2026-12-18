@@ -183,7 +183,8 @@ def relay_unlisted_warning(settings: Settings) -> str | None:
     """Startup check: a configured relay principal missing from the list.
 
     Returns the warning text, or None. A file that cannot be read is reported
-    too, but never stops startup: every request is refused instead.
+    too, but never stops startup; the eight protected methods are refused
+    instead (see the module docstring for the scope).
     """
     try:
         allowed = load_allowlist(settings.oauth_principals_file)
