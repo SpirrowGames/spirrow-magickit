@@ -26,11 +26,16 @@ Three rules shape this module:
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fastmcp import FastMCP
 
-from magickit.adapters.prismind import PrismindAdapter, PrismindCallError, opt_in_drop
+from magickit.adapters.prismind import PrismindCallError, opt_in_drop
+from magickit.adapters.prismind_factory import prismind_adapter, request_call_auth
+
+
+if TYPE_CHECKING:  # annotations only; build adapters with prismind_adapter()
+    from magickit.adapters.prismind import PrismindAdapter
 from magickit.config import Settings
 from magickit.core import knowledge_deletions as deletions
 from magickit.utils.logging import get_logger
@@ -56,9 +61,9 @@ def _error(error_type: str, message: str, **extra: Any) -> dict[str, Any]:
 
 
 def _adapter(settings: Settings) -> PrismindAdapter:
-    return PrismindAdapter(
-        sse_url=settings.prismind_url,
-        timeout=settings.prismind_timeout,
+    return prismind_adapter(
+        settings,
+        request_call_auth(settings),
         opt_in_categories=settings.knowledge_opt_in_categories,
     )
 

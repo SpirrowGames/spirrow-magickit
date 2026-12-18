@@ -303,6 +303,9 @@ def create_app() -> FastAPI:
         Configured FastAPI app.
     """
     settings = get_settings()
+    # Q-1 (r2 Obj-1-6): inconsistent Prismind endpoint settings stop startup
+    # here rather than at the first Prismind call.
+    settings.prismind_endpoint_resolved()
 
     app = FastAPI(
         title="Spirrow-Magickit",

@@ -11,7 +11,7 @@ from typing import Any
 
 from fastmcp import FastMCP
 
-from magickit.adapters.prismind import PrismindAdapter
+from magickit.adapters.prismind_factory import prismind_adapter, request_call_auth
 from magickit.config import Settings
 from magickit.utils.logging import get_logger
 from magickit.utils.user import get_current_user
@@ -94,10 +94,7 @@ async def _smart_delete_document_impl(
     """
     effective_user = user or get_current_user()
 
-    prismind = PrismindAdapter(
-        sse_url=settings.prismind_url,
-        timeout=settings.prismind_timeout,
-    )
+    prismind = prismind_adapter(settings, request_call_auth(settings))
 
     result: dict[str, Any] = {
         "success": False,
@@ -259,10 +256,7 @@ async def _detect_orphan_documents_impl(
     """
     effective_user = user or get_current_user()
 
-    prismind = PrismindAdapter(
-        sse_url=settings.prismind_url,
-        timeout=settings.prismind_timeout,
-    )
+    prismind = prismind_adapter(settings, request_call_auth(settings))
 
     result: dict[str, Any] = {
         "success": False,
@@ -478,10 +472,7 @@ async def _detect_orphan_knowledge_impl(
     """
     effective_user = user or get_current_user()
 
-    prismind = PrismindAdapter(
-        sse_url=settings.prismind_url,
-        timeout=settings.prismind_timeout,
-    )
+    prismind = prismind_adapter(settings, request_call_auth(settings))
 
     result: dict[str, Any] = {
         "success": False,
@@ -633,10 +624,7 @@ async def _detect_unused_document_types_impl(
     """
     effective_user = user or get_current_user()
 
-    prismind = PrismindAdapter(
-        sse_url=settings.prismind_url,
-        timeout=settings.prismind_timeout,
-    )
+    prismind = prismind_adapter(settings, request_call_auth(settings))
 
     result: dict[str, Any] = {
         "success": False,
@@ -923,10 +911,7 @@ async def _cleanup_documents_impl(
         result["message"] = "Cleanup requires confirm=True for non-dry-run execution"
         return result
 
-    prismind = PrismindAdapter(
-        sse_url=settings.prismind_url,
-        timeout=settings.prismind_timeout,
-    )
+    prismind = prismind_adapter(settings, request_call_auth(settings))
 
     # Cleanup orphan documents
     if cleanup_orphan_documents:

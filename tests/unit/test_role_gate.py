@@ -1391,7 +1391,10 @@ def test_mcp_adapter_holds_no_connection_to_leak() -> None:
 
     adapter = PrismindAdapter(sse_url="http://localhost:8002", timeout=5.0)
 
-    assert set(adapter.__dict__) == {"sse_url", "timeout", "_opt_in"}
+    # Q-1 (T-magickit-asserts-prismind-principal) adds two plain values: the
+    # frozen endpoint and the frozen auth (None here) -- still no client.
+    assert set(adapter.__dict__) == {"sse_url", "timeout", "_opt_in", "_endpoint", "_auth"}
+    assert adapter._auth is None and adapter._endpoint.kind == "tcp"
     assert isinstance(adapter.sse_url, str)
     assert isinstance(adapter.timeout, float)
     assert adapter._opt_in is None

@@ -13,7 +13,7 @@ from fastmcp import FastMCP
 
 from magickit.adapters.chatroom import ChatroomAdapter
 from magickit.adapters.cognilens import CognilensAdapter
-from magickit.adapters.prismind import PrismindAdapter
+from magickit.adapters.prismind_factory import prismind_adapter
 from magickit.adapters.lexora import LexoraAdapter
 from magickit.config import Settings
 from magickit.mcp.github_dispatch import upstream_health as _github_upstream_health
@@ -167,10 +167,7 @@ async def _check_prismind(settings: Settings) -> dict[str, Any]:
     """Check Prismind service health."""
     start = asyncio.get_event_loop().time()
     try:
-        adapter = PrismindAdapter(
-            sse_url=settings.prismind_url,
-            timeout=settings.prismind_timeout,
-        )
+        adapter = prismind_adapter(settings, None)
         healthy = await adapter.health_check()
         elapsed = asyncio.get_event_loop().time() - start
 
@@ -179,14 +176,14 @@ async def _check_prismind(settings: Settings) -> dict[str, Any]:
             return {
                 "status": "healthy",
                 "response_time_ms": round(elapsed * 1000, 2),
-                "url": settings.prismind_url,
+                "url": settings.prismind_endpoint_resolved().display,
                 "available_tools": tools,
             }
         else:
             return {
                 "status": "unhealthy",
                 "response_time_ms": round(elapsed * 1000, 2),
-                "url": settings.prismind_url,
+                "url": settings.prismind_endpoint_resolved().display,
                 "error": "Health check returned false",
             }
     except Exception as e:
@@ -194,7 +191,7 @@ async def _check_prismind(settings: Settings) -> dict[str, Any]:
         return {
             "status": "error",
             "response_time_ms": round(elapsed * 1000, 2),
-            "url": settings.prismind_url,
+            "url": settings.prismind_endpoint_resolved().display,
             "error": str(e),
         }
 

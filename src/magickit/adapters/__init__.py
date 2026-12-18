@@ -5,7 +5,7 @@ from magickit.adapters.cognilens import CognilensAdapter
 from magickit.adapters.lexora import LexoraAdapter
 from magickit.adapters.mcp_base import MCPBaseAdapter
 from magickit.adapters.phanthand import PhanthandAdapter
-from magickit.adapters.prismind import PrismindAdapter
+from magickit.adapters.prismind_factory import prismind_adapter
 
 __all__ = [
     "BaseAdapter",
@@ -13,5 +13,5 @@ __all__ = [
     "CognilensAdapter",
     "LexoraAdapter",
     "PhanthandAdapter",
-    "PrismindAdapter",
+    "prismind_adapter",
 ]

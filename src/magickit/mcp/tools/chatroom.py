@@ -12,13 +12,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal, NamedTuple
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 import httpx
 from fastmcp import FastMCP
 
 from magickit.adapters.chatroom import ChatroomAdapter
-from magickit.adapters.prismind import PrismindAdapter
+from magickit.adapters.prismind_factory import prismind_adapter
+
+if TYPE_CHECKING:  # annotations only; build adapters with prismind_adapter()
+    from magickit.adapters.prismind import PrismindAdapter
 from magickit.config import Settings
 from magickit.core.identity_normalize import normalize_identity_key
 from magickit.mcp.disposition import (
@@ -1348,10 +1351,7 @@ def _prismind_adapter() -> PrismindAdapter:
     """
     if _settings is None:
         raise RuntimeError("Settings not initialized")
-    return PrismindAdapter(
-        sse_url=_settings.prismind_url,
-        timeout=_settings.prismind_timeout,
-    )
+    return prismind_adapter(_settings, None)
 
 
 # --- role × allowed_roles gate -----------------------------------------

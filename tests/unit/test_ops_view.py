@@ -19,6 +19,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 
+from magickit.adapters.prismind import PrismindAdapter
 from magickit.config import Settings
 from magickit.main import create_app
 from magickit.web import deps, ops
@@ -739,7 +740,7 @@ async def test_health_strip_constructs_every_adapter():
         patch.object(ops.ChatroomAdapter, "health_check", AsyncMock(return_value=True)),
         patch.object(ops.LexoraAdapter, "health_check", AsyncMock(return_value=True)),
         patch.object(ops.CognilensAdapter, "health_check", AsyncMock(return_value=True)),
-        patch.object(ops.PrismindAdapter, "health_check", AsyncMock(return_value=False)),
+        patch.object(PrismindAdapter, "health_check", AsyncMock(return_value=False)),
     ):
         response = await _get_health()
 
@@ -761,7 +762,7 @@ async def test_a_probe_that_raises_is_not_reported_as_down():
         ),
         patch.object(ops.LexoraAdapter, "health_check", AsyncMock(return_value=True)),
         patch.object(ops.CognilensAdapter, "health_check", AsyncMock(return_value=True)),
-        patch.object(ops.PrismindAdapter, "health_check", AsyncMock(return_value=True)),
+        patch.object(PrismindAdapter, "health_check", AsyncMock(return_value=True)),
     ):
         response = await _get_health()
 
@@ -786,7 +787,7 @@ async def test_the_strip_does_not_invent_a_close_on_the_mcp_adapters():
         patch.object(ops.ChatroomAdapter, "health_check", AsyncMock(return_value=True)),
         patch.object(ops.LexoraAdapter, "health_check", AsyncMock(return_value=True)),
         patch.object(ops.CognilensAdapter, "health_check", AsyncMock(return_value=True)),
-        patch.object(ops.PrismindAdapter, "health_check", AsyncMock(return_value=True)),
+        patch.object(PrismindAdapter, "health_check", AsyncMock(return_value=True)),
         patch("magickit.adapters.mcp_base.MCPBaseAdapter.call_tool", spy),
     ):
         response = await _get_health()
@@ -809,7 +810,7 @@ async def test_a_hanging_probe_is_capped():
         patch.object(ops.ChatroomAdapter, "health_check", never),
         patch.object(ops.LexoraAdapter, "health_check", AsyncMock(return_value=True)),
         patch.object(ops.CognilensAdapter, "health_check", AsyncMock(return_value=True)),
-        patch.object(ops.PrismindAdapter, "health_check", AsyncMock(return_value=True)),
+        patch.object(PrismindAdapter, "health_check", AsyncMock(return_value=True)),
     ):
         response = await asyncio.wait_for(_get_health(), timeout=10)
 

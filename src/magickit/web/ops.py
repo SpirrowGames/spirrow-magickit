@@ -56,7 +56,7 @@ from magickit.adapters.base import BaseAdapter
 from magickit.adapters.chatroom import ChatroomAdapter
 from magickit.adapters.cognilens import CognilensAdapter
 from magickit.adapters.lexora import LexoraAdapter
-from magickit.adapters.prismind import PrismindAdapter
+from magickit.adapters.prismind_factory import prismind_adapter
 from magickit.config import Settings, get_settings
 from magickit.utils.logging import get_logger
 from magickit.web.deps import age_seconds, humanize_age, parse_ts, templates
@@ -639,9 +639,7 @@ async def ops_health_fragment(request: Request) -> HTMLResponse:
         ),
         probe(
             "prismind",
-            lambda: PrismindAdapter(
-                sse_url=settings.prismind_url, timeout=settings.prismind_timeout
-            ),
+            lambda: prismind_adapter(settings, None),
         ),
     ]
 

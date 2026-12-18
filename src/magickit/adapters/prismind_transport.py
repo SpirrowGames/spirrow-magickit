@@ -67,6 +67,11 @@ class PrismindEndpoint:
         return self.kind == "uds"
 
     @property
+    def display(self) -> str:
+        """For health output and logs: the URL (tcp) or ``uds:<path>``."""
+        return self.target if not self.is_uds else f"uds:{self.target}"
+
+    @property
     def sse_url(self) -> str:
         """The URL handed to ``sse_client``."""
         if self.is_uds:

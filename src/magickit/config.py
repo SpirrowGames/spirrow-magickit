@@ -3,13 +3,16 @@
 import functools
 import logging
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import yaml
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from magickit.core.tierc_rules_source import DEFAULT_PATH as TIERC_DEFAULT_PATH
+
+if TYPE_CHECKING:
+    from magickit.adapters.prismind_transport import PrismindEndpoint
 
 _config_logger = logging.getLogger(__name__)
 
@@ -69,6 +72,17 @@ class Settings(BaseSettings):
 
     prismind_url: str = Field(default="http://localhost:8002")
     prismind_timeout: float = Field(default=360.0)
+    # T-magickit-asserts-prismind-principal Q-1 (r1 §3-1/§3-4, r2 Obj-1-6).
+    # ``tcp:<url>`` or ``uds:<path>``; empty means ``tcp:<prismind_url>``.
+    # Resolved only by ``prismind_endpoint_resolved()``; in UDS mode
+    # ``prismind_url`` is not read anywhere.
+    prismind_endpoint: str = Field(default="")
+    # The uid Prismind's socket must answer with (SO_PEERCRED). Required in
+    # UDS mode; neither 0 nor this process's own uid.
+    prismind_peer_uid: int | None = Field(default=None)
+    # Authenticated principal (``google:<email>``) -> Prismind user. Exact
+    # match only; an unmapped principal carries no principal at all.
+    prismind_principal_users: dict[str, str] = Field(default_factory=dict)
 
     unrealwise_url: str = Field(default="http://localhost:8005")
     unrealwise_timeout: float = Field(default=120.0)
@@ -888,6 +902,22 @@ class Settings(BaseSettings):
         ]
     )
 
+    def prismind_endpoint_resolved(self) -> "PrismindEndpoint":
+        """The one Prismind endpoint in force (raises ``PrismindConfigError``).
+
+        ``prismind_url`` counts as set when it came from YAML, the environment
+        or a constructor argument -- not when it is the default. Pinned by
+        tests/unit/test_prismind_settings.py.
+        """
+        from magickit.adapters.prismind_transport import resolve_prismind_endpoint
+
+        return resolve_prismind_endpoint(
+            prismind_endpoint=self.prismind_endpoint,
+            prismind_url=self.prismind_url,
+            prismind_url_explicit="prismind_url" in self.model_fields_set,
+            prismind_peer_uid=self.prismind_peer_uid,
+        )
+
     @classmethod
     def from_yaml(cls, config_path: str | Path) -> "Settings":
         """Load settings from a YAML config file.
@@ -925,6 +955,13 @@ class Settings(BaseSettings):
                 if cfg:
                     flat_config[f"{name}_url"] = cfg.get("url")
                     flat_config[f"{name}_timeout"] = cfg.get("timeout")
+            # Prismind's principal socket (Q-1); absent keys keep the defaults.
+            if prismind_cfg := services.get("prismind"):
+                flat_config["prismind_endpoint"] = prismind_cfg.get("endpoint")
+                flat_config["prismind_peer_uid"] = prismind_cfg.get("peer_uid")
+                flat_config["prismind_principal_users"] = prismind_cfg.get(
+                    "principal_users"
+                )
 
         # Database settings
         if database := yaml_config.get("database"):
