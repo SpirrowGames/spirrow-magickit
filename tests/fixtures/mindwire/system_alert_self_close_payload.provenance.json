@@ -1,0 +1,7 @@
+{
+  "source_repo": "spirrow-mindwire",
+  "source_path": "tests/fixtures/system_alert_self_close_payload.json",
+  "source_commit": "587950f8b1c06888cd8392d3fcdabb41f7faf254",
+  "source_pr": 690,
+  "sha256_lf_text": "9ec63ad02476579f0144d1fb0f8c42847d0514106e016386de45f14f929385ce"
+}

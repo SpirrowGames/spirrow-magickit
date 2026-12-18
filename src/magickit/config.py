@@ -1,6 +1,7 @@
 """Configuration management for Magickit using Pydantic Settings."""
 
 import functools
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -9,6 +10,8 @@ from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from magickit.core.tierc_rules_source import DEFAULT_PATH as TIERC_DEFAULT_PATH
+
+_config_logger = logging.getLogger(__name__)
 
 
 class ServiceConfig(BaseSettings):
@@ -172,6 +175,130 @@ class Settings(BaseSettings):
                     f"settled_close.closers entry {name!r} is blank or has "
                     "surrounding whitespace; it would never match an author."
                 )
+        return value
+
+    # System-alert self-close carve-out (SpirrowGames/spirrow-magickit#180,
+    # design T-system-alert-self-close-carve-out v0.3; see
+    # src/magickit/mcp/system_alert_self_close.py). Ships disabled.
+    #
+    # ``enabled`` is honoured only as the bool ``True``. Any other value
+    # (``"true"``, ``1``, null) is read as False with a warning instead of
+    # failing the whole load (#180 condition 1: a non-bool value means the
+    # carve-out does not apply). Pinned by
+    # tests/unit/test_system_alert_self_close.py::test_a_non_bool_enabled_loads_as_false.
+    #
+    # ``closers`` and ``kinds`` are the approved allow-lists. Widening either
+    # is outside the approval (mindwire msg-11860) and goes back to a human.
+    # Their shapes are checked at every level at load time, so a scalar such
+    # as ``refs: origin/main`` can never reach a substring ``in`` (design v0.2
+    # Obj-1-2); pinned by
+    # tests/unit/test_system_alert_self_close.py::test_a_malformed_kinds_block_is_refused.
+    system_alert_self_close_enabled: bool = False
+    system_alert_self_close_closers: list[str] = Field(
+        default_factory=lambda: ["orchestrator"]
+    )
+    system_alert_self_close_kinds: dict[str, dict[str, list[str]]] = Field(
+        default_factory=lambda: {
+            "gate-bootstrap": {
+                "verdicts": ["declared", "stale_worktree"],
+                "refs": ["worktree", "origin/HEAD", "origin/main", "origin/develop"],
+            }
+        }
+    )
+
+    # ``principals`` binds each closer to the verified caller principal
+    # (``google:<verified email>``) that alone may use the carve-out under
+    # that name (PR-gate #188 round 2). Empty by default, so nothing is
+    # admitted until a person configures it. Pinned by
+    # tests/unit/test_system_alert_self_close.py::test_a_malformed_principals_block_is_refused.
+    system_alert_self_close_principals: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("system_alert_self_close_principals", mode="before")
+    @classmethod
+    def _self_close_principals_are_well_formed(cls, value: Any) -> Any:
+        def token(item: Any) -> bool:
+            return type(item) is str and item != "" and not any(c.isspace() for c in item)
+
+        if type(value) is not dict:
+            raise ValueError(
+                "system_alert_self_close.principals must be a mapping of closer -> "
+                f"verified principal, not {type(value).__name__}."
+            )
+        for closer, principal in value.items():
+            if not token(closer) or not token(principal):
+                raise ValueError(
+                    f"system_alert_self_close.principals entry {closer!r}: {principal!r} "
+                    "must map a non-empty name to a non-empty principal, both "
+                    "without whitespace."
+                )
+        return value
+
+    @field_validator("system_alert_self_close_enabled", mode="before")
+    @classmethod
+    def _self_close_enabled_is_a_real_bool(cls, value: Any) -> bool:
+        if type(value) is bool:
+            return value
+        _config_logger.warning(
+            "system_alert_self_close.enabled is not a bool (%r); "
+            "the carve-out stays disabled.",
+            value,
+        )
+        return False
+
+    @field_validator("system_alert_self_close_closers", mode="before")
+    @classmethod
+    def _self_close_closers_are_exact_names(cls, value: Any) -> Any:
+        if type(value) is not list:
+            raise ValueError(
+                "system_alert_self_close.closers must be a list of names, "
+                f"not {type(value).__name__}."
+            )
+        for name in value:
+            # Any whitespace, not only surrounding: the trailer's author is a
+            # non-whitespace token, so a spaced name could never match it
+            # (PR-gate #188 round 1 objection 4).
+            if type(name) is not str or not name or any(c.isspace() for c in name):
+                raise ValueError(
+                    f"system_alert_self_close.closers entry {name!r} is not a "
+                    "non-empty name without whitespace; the trailer could never "
+                    "carry it, so it would never match an author."
+                )
+        return value
+
+    @field_validator("system_alert_self_close_kinds", mode="before")
+    @classmethod
+    def _self_close_kinds_are_well_formed(cls, value: Any) -> Any:
+        def token(item: Any) -> bool:
+            return type(item) is str and item != "" and not any(c.isspace() for c in item)
+
+        if type(value) is not dict:
+            raise ValueError(
+                "system_alert_self_close.kinds must be a mapping of kind -> "
+                f"{{verdicts, refs}}, not {type(value).__name__}."
+            )
+        for kind, spec in value.items():
+            if not token(kind):
+                raise ValueError(
+                    f"system_alert_self_close.kinds key {kind!r} must be a "
+                    "non-empty str without whitespace."
+                )
+            if kind == "system-alert":
+                raise ValueError(
+                    "system_alert_self_close.kinds may not use 'system-alert' as a kind."
+                )
+            if type(spec) is not dict or set(spec) != {"verdicts", "refs"}:
+                raise ValueError(
+                    f"system_alert_self_close.kinds.{kind} must be a mapping with "
+                    "exactly the keys verdicts and refs."
+                )
+            for field in ("verdicts", "refs"):
+                items = spec[field]
+                if type(items) is not list or not items or not all(token(i) for i in items):
+                    raise ValueError(
+                        f"system_alert_self_close.kinds.{kind}.{field} must be a "
+                        "non-empty list of non-empty str without whitespace, "
+                        f"not {items!r}."
+                    )
         return value
 
     # Authors whose chatroom writes must carry both ``role`` and
@@ -850,6 +977,45 @@ class Settings(BaseSettings):
                 flat_config["settled_close_closers"] = [] if raw is None else raw
             if "grace_seconds" in settled_close:
                 flat_config["settled_close_grace_seconds"] = settled_close.get("grace_seconds")
+
+        # System-alert self-close carve-out. Keys are copied only when present,
+        # so an absent key keeps the code default (#180's initial values); a
+        # present key with a bad value is a load error, never a silent fallback
+        # to the default. Values are passed as they are, so a scalar reaches
+        # the validators and is refused there rather than split into characters.
+        # Presence is tested on the key, not on the value: a present
+        # ``system_alert_self_close: null`` (or an empty block) is a bad value
+        # and is refused, not read as absent (PR-gate #188 round 1 obj. 3).
+        if "system_alert_self_close" in yaml_config:
+            self_close = yaml_config.get("system_alert_self_close")
+            if not isinstance(self_close, dict):
+                raise ValueError(
+                    "system_alert_self_close must be a mapping with enabled / "
+                    f"closers / kinds / principals, not {type(self_close).__name__}."
+                )
+            # A null value has to be handled here: the None-filter at the end
+            # of this method would otherwise drop it and quietly restore the
+            # default. ``enabled:`` (null) is a non-bool, so it is False with a
+            # warning like any other; ``closers:`` / ``kinds:`` are refused.
+            if "enabled" in self_close:
+                enabled = self_close.get("enabled")
+                flat_config["system_alert_self_close_enabled"] = (
+                    cls._self_close_enabled_is_a_real_bool(enabled)
+                    if enabled is None
+                    else enabled
+                )
+            for yaml_key, field in (
+                ("closers", "system_alert_self_close_closers"),
+                ("kinds", "system_alert_self_close_kinds"),
+                ("principals", "system_alert_self_close_principals"),
+            ):
+                if yaml_key in self_close:
+                    if self_close.get(yaml_key) is None:
+                        raise ValueError(
+                            f"system_alert_self_close.{yaml_key} is present but empty; "
+                            "remove the key to keep the default, or give a value."
+                        )
+                    flat_config[field] = self_close.get(yaml_key)
 
         # role / embodiment required authors. Copied only when present, so an
         # absent key keeps the ["Fermi"] default. Not wrapped in ``list(...)``:
