@@ -3,7 +3,7 @@
 import functools
 import logging
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 from pydantic import Field, field_validator
@@ -91,6 +91,26 @@ class Settings(BaseSettings):
     # Production sets ``codepyxis.socket`` in config/magickit_config.yaml.
     codepyxis_socket: str = Field(default="")
     codepyxis_timeout: float = Field(default=30.0, gt=0)
+
+    # Quota observation, stage 1 (core/quota_codex_collector.py, thread
+    # T-quota-samples-codex-collector msg-2950). ``off`` (the default) or no
+    # sessions dir = INV-0: nothing starts, nothing is scanned or written.
+    # ``once`` = one run at startup inside the service (the first manual run
+    # after deploy); ``scheduled`` = every interval, plus the daily report.
+    # Turning ``scheduled`` on is a human step after that first run.
+    quota_observe_codex_mode: Literal["off", "once", "scheduled"] = Field(default="off")
+    quota_observe_codex_sessions_dir: str = Field(default="")
+    # Provisional until check 6 (msg-2950): which account's quota this is.
+    quota_observe_codex_quota_target: str = Field(default="codex-pro-main")
+    quota_observe_codex_target_provisional: bool = Field(default=True)
+    quota_observe_claude_quota_target: str = Field(default="claude-max-main")
+    # Label strings are checked at collector start (a bad one disables only
+    # the collector); a non-string value fails Settings validation here.
+    quota_observe_host: str = Field(default="services")
+    quota_observe_interval_minutes: int = Field(default=15, gt=0)
+    # One run's limit. Not to be loosened to let a slow scan pass: past it,
+    # the 8-day scan range goes back to the parent thread (msg-2950).
+    quota_observe_run_timeout_seconds: int = Field(default=300, gt=0)
 
     # Tier-C rules (六ヶ条) source: the spirrow-docs checkout Prismind syncs
     # (T-tierc-rules-served-by-magickit rev.2 msg-2476 §1). Empty dir = not
@@ -1107,6 +1127,20 @@ class Settings(BaseSettings):
                 flat_config["board_verimend_url"] = board.get("verimend_url") or ""
             if "verimend_timeout" in board:
                 flat_config["board_verimend_timeout"] = board.get("verimend_timeout")
+
+        if (quota_cfg := yaml_config.get("quota_observe")) is not None:
+            for yaml_key, fld in (
+                ("codex_mode", "quota_observe_codex_mode"),
+                ("codex_sessions_dir", "quota_observe_codex_sessions_dir"),
+                ("codex_quota_target", "quota_observe_codex_quota_target"),
+                ("codex_target_provisional", "quota_observe_codex_target_provisional"),
+                ("claude_quota_target", "quota_observe_claude_quota_target"),
+                ("host", "quota_observe_host"),
+                ("interval_minutes", "quota_observe_interval_minutes"),
+                ("run_timeout_seconds", "quota_observe_run_timeout_seconds"),
+            ):
+                if yaml_key in quota_cfg:
+                    flat_config[fld] = quota_cfg.get(yaml_key)
 
         if codepyxis_cfg := yaml_config.get("codepyxis"):
             if "socket" in codepyxis_cfg:
