@@ -416,6 +416,10 @@ async def test_new_database_checks_the_token_columns(pool):
                 conn.execute(sql, (arg,))
 
 
+def _squash(sql: str) -> str:
+    return " ".join(sql.split())
+
+
 def _table_sql(db: str) -> str:
     with sqlite3.connect(db) as conn:
         return conn.execute(
@@ -432,7 +436,11 @@ async def test_fresh_and_migrated_tables_declare_the_same_added_columns(tmp_path
         conn.execute(_OLD_TABLE)
     for db in (fresh, old):
         await ExecutorPoolStore(db, clock=Clock()).get_turn_request("none")
-    fresh_sql, old_sql = _table_sql(fresh), _table_sql(old)
+    # Whitespace is collapsed on both sides so a reflowed definition does not
+    # fail this structural check; constraint behaviour itself is pinned by
+    # the CHECK tests above (test_new_database_checks_the_token_columns and
+    # the old-database migration test), which stay the primary evidence.
+    fresh_sql, old_sql = _squash(_table_sql(fresh)), _squash(_table_sql(old))
     for _, ddl in store_module._ADDED_COLUMNS:
-        assert ddl in fresh_sql, ddl
-        assert ddl in old_sql, ddl
+        assert _squash(ddl) in fresh_sql, ddl
+        assert _squash(ddl) in old_sql, ddl
