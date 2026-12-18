@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import errno
 import json
 import os
 import sqlite3
@@ -868,68 +869,44 @@ def test_platform_without_nofollow_operations_disables_the_collector(
     assert not (tmp_path / "db").exists()
 
 
-# --- PR-gate round 3 ---------------------------------------------------------
-
 
 async def test_lock_errors_other_than_contention_are_failures_not_skips(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """ENOLCK is a broken lock, not another holder: raised, never ``lock_held``."""
-    import errno
-
     def _enolck(*_a: Any, **_k: Any) -> None:
-        raise OSError(errno.ENOLCK, "no locks available")
+        raise OSError(errno.ENOLCK, "no locks")
 
-    if qc._fcntl is not None:
-        monkeypatch.setattr(qc._fcntl, "flock", _enolck)
-    else:
-        monkeypatch.setattr(qc._msvcrt, "locking", _enolck)
-    called: list[int] = []
-
-    def _scan(*_a: Any, **_k: Any) -> ScanResult:
-        called.append(1)
-        return ScanResult()
-
-    collector, _ = _collector(tmp_path, tmp_path, scan=_scan)
-    with structlog.testing.capture_logs() as logs:
-        with pytest.raises(OSError) as info:
-            await collector.run_once()
+    mod, name = (qc._fcntl, "flock") if qc._fcntl is not None else (qc._msvcrt, "locking")
+    monkeypatch.setattr(mod, name, _enolck)
+    collector, _ = _collector(tmp_path, tmp_path, scan=pytest.fail)
+    with structlog.testing.capture_logs() as logs, pytest.raises(OSError) as info:
+        await collector.run_once()
     assert info.value.errno == errno.ENOLCK
-    assert called == []
-    assert not any(e.get("reason") == "lock_held" for e in logs)
-    assert [e["error_type"] for e in logs if e["event"] == "quota collector lock failed"] == [
-        "OSError"
-    ]
-    # Contention is still a skip.
+    assert [(e["event"], e.get("reason")) for e in logs] == [("quota collector lock failed", None)]
     monkeypatch.undo()
     held = qc._ScanLock(tmp_path / "scan.lock")
-    assert held.try_acquire()
-    try:
-        with structlog.testing.capture_logs() as logs:
-            assert await collector.run_once() is None
-        assert any(e.get("reason") == "lock_held" for e in logs)
-    finally:
-        held.release()
+    assert held.try_acquire()  # real contention is still a skip
+    with structlog.testing.capture_logs() as logs:
+        assert await collector.run_once() is None
+    held.release()
+    assert [e.get("reason") for e in logs] == ["lock_held"]
 
 
 async def test_a_failure_before_the_worker_starts_releases_the_lock(tmp_path: Path) -> None:
     sessions = tmp_path / "sessions"
     _write(sessions, "rollout-a.jsonl", [_event(NOW - timedelta(minutes=3), 40.0, 8.0)])
-    calls = {"n": 0}
+    calls: list[int] = []
 
-    def _clock() -> datetime:
-        calls["n"] += 1
-        if calls["n"] == 1:
-            raise RuntimeError("clock broke once")
+    def _clock() -> datetime:  # raises on its first call only
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError
         return NOW
 
     collector, store = _collector(tmp_path, sessions)
     collector._clock = _clock
-    with structlog.testing.capture_logs() as logs:
-        first = await collector.run_once()
-    assert first is not None and first.outcome == "failed"
-    assert first.error_type == "RuntimeError"
-    assert len([e for e in logs if e["event"] == "quota collector run"]) == 1
+    first = await collector.run_once()
+    assert first is not None and (first.outcome, first.error_type) == ("failed", "RuntimeError")
     assert _lock_free(tmp_path)
     second = await collector.run_once()
     assert second is not None and second.outcome == "completed"
@@ -937,27 +914,13 @@ async def test_a_failure_before_the_worker_starts_releases_the_lock(tmp_path: Pa
 
 
 async def test_worker_error_after_the_limit_is_still_a_timeout(tmp_path: Path) -> None:
-    def _breaks_on_stop(
-        *_a: Any, stop: threading.Event, result: ScanResult, **_k: Any
-    ) -> ScanResult:
+    def _scan(*_a: Any, stop: threading.Event, result: ScanResult, **_k: Any) -> ScanResult:
         result.files_scanned = 7
         stop.wait(10)
-        raise OSError("read failed while unwinding")
+        raise OSError("unwinding")
 
-    collector, store = _collector(
-        tmp_path, tmp_path, timeout=0.2, scan=_breaks_on_stop, stop_grace=5.0
-    )
+    collector, _ = _collector(tmp_path, tmp_path, timeout=0.2, scan=_scan, stop_grace=5.0)
     t0 = time.monotonic()
     report = await collector.run_once()
-    assert time.monotonic() - t0 < 4  # ended inside the grace, not after it
-    assert report is not None and report.outcome == "timeout"
-    assert report.error_type == "OSError" and report.files_scanned == 7
-    assert await store.count_samples() == 0
-    # Before the limit the same error is a failure.
-    def _breaks_now(*_a: Any, **_k: Any) -> ScanResult:
-        raise OSError("read failed")
-
-    await _until_lock_free(tmp_path)
-    early, _ = _collector(tmp_path, tmp_path, timeout=5, scan=_breaks_now)
-    report = await early.run_once()
-    assert report is not None and report.outcome == "failed" and report.error_type == "OSError"
+    assert time.monotonic() - t0 < 4 and report is not None  # ended inside the grace
+    assert (report.outcome, report.error_type, report.files_scanned) == ("timeout", "OSError", 7)

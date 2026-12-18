@@ -34,20 +34,16 @@ selected writes nothing (``::test_unreadable_file_makes_the_run_failed``).
 - the file scan runs in a worker thread, so the event loop serving HTTP keeps
   running while a scan is slow. Pinned by
   ``::test_slow_scan_does_not_block_the_event_loop``;
-- two scans never overlap. The exclusion is an OS file lock (``flock`` on
-  Linux, ``msvcrt.locking`` elsewhere) on a file next to the database, and it
-  is the worker thread that releases it, when the scan function has returned.
-  So a run that timed out or was cancelled leaves the lock held for as long as
-  its worker still runs, in this collector or any other, and the OS drops it
-  when the process exits. No lease, no renewal, no expiry. Pinned by
+- two scans never overlap: an OS file lock next to the database, released by
+  the worker thread when the scan has returned (or by the OS at process exit).
+  A timed-out or cancelled run's worker keeps it while it still runs. Pinned by
   ``::test_a_worker_that_outlives_its_run_keeps_every_other_run_out``,
   ``::test_cancelled_run_keeps_the_lock_until_the_worker_ends`` and
   ``::test_scan_lock_is_released_when_its_process_exits``;
 - one run has a time limit. At the limit the worker is told to stop (it checks
   at every directory, between files and between read chunks); the run waits
   at most ``stop_grace`` more for it and then ends as ``timeout`` either way,
-  even if the worker then raises some other error while it unwinds (that
-  error's type is recorded). Pinned by
+  even if the worker then raises (its error type is kept). Pinned by
   ``::test_run_past_the_time_limit_ends_as_timeout`` and
   ``::test_worker_error_after_the_limit_is_still_a_timeout``;
 - every failure (unreadable file, corrupt lines, DB write failure, timeout)
@@ -56,8 +52,6 @@ selected writes nothing (``::test_unreadable_file_makes_the_run_failed``).
 
 **Run log** (msg-2950, msg-12514 Obj-7-1): every run that took the lock logs
 exactly one record with files scanned, bytes, duration and the outcome --
-(the record is written with no ``await`` before it, so a cancellation cannot
-skip it)
 ``completed`` / ``failed`` / ``aborted`` / ``timeout``. The counts are the
 progress so far, so a run that timed out or was cancelled still reports what
 it had read. Pinned by ``::test_timeout_reports_the_progress_made`` and
@@ -144,10 +138,8 @@ MAX_LINE_BYTES = 4 << 20
 #: cancelled run does not wait: it signals the worker and re-raises at once.)
 STOP_GRACE_SECONDS = 5.0
 
-#: The errnos that mean "another holder has the lock" (``flock`` with
-#: ``LOCK_NB`` gives EWOULDBLOCK/EAGAIN; ``msvcrt.locking`` with ``LK_NBLCK``
-#: gives EACCES/EDEADLOCK). Any other failure (``ENOLCK`` and the like) is not
-#: contention and is raised. Pinned by ``tests/unit/test_quota_codex_collector.py::
+#: Errnos meaning "held by another"; any other lock error (ENOLCK, ...) is
+#: raised. Pinned by ``tests/unit/test_quota_codex_collector.py::
 #: test_lock_errors_other_than_contention_are_failures_not_skips``.
 _LOCK_CONTENDED = frozenset(
     e
@@ -591,7 +583,6 @@ class _ScanLock:
         self._path = path
         self._fd: int | None = None
         self._mu = threading.Lock()
-        #: Set once a worker owns the release; until then the run releases.
         self.handed_off = False
 
     def try_acquire(self) -> bool:
@@ -651,8 +642,6 @@ class CodexRolloutCollector:
         try:
             acquired = lock.try_acquire()
         except OSError as e:
-            # Not contention: the lock itself is broken. Say so, distinctly
-            # from ``lock_held``, and let the caller's failure handling see it.
             logger.warning("quota collector lock failed", error_type=type(e).__name__)
             raise
         if not acquired:
@@ -669,15 +658,12 @@ class CodexRolloutCollector:
             report.outcome = "failed"
             report.error_type = type(e).__name__
         finally:
-            # Until the worker has been submitted the lock is this run's; after
-            # that it is the worker's alone. ``release`` is idempotent, so a
-            # failure anywhere before submission cannot leave the lock held.
-            # Pinned by ``tests/unit/test_quota_codex_collector.py::
+            # The lock is the worker's once submitted, until then ours. Pinned by
+            # ``tests/unit/test_quota_codex_collector.py::
             # test_a_failure_before_the_worker_starts_releases_the_lock``.
             if not lock.handed_off:
                 lock.release()
-            # Nothing is awaited here, so a cancellation cannot skip the
-            # terminal record.
+            # Nothing is awaited here, so a cancellation cannot skip the record.
             report.duration_seconds = round(time.monotonic() - started, 3)
             level = logger.info if report.outcome == "completed" else logger.warning
             level("quota collector run", **report.log_fields())
@@ -728,10 +714,7 @@ class CodexRolloutCollector:
             if isinstance(exc, (ScanTimeoutError, ScanStoppedError)):
                 report.outcome = "timeout"
             elif timed_out:
-                # The limit was reached first: the run is a timeout however the
-                # worker then unwinds. Pinned by ``tests/unit/
-                # test_quota_codex_collector.py::
-                # test_worker_error_after_the_limit_is_still_a_timeout``.
+                # The limit came first (module doc).
                 report.outcome = "timeout"
                 report.error_type = type(exc).__name__
             else:
