@@ -121,6 +121,16 @@ async def test_contract_fixture_is_accepted_and_reads_back():
 
 
 @pytest.mark.asyncio
+async def test_duet_app_verdict_reads_back_unchanged():
+    """R-2a (d), T-magickit-embodiment-duet-app: Noether's ``duet_app``
+    verdict survives the material PUT -> GET round trip as given."""
+    r = await _put_material(spawn_blocked={"noether": "duet_app"})
+    assert r.status_code == 200, r.text
+    got = await _client_call("GET", f"/v1/decisions/{PROJECT}/{THREAD}/material")
+    assert got.json()["spawn_blocked"] == {"noether": "duet_app"}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "bad", [["fermi"], "fermi", {"fermi": 1}, {"fermi": None}, 3]
 )
@@ -279,6 +289,13 @@ def test_spawn_blocked_of_normalises_keys_and_separates_none_from_empty():
     assert decisions.spawn_blocked_of({"spawn_blocked": {}}) == {}
     assert decisions.spawn_blocked_of({}) is None
     assert decisions.spawn_blocked_of(None) is None
+
+
+def test_spawn_blocked_of_keeps_duet_app_value_while_normalising_key():
+    """R-2a (d): only the key is normalised; the ``duet_app`` value survives."""
+    assert decisions.spawn_blocked_of({"spawn_blocked": {"Noether": "duet_app"}}) == {
+        "noether": "duet_app"
+    }
 
 
 def test_ack_matches_by_normalised_key():
