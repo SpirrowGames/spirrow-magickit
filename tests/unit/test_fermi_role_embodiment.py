@@ -30,7 +30,8 @@ import pytest
 from magickit.config import Settings
 from magickit.mcp.tools import chatroom as chatroom_tools
 
-# D3 (Fermi msg-2262), split only at points where the original has no space,
+# D3 (Fermi msg-2262) plus the `duet_app` clause (T-magickit-embodiment-duet-app,
+# ruling spirrow-mindwire msg-11815), split only at points where the original has no space,
 # so the adjacent literals concatenate to the exact agreed text.
 D3_TEXT = (
     "Fermi の投稿には `role` と `embodiment` の明示が必要です"
@@ -38,7 +39,7 @@ D3_TEXT = (
     "`role` は投稿の内容で選びます。照合・計測・報告は `reviewer`、"
     "起票・提案・依頼は `proposer` です。`human` は使いません。"
     "`embodiment` は Claude Code なら `terminal_coding_agent`、"
-    "claude.ai なら `web_ai_chat` です。"
+    "claude.ai なら `web_ai_chat`、Claude Duet なら `duet_app` です。"
     "規則の全文は、Claude Code では `~/.claude/CLAUDE.md` の"
     "「Fermi: the `role` on chatroom posts」、"
     "claude.ai ではユーザー設定の同じ節にあります。"
@@ -503,6 +504,33 @@ async def test_mcp_post_declared_succeeds(world, tools) -> None:
 
 
 @pytest.mark.asyncio
+async def test_mcp_post_duet_app_is_forwarded_and_read_back_unchanged(world, tools) -> None:
+    """R-2a (a), T-magickit-embodiment-duet-app: a Fermi post declaring
+    ``embodiment=duet_app`` is accepted, handed to Conclair as ``duet_app``
+    and read back as ``duet_app`` -- no default replaces it on either path.
+
+    Evidence boundary: this shows Magickit forwards the value and reads it
+    back unchanged, checked against ``FakeConclair`` (Magickit's in-memory
+    stand-in for Conclair). It is not a cross-project integration test;
+    actual storage in Conclair is R-2b's evidence
+    (spirrow-conclair/T-conclair-embodiment-duet-app).
+    """
+    world.seed_thread()
+    result = await _mcp_post(tools, role="reviewer", embodiment="duet_app")
+    assert "error_type" not in result
+    sent = world.conclair.messages[-1]
+    assert (sent["author"], sent["role"], sent["embodiment"]) == (
+        "Fermi",
+        "reviewer",
+        "duet_app",
+    )
+    view = await tools["chatroom_get_thread"](project="p", thread_id="T-1")
+    assert "error_type" not in view
+    read_back = [m for m in view["messages"] if m["msg_id"] == sent["msg_id"]]
+    assert [m["embodiment"] for m in read_back] == ["duet_app"]
+
+
+@pytest.mark.asyncio
 async def test_mcp_post_other_author_unchanged(world, tools) -> None:
     world.seed_thread(owner="Bohr")
     result = await _mcp_post(tools, author="Bohr")
@@ -727,6 +755,26 @@ async def test_ui_post_declared_succeeds(world, client) -> None:
     )
     assert response.status_code == 200, response.text
     assert world.conclair.threads["T-1"]["msg_count"] == 2
+
+
+@pytest.mark.asyncio
+async def test_ui_post_duet_app_is_stored_as_given(world, client) -> None:
+    """R-2a (a), browser route: ``embodiment=duet_app`` reaches the (fake)
+    Conclair unchanged. Same evidence boundary as the MCP test above."""
+    world.seed_thread()
+    response = await client.post(
+        "/ui/projects/p/threads/T-1/messages",
+        data={
+            "type": "report",
+            "author": "Fermi",
+            "content": "c",
+            "role": "reviewer",
+            "embodiment": "duet_app",
+        },
+    )
+    assert response.status_code == 200, response.text
+    msg = world.conclair.messages[-1]
+    assert (msg["author"], msg["embodiment"]) == ("Fermi", "duet_app")
 
 
 @pytest.mark.asyncio

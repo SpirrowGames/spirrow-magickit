@@ -480,6 +480,23 @@ async def test_post_form_goes_through_the_gated_route_with_registered_identities
 
 
 @pytest.mark.asyncio
+async def test_post_form_offers_duet_app_embodiment(conclair):
+    """R-2a (c), T-magickit-embodiment-duet-app: the embodiment select lists
+    ``duet_app`` (from ``EMBODIMENTS``)."""
+    text = (await _get(f"/dashboard/chatroom/_thread?project={PROJECT}&thread=T-a")).text
+    form = text[text.index('<form id="chat-post"') :]
+    select = form[form.index('<select name="embodiment"') :]
+    select = select[: select.index("</select>")]
+    assert re.findall(r'<option value="([^"]*)">', select) == [
+        "",
+        "terminal_coding_agent",
+        "web_ai_chat",
+        "duet_app",
+        "unknown",
+    ]
+
+
+@pytest.mark.asyncio
 async def test_closed_thread_has_no_form(conclair):
     conclair.threads["T-a"][0]["status"] = "resolved"
     text = (await _get(f"/dashboard/chatroom/_thread?project={PROJECT}&thread=T-a")).text
