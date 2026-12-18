@@ -415,8 +415,8 @@ async def test_health_is_healthy_only_for_200_and_ok(
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(
-    not hasattr(asyncio, "start_unix_server"),
-    reason="no AF_UNIX server in asyncio on this platform (Windows); production is Linux",
+    sys.platform == "win32" or not hasattr(asyncio, "start_unix_server"),
+    reason="Requires asyncio Unix socket server support (unsupported on Windows); production is Linux",
 )
 async def test_health_over_a_real_unix_socket(tmp_path: Path) -> None:
     """The production transport (``uds=``), against a socket that answers HTTP."""
