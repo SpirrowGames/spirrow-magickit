@@ -272,14 +272,18 @@ class ExecutorPoolStore:
                 sync_failure TEXT
             )
         """)
-        await conn.execute("""
+        # The added columns' definitions come from ``_ADDED_COLUMNS``, the
+        # same text the migration below adds, so a fresh table and a migrated
+        # one cannot drift apart. Pin: test_fresh_and_migrated_tables_declare_the_same_added_columns.
+        added_columns = "".join(f"{ddl},\n" for _, ddl in _ADDED_COLUMNS)
+        await conn.execute(f"""
             CREATE TABLE IF NOT EXISTS turn_requests (
                 id            TEXT PRIMARY KEY,
                 project       TEXT NOT NULL,
                 thread_id     TEXT NOT NULL,
                 executor      TEXT NOT NULL,
                 tag           TEXT NOT NULL,
-                payload       TEXT NOT NULL DEFAULT '{}',
+                payload       TEXT NOT NULL DEFAULT '{{}}',
                 state         TEXT NOT NULL CHECK (state IN
                     ('queued','claimed','done','rejected','withdrawn','lost')),
                 reject_reason TEXT,
@@ -290,13 +294,7 @@ class ExecutorPoolStore:
                 instance_id   TEXT,
                 identity      TEXT,
                 finished_at   TEXT,
-                acked_at      TEXT CHECK (acked_at IS NULL OR state = 'done'),
-                origin        TEXT NOT NULL DEFAULT 'create'
-                    CHECK (origin IN ('create', 'withdraw')),
-                claim_token_hash TEXT CHECK (claim_token_hash IS NULL
-                    OR (state = 'claimed' AND length(claim_token_hash) = 64)),
-                completion_auth  TEXT CHECK (completion_auth IS NULL
-                    OR (completion_auth = 'token' AND state = 'done')),
+                {added_columns}
                 CHECK (state <> 'claimed' OR (claimed_at IS NOT NULL
                     AND heartbeat_at IS NOT NULL AND instance_id IS NOT NULL
                     AND identity IS NOT NULL)),

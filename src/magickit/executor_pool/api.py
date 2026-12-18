@@ -132,12 +132,24 @@ def redact_validation_errors(
     """Pure: the redacted form of FastAPI validation errors. Keeps ``type``
     and, as ``field``, the last ``loc`` element only when it is a declared
     name. Keeps nothing else: ``msg``, ``input``, ``ctx`` and ``url`` are
-    dropped. Unknown keys and list indexes become null."""
+    dropped. Unknown keys and list indexes become null.
+
+    An ``extra_forbidden`` error's last ``loc`` element is always the
+    request's own unknown key, never a declared field, so its ``field`` is
+    null whatever the key's spelling, even when it happens to equal a
+    ``loc`` source or a parameter name (``query``, ``executor``). Pin:
+    tests/unit/test_executor_pool_claim_token.py::test_unknown_key_named_like_a_declared_name_is_not_echoed."""
     out: list[dict[str, Any]] = []
     for err in errors:
         loc: Sequence[Any] = err.get("loc") or ()
         last = loc[-1] if loc else None
-        field = last if isinstance(last, str) and last in declared else None
+        field = (
+            last
+            if err.get("type") != "extra_forbidden"
+            and isinstance(last, str)
+            and last in declared
+            else None
+        )
         out.append({"type": str(err.get("type", "")), "field": field})
     return out
 

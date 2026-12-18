@@ -285,6 +285,35 @@ async def test_422_names_declared_fields_only(pool):
     assert r.json() == {"detail": [{"type": "greater_than_equal", "field": "limit"}]}
 
 
+@pytest.mark.parametrize(
+    "key", ["query", "body", "path", "header", "cookie", "request_id", "executor-x"])
+async def test_unknown_key_named_like_a_declared_name_is_not_echoed(pool, key):
+    """An unknown key spelt like a ``loc`` source or the route's own path
+    parameter (``request_id``) is still the request's own key: field is null."""
+    rid = await _claimed(pool)
+    token = pool.tokens[rid]
+    before = pool.row(rid)
+    r = await _post(pool, rid, "heartbeat", {"executor": "ex-a", "instance_id": "i",
+                                             "claim_token": token, key: 1})
+    assert r.status_code == 422, r.text
+    assert r.json() == {"detail": [{"type": "extra_forbidden", "field": None}]}
+    assert pool.row(rid) == before
+
+
+def test_redaction_nulls_extra_forbidden_even_for_a_declared_name():
+    declared = frozenset({"body", "query", "a"})
+    errors = [
+        {"type": "extra_forbidden", "loc": ("body", "query"), "input": 1},
+        {"type": "extra_forbidden", "loc": ("body", "a"), "input": 1},
+        {"type": "missing", "loc": ("body", "a")},
+    ]
+    assert redact_validation_errors(errors, declared) == [
+        {"type": "extra_forbidden", "field": None},
+        {"type": "extra_forbidden", "field": None},
+        {"type": "missing", "field": "a"},
+    ]
+
+
 def test_redaction_is_pure_and_keeps_type_and_declared_field_only():
     declared = frozenset({"body", "a"})
     errors = [
@@ -385,3 +414,25 @@ async def test_new_database_checks_the_token_columns(pool):
         ):
             with pytest.raises(sqlite3.IntegrityError, match="CHECK"):
                 conn.execute(sql, (arg,))
+
+
+def _table_sql(db: str) -> str:
+    with sqlite3.connect(db) as conn:
+        return conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='turn_requests'"
+        ).fetchone()[0]
+
+
+async def test_fresh_and_migrated_tables_declare_the_same_added_columns(tmp_path):
+    """Both installation paths take the added columns' text from
+    ``_ADDED_COLUMNS``; SQLite keeps an ``ADD COLUMN`` definition verbatim in
+    the table's stored SQL, so each definition must appear in both."""
+    fresh, old = str(tmp_path / "fresh.db"), str(tmp_path / "old.db")
+    with sqlite3.connect(old) as conn:
+        conn.execute(_OLD_TABLE)
+    for db in (fresh, old):
+        await ExecutorPoolStore(db, clock=Clock()).get_turn_request("none")
+    fresh_sql, old_sql = _table_sql(fresh), _table_sql(old)
+    for _, ddl in store_module._ADDED_COLUMNS:
+        assert ddl in fresh_sql, ddl
+        assert ddl in old_sql, ddl
