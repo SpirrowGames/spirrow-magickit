@@ -122,6 +122,15 @@ deploy:
   approver_logins:
     - "takayan0908@gmail.com"
 
+# 判例 (/dashboard/precedents) の承認・却下・取り下げ・昇格ができる tailnet ログイン。
+# deploy.approver_logins とは別の key (design v1 B-4, msg-2312): deploy の承認者を
+# 足しても、判例を承認できる人は広がらない。空 = ページは読み取り専用。
+# Takahito を入れたのは 2026-12-18 の本人の指示 (承認はほぼ使わない見込みだが、
+# 権限としては持っておく)。照合は deploy と同じ web/identity.py::is_approver。
+precedents:
+  approver_logins:
+    - "takayan0908@gmail.com"
+
 # close の carve-out (4) settled_disposition の closer allowlist。
 #
 # - Tier-C 裁定: mindwire T-done-disposition-auto-close msg-8589 (Takahito)。
