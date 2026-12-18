@@ -105,11 +105,13 @@ control), then tailnet.
 1. **OAuth**: remove the person's `google:<email>` line with Procedure A.
 2. **Check the running instance enforces that file.** Run steps 2 and 3 in
    **one** shell (the variables carry over). Both checks are mandatory and are
-   tied to the unit's current invocation, not only to a PID:
+   tied to the unit's current invocation, not only to a PID. The block sets
+   every variable steps 2 and 3 use, so a retry in a fresh shell starts here:
 
    ```bash
    set -euo pipefail
    UNIT=<magickit OAuth unit>
+   PY=<venv python of the Magickit service>
    INV=$(systemctl show -p InvocationID --value "$UNIT")
    [ -n "$INV" ] || exit 1
    PID=$(systemctl show -p MainPID --value "$UNIT")
@@ -162,7 +164,8 @@ control), then tailnet.
    [ "$(systemctl show -p MainPID --value "$UNIT")" = "$PID" ] || exit 1
    ```
 
-   If either differs, run steps 2 and 3 again.
+   If either differs (the `exit 1` ends the shell), run steps 2 and 3 again
+   from the start of step 2, in a new shell.
 
    Exit codes of the `--assert-absent` call: `0` = not in the list
    (`present: 0 of 1`), `1` = still listed (`present: 1 of 1`), `2` = invalid file or invalid input (stdin must hold
