@@ -22,10 +22,25 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from magickit.config import Settings
+from magickit.core import develop_pr_classify as dpc
 from magickit.core.pr_watch import PrSnapshot, PrWatchState
-from magickit.web import prs
+from magickit.web import develop_prs, prs
+
+HEADING = "保護されていない base 宛ての PR の要対応（develop など）"
 
 NOW = datetime(2026, 9, 29, 12, 0, 0, tzinfo=timezone.utc)
+
+
+@pytest.fixture(autouse=True)
+def _no_live_develop_reads(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No test here reaches GitHub, Conclair or mindwire: the develop reads
+    are replaced with "nothing in an unprotected base" unless a test
+    passes ``develop_reads`` itself."""
+
+    async def none(targets, settings):
+        return [], 0
+
+    monkeypatch.setattr(prs, "_default_develop_reads", none)
 
 
 def _iso(dt: datetime) -> str:
@@ -377,7 +392,7 @@ async def test_rate_capped_unapproved_prs_are_named_as_possibly_missing():
 # T-prs-merge-ready-lists-develop-base-gate-approvals, msg-1465 D-5 #1-#8.
 
 
-async def _overview_from_snapshots(snapshots, items, **settings):
+async def _overview_from_snapshots(snapshots, items, develop_reads=None, **settings):
     async def collect(repos, state):
         return (snapshots, [], set())
 
@@ -386,19 +401,29 @@ async def _overview_from_snapshots(snapshots, items, **settings):
         search_page=_search_returning(items),
         collect_snapshots=collect,
         state=PrWatchState(),
+        develop_reads=develop_reads,
     )
+
+
+def _develop_reads(*reads: develop_prs.DevelopRead, base_unread: int = 0):
+    async def reads_fn(targets, settings):
+        return list(reads), base_unread
+    return reads_fn
 
 
 async def test_approved_into_develop_is_the_loops_merge_not_a_human_click(
     client, monkeypatch
 ):
     # D-5 #1. SpirrowGames/Spirrow-VoxelWorld#359: base develop, gate APPROVE.
+    key = _key("Spirrow-VoxelWorld", 359)
     overview = await _overview_from_snapshots(
         [_snapshot("Spirrow-VoxelWorld", 359, approved=True,
                    head_ref="feature/x", base_ref="develop", head_in_base_repo=True)],
         [_item("Spirrow-VoxelWorld", 359, updated=NOW - timedelta(hours=1))],
+        develop_reads=_develop_reads(
+            develop_prs.DevelopRead(key, "develop", dpc.Classification(dpc.KIND_MERGE))
+        ),
     )
-    key = _key("Spirrow-VoxelWorld", 359)
     assert overview.approved == set()
     assert overview.loop_merge == {key}
     assert not any("ループ" in n for n in overview.notices)
@@ -415,8 +440,65 @@ async def test_approved_into_develop_is_the_loops_merge_not_a_human_click(
     monkeypatch.setattr(prs, "get_overview", fake_get)
     html = client.get("/dashboard/prs/_tables").text
     assert 'href="https://github.com/SpirrowGames/Spirrow-VoxelWorld/pull/359"' in html
-    assert "ループの merge 待ち 1 件" in html
+    assert f"{HEADING}1 件" in html
     assert ">gate 済</span>" not in html
+
+
+async def test_anyones_approve_into_develop_is_no_longer_the_loops_merge():
+    # T-pr-page-splits-loop-and-ownerless-waits: pr_watch's "approved at
+    # head" counts any reviewer; only the classifier's merge kind counts.
+    overview = await _overview_from_snapshots(
+        [_snapshot("r", 1, approved=True, base_ref="develop")], [_item("r", 1)],
+    )
+    assert overview.approved == set()
+    assert overview.loop_merge == set()
+
+
+async def test_loop_merge_is_merge_kind_only_and_base_unread_is_a_notice():
+    kinds = [dpc.KIND_MERGE, dpc.KIND_HOLD, dpc.KIND_CHANGES, dpc.KIND_CONFLICT,
+             dpc.KIND_HANDED, dpc.KIND_OWNED]
+    reads = [develop_prs.DevelopRead(_key("r", i), "develop", dpc.Classification(k))
+             for i, k in enumerate(kinds, 1)]
+    overview = await _overview_from_snapshots(
+        [], [_item("r", i) for i in range(1, 7)],
+        develop_reads=_develop_reads(*reads, base_unread=2),
+    )
+    assert overview.loop_merge == {_key("r", 1)}
+    assert any("2 件は PR を読めず" in n for n in overview.notices)
+
+
+def test_develop_list_shows_every_kind_but_owned(client, monkeypatch):
+    kinds = [dpc.KIND_MERGE, dpc.KIND_HOLD, dpc.KIND_CHANGES, dpc.KIND_CONFLICT,
+             dpc.KIND_HANDED, dpc.KIND_OWNED]
+    overview = _overview([_item("r", i, updated=NOW - timedelta(hours=7 - i))
+                          for i in range(1, 7)])
+    overview.develop = {
+        _key("r", i): develop_prs.DevelopRead(
+            _key("r", i), "release",
+            dpc.Classification(k, ("理由",), (("gate のレビュー", "https://gh/x"),)))
+        for i, k in enumerate(kinds, 1)
+    }
+    ctx = prs.build_context(overview, [], _settings(), now=NOW)
+    assert [i.classification.kind for i in ctx["develop"]] == kinds[:5]
+
+    async def fake_get(settings):
+        return overview, []
+
+    monkeypatch.setattr(prs, "get_overview", fake_get)
+    html = client.get("/dashboard/prs/_tables").text
+    assert f"{HEADING}5 件" in html
+    assert "<code>release</code>" in html
+    assert 'href="https://gh/x"' in html
+    assert "人に引き渡し済み" in html
+
+
+async def test_develop_read_failure_keeps_the_other_tables():
+    async def boom(targets, settings):
+        raise RuntimeError("down")
+
+    overview = await _overview_from_snapshots([], [_item("r", 1)], develop_reads=boom)
+    assert overview.develop == {} and overview.loop_merge == set()
+    assert any("保護されていない base 宛ての PR を読めません" in n for n in overview.notices)
 
 
 async def test_approved_into_main_is_still_gate_done():
@@ -458,7 +540,7 @@ async def test_protected_set_is_the_dispatchers_env(monkeypatch):
         [_item("r", 1), _item("r", 2)],
     )
     assert overview.approved == {_key("r", 1)}
-    assert overview.loop_merge == {_key("r", 2)}
+    assert overview.loop_merge == set()
 
 
 async def test_release_and_asked_rows_are_unchanged_by_the_base_rule():
@@ -523,7 +605,7 @@ def test_no_loop_merge_renders_no_alert(client, monkeypatch):
 
     monkeypatch.setattr(prs, "get_overview", fake_get)
     html = client.get("/dashboard/prs/_tables").text
-    assert "ループの merge 待ち" not in html
+    assert HEADING not in html
     assert "prs-loop-merge" not in html
 
 
@@ -542,7 +624,7 @@ def test_fresh_loop_merge_does_not_say_investigate(client, monkeypatch):
 
     monkeypatch.setattr(prs, "get_overview", fake_get)
     html = client.get("/dashboard/prs/_tables").text
-    assert "ループの merge 待ち 1 件" in html
+    assert f"{HEADING}1 件" in html
     assert "要調査" not in html
 
 
@@ -579,6 +661,9 @@ async def test_loop_merge_heading_names_the_configured_protected_set(client, mon
          _snapshot("r", 10, approved=True, base_ref="main")],
         [_item("r", 9, updated=now - timedelta(hours=1)),
          _item("r", 10, updated=now - timedelta(hours=1))],
+        develop_reads=_develop_reads(
+            develop_prs.DevelopRead(_key("r", 9), "develop", dpc.Classification(dpc.KIND_MERGE))
+        ),
     )
     assert overview.loop_merge == {_key("r", 9)}
     assert overview.approved == {_key("r", 10)}
@@ -590,8 +675,8 @@ async def test_loop_merge_heading_names_the_configured_protected_set(client, mon
 
     monkeypatch.setattr(prs, "get_overview", fake_get)
     html = client.get("/dashboard/prs/_tables").text
-    assert "ループの merge 待ち 1 件" in html
-    assert "protected（<code>main, prod</code>）以外の base 宛てで gate 済" in html
+    assert f"{HEADING}1 件" in html
+    assert "protected（<code>main, prod</code>）以外の base 宛てで" in html
 
 
 async def test_search_failure_raises_rather_than_returning_empty():
@@ -616,7 +701,8 @@ def _overview(
         notices=[],
         mergeable=set(mergeable) | set(approved) | set(loop_merge),
         release=dict(release or {}),
-        loop_merge=set(loop_merge),
+        develop={k: develop_prs.DevelopRead(k, "develop", dpc.Classification(dpc.KIND_MERGE))
+                 for k in loop_merge},
     )
 
 
