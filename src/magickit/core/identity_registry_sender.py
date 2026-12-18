@@ -26,9 +26,17 @@ How this module meets it:
   guaranteed (v0.8 Obj-7-1).
 * **Persist, then PUT.** The generation and hash are written to the state file
   before the PUT, so a crash between the two resends the same generation with
-  the same list. ``pending`` (in memory only) stays ``True`` until a 2xx confirms
-  the generation; while it is ``True`` every poll resends the same generation.
-  A process starts with ``pending=True``, which is the start-up resend.
+  the same list. ``pending`` (in memory only) is set ``True``
+  immediately before every PUT attempt -- the 10-minute resend included -- and
+  cleared only when a 2xx (or a recovery GET) confirms the generation; while it
+  is ``True`` every poll resends the same generation. A process starts with
+  ``pending=True``, which is the start-up resend. Pinned by
+  tests/unit/test_identity_registry_sender.py::test_failed_periodic_resend_sets_pending.
+* **Generation bound.** A bump past ``GENERATION_MAX`` is never persisted or
+  sent: the existing valid state is kept and the poll reports
+  ``generation_exhausted``. Pinned by
+  tests/unit/test_identity_registry_sender.py::test_generation_exhausted_on_change_keeps_state
+  and ::test_generation_exhausted_on_recovery_keeps_state.
 * **Fail closed.** A Prismind failure, an empty list, or any name outside
   Conclair's ``IDENTIFIER_RE`` aborts that poll's PUT entirely -- no name is
   dropped individually, so the copy is never shrunk by a bad record (v0.6
@@ -38,7 +46,14 @@ How this module meets it:
   ``GET /v1/identities``. Same hash: persist Conclair's generation and hash and
   clear ``pending`` (Einstein's v0.8 advisory: the GET confirmed the sync). Different:
   renumber to Conclair's generation + 1, persist, PUT once. It never renumbers
-  from the PUT response alone.
+  from the PUT response alone. A GET whose generation is outside
+  ``1..GENERATION_MAX`` or whose ``names_sha256`` is not a 64-hex digest
+  establishes neither branch: the recovery fails and no state changes. Pinned by
+  tests/unit/test_identity_registry_sender.py::test_malformed_recovery_snapshot_changes_nothing.
+* **Logs carry no identity values.** Source failures are logged by exception
+  class only, and the Prismind adapter's exceptions carry only a failure
+  category. Pinned by
+  tests/unit/test_identity_registry_sender.py::test_source_failure_logs_no_identity_value.
 
 Chatroom producer note (OBL-CHATROOM-PRODUCER-READER-SURFACE): this module
 posts nothing into a chatroom thread. Its only output besides the PUT is the
@@ -70,6 +85,20 @@ IDENTIFIER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}", re.ASCII)
 GENERATION_MAX = 2**63 - 1
 
 CONFLICT_ERROR_TYPE = "RegistryGenerationConflict"
+
+_SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}", re.ASCII)
+
+
+def _valid_generation(value: object) -> bool:
+    return (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and 1 <= value <= GENERATION_MAX
+    )
+
+
+def _valid_sha256(value: object) -> bool:
+    return isinstance(value, str) and _SHA256_HEX_RE.fullmatch(value) is not None
 
 
 def names_sha256(names: Iterable[str]) -> str:
@@ -109,12 +138,17 @@ class StateFile:
     def load(self) -> SyncState | None:
         """The stored state, or ``None`` when absent or unreadable.
 
-        An unreadable file is treated like a lost one: the next PUT then meets
-        a 409 or a stale answer and the recovery path renumbers from Conclair.
+        An unreadable file (including bytes that are not UTF-8) is treated like
+        a lost one: the next PUT then meets a 409 or a stale answer and the
+        recovery path renumbers from Conclair. Pinned by
+        tests/unit/test_identity_registry_sender.py::test_non_utf8_state_file_recovers.
         """
         try:
             raw = self.path.read_text(encoding="utf-8")
         except FileNotFoundError:
+            return None
+        except UnicodeDecodeError:
+            logger.warning("identity sync state corrupt", path=str(self.path))
             return None
         except OSError as e:
             logger.warning("identity sync state unreadable", path=str(self.path), error=str(e))
@@ -126,12 +160,7 @@ class StateFile:
         except (ValueError, KeyError, TypeError):
             logger.warning("identity sync state corrupt", path=str(self.path))
             return None
-        if (
-            not isinstance(generation, int)
-            or isinstance(generation, bool)
-            or not 1 <= generation <= GENERATION_MAX
-            or not isinstance(sha, str)
-        ):
+        if not _valid_generation(generation) or not _valid_sha256(sha):
             logger.warning("identity sync state corrupt", path=str(self.path))
             return None
         return SyncState(generation=generation, sha256=sha)
@@ -243,7 +272,10 @@ class IdentityRegistrySender:
         try:
             names = await self._source()
         except Exception as e:  # noqa: BLE001 -- any source failure is fail-closed
-            logger.warning("identity sync: list_identities failed", error=str(e))
+            # Class name only: a source's message may quote identity records.
+            logger.warning(
+                "identity sync: list_identities failed", error_type=type(e).__name__
+            )
             return None
         if not names:
             logger.warning("identity sync: empty identity list, not sending")
@@ -259,7 +291,7 @@ class IdentityRegistrySender:
             return None
         return sorted(set(names))
 
-    def _confirm(self, state: SyncState) -> None:
+    def _confirm(self) -> None:
         self.pending = False
         self._last_confirmed_at = self._clock()
 
@@ -273,6 +305,9 @@ class IdentityRegistrySender:
         state = self._state_file.load()
         if state is None or state.sha256 != sha:
             generation = (state.generation if state else 0) + 1
+            if generation > GENERATION_MAX:
+                logger.error("identity sync: generation exhausted, not sending")
+                return "generation_exhausted"
             state = SyncState(generation=generation, sha256=sha)
             self._state_file.save(state)
             self.pending = True
@@ -283,6 +318,8 @@ class IdentityRegistrySender:
         return await self._put(state, names, recover=True)
 
     async def _put(self, state: SyncState, names: list[str], *, recover: bool) -> str:
+        # Unconfirmed from here until a 2xx says otherwise (periodic resend too).
+        self.pending = True
         try:
             resp = await self._conclair.put_identities(
                 generation=state.generation, names=names
@@ -310,7 +347,7 @@ class IdentityRegistrySender:
             )
             return "put_unconfirmed"
         if stored == state.generation:
-            self._confirm(state)
+            self._confirm()
             return "applied" if resp["applied"] else "resend"
         if stored > state.generation:
             return await self._recover("stale") if recover else "recovery_failed"
@@ -338,19 +375,21 @@ class IdentityRegistrySender:
         if (
             not isinstance(view, dict)
             or "error_type" in view
-            or not isinstance(stored_gen, int)
-            or isinstance(stored_gen, bool)
+            or not _valid_generation(stored_gen)
+            or not _valid_sha256(stored_sha)
         ):
             logger.warning("identity sync: GET /v1/identities unusable")
             return "recovery_failed"
         if stored_sha == sha:
             state = SyncState(generation=stored_gen, sha256=sha)
             self._state_file.save(state)
-            self._confirm(state)
+            self._confirm()
             return "recovered_in_sync"
+        if stored_gen >= GENERATION_MAX:
+            logger.error("identity sync: generation exhausted, not renumbering")
+            return "generation_exhausted"
         state = SyncState(generation=stored_gen + 1, sha256=sha)
         self._state_file.save(state)
-        self.pending = True
         result = await self._put(state, names, recover=False)
         return "recovered" if result in ("applied", "resend") else result
 

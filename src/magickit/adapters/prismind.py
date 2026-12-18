@@ -300,9 +300,18 @@ def parse_list_identities(response: Any) -> list[str]:
     ``RuntimeError`` on any deviation instead of skipping the odd record: a
     dropped record would shrink the list the sender pushes to Conclair.
     Pinned by tests/unit/test_identity_registry_sender.py::test_prismind_list_identities_contract.
+
+    The exception message names only a failure category and positions, never
+    a response value, so an identity record cannot reach a log through it.
+    Pinned by
+    tests/unit/test_identity_registry_sender.py::test_list_identities_errors_carry_no_identity_value.
     """
-    if not isinstance(response, dict) or response.get("success") is not True:
-        raise RuntimeError(f"list_identities unusable: {response!r:.300}")
+    if not isinstance(response, dict):
+        raise RuntimeError(
+            f"list_identities unusable: response is {type(response).__name__}, not dict"
+        )
+    if response.get("success") is not True:
+        raise RuntimeError("list_identities unusable: 'success' is not true")
     records = response.get("identities")
     if not isinstance(records, list):
         raise RuntimeError("list_identities unusable: 'identities' is not a list")
@@ -1598,7 +1607,8 @@ class PrismindAdapter(MCPBaseAdapter):
         """
         success, result = await self._call_tool_safe("list_identities", {})
         if not success:
-            raise RuntimeError(f"list_identities failed: {result}")
+            # The transport error text is not echoed (it may quote a response).
+            raise RuntimeError("list_identities failed: tool call error")
         return parse_list_identities(self._parse_json_result(result))
 
     async def upsert_identity(

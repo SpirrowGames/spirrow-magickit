@@ -16,8 +16,14 @@ What is pinned here:
   commit is accepted as a resend without a bump;
 - a Prismind failure, an empty list, and a list with one bad name send nothing;
 - 409 and stale recover by re-reading both sides; a matching hash persists
-  Conclair's generation and clears ``pending``; an old list never overwrites
-  a newer one;
+  Conclair's generation and clears ``pending``; a sender holding an old
+  generation writes only after re-reading both sides, and then only at
+  Conclair's generation + 1; a malformed GET snapshot changes nothing;
+- every PUT attempt, the periodic resend included, sets ``pending`` until
+  confirmed; a generation bump past ``GENERATION_MAX`` is refused;
+- a state file that is not UTF-8 is treated as lost;
+- no identity value reaches the log from a Prismind failure;
+- the name check agrees with Conclair's ``IDENTIFIER_RE`` at its boundaries;
 - a process without the lock sends nothing; a second process cannot take it;
 - a change made by a process that does not hold the lock is pushed by the
   holder on its next poll;
@@ -34,13 +40,16 @@ from typing import Any
 
 import httpx
 import pytest
+import structlog
 
-from magickit.adapters.prismind import parse_list_identities
+from magickit.adapters.prismind import PrismindAdapter, parse_list_identities
 from magickit.core.identity_registry_sender import (
+    GENERATION_MAX,
     IdentityRegistrySender,
     ProcessLock,
     StateFile,
     SyncState,
+    invalid_name_indexes,
     names_sha256,
 )
 
@@ -312,7 +321,9 @@ async def test_stale_sender_with_old_list_does_not_overwrite_newer(tmp_path: Pat
     assert state.load() == SyncState(7, names_sha256(newer))
 
 
-async def test_stale_sender_with_stale_reread_never_writes_old_list(tmp_path: Path) -> None:
+async def test_stale_sender_rereads_then_writes_current_list_at_next_generation(
+    tmp_path: Path,
+) -> None:
     conclair = FakeConclair()
     newer = ["Bohr", "Einstein"]
     conclair.generation, conclair.sha, conclair.names = 7, names_sha256(newer), newer
@@ -420,3 +431,156 @@ def test_sync_is_off_by_default_and_read_from_yaml(
     assert s.conclair_identity_sync_state_path == "x/s.json"
     assert s.conclair_identity_sync_poll_seconds == 15
     assert s.conclair_identity_sync_resend_seconds == 300
+
+
+async def test_failed_periodic_resend_sets_pending(tmp_path: Path) -> None:
+    sender, _, conclair, _, clock = make(tmp_path, ["Bohr"])
+    assert await sender.tick() == "applied"
+    assert sender.pending is False
+    clock.now += 601
+    conclair.fail_next = "after"
+    assert await sender.tick() == "put_unconfirmed"
+    assert sender.pending is True
+    clock.now += 30
+    assert await sender.tick() == "resend"
+    assert sender.pending is False
+    assert [g for g, _ in conclair.puts] == [1, 1, 1]
+
+
+async def test_generation_exhausted_on_change_keeps_state(tmp_path: Path) -> None:
+    sender, _, conclair, state, _ = make(tmp_path, ["Bohr", "Einstein"])
+    exhausted = SyncState(GENERATION_MAX, names_sha256(["Bohr"]))
+    state.save(exhausted)
+    assert await sender.tick() == "generation_exhausted"
+    assert conclair.puts == []
+    assert state.load() == exhausted
+
+
+async def test_generation_exhausted_on_recovery_keeps_state(tmp_path: Path) -> None:
+    conclair = FakeConclair()
+    conclair.generation, conclair.sha, conclair.names = (
+        GENERATION_MAX, names_sha256(["Old"]), ["Old"],
+    )
+    sender, _, _, state, _ = make(tmp_path, ["Bohr"], conclair=conclair)
+    before = SyncState(3, names_sha256(["Bohr"]))
+    state.save(before)
+    assert await sender.tick() == "generation_exhausted"  # stale -> recovery
+    assert [g for g, _ in conclair.puts] == [3]
+    assert state.load() == before
+    assert conclair.names == ["Old"]
+
+
+class SnapshotConclair(FakeConclair):
+    def __init__(self, snapshot: Any) -> None:
+        super().__init__()
+        self.snapshot = snapshot
+
+    async def get_identities(self) -> Any:
+        return self.snapshot
+
+
+@pytest.mark.parametrize(
+    "snapshot",
+    [
+        {"generation": 7},
+        {"generation": 7, "names_sha256": None},
+        {"generation": 7, "names_sha256": "abc"},
+        {"generation": 7, "names_sha256": "A" * 64},
+        {"generation": 0, "names_sha256": "a" * 64},
+        {"generation": -5, "names_sha256": "a" * 64},
+        {"generation": GENERATION_MAX + 1, "names_sha256": "a" * 64},
+        {"generation": True, "names_sha256": "a" * 64},
+    ],
+)
+async def test_malformed_recovery_snapshot_changes_nothing(
+    tmp_path: Path, snapshot: dict[str, Any]
+) -> None:
+    conclair = SnapshotConclair(snapshot)
+    conclair.generation, conclair.sha, conclair.names = 7, names_sha256(["Old"]), ["Old"]
+    sender, _, _, state, _ = make(tmp_path, ["Bohr"], conclair=conclair)
+    before = SyncState(3, names_sha256(["Bohr"]))
+    state.save(before)
+    assert await sender.tick() == "recovery_failed"
+    assert [g for g, _ in conclair.puts] == [3]
+    assert state.load() == before
+    assert sender.pending is True
+
+
+async def test_non_utf8_state_file_recovers(tmp_path: Path) -> None:
+    sender, _, conclair, state, _ = make(tmp_path, ["Bohr"])
+    state.path.write_bytes(b"\xff\xfe{")
+    assert state.load() is None
+    assert await sender.tick() == "applied"
+    assert state.load() == SyncState(1, names_sha256(["Bohr"]))
+    assert conclair.generation == 1
+
+
+SENTINEL = "private-sentinel-identity"
+
+
+def test_list_identities_errors_carry_no_identity_value() -> None:
+    for bad in (
+        {"success": False, "identities": [{"identity_name": SENTINEL}]},
+        {"success": True, "identities": [{"identity_name": SENTINEL}, {"name": SENTINEL}]},
+        [SENTINEL],
+        SENTINEL,
+    ):
+        with pytest.raises(RuntimeError) as exc:
+            parse_list_identities(bad)
+        assert SENTINEL not in str(exc.value)
+
+
+async def test_adapter_transport_failure_carries_no_identity_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter = PrismindAdapter(sse_url="http://127.0.0.1:1/sse")
+
+    async def failing(name: str, arguments: dict[str, Any]) -> tuple[bool, Any]:
+        return False, f"bad response: {SENTINEL}"
+
+    monkeypatch.setattr(adapter, "_call_tool_safe", failing)
+    with pytest.raises(RuntimeError) as exc:
+        await adapter.list_identities()
+    assert SENTINEL not in str(exc.value)
+
+
+async def test_source_failure_logs_no_identity_value(tmp_path: Path) -> None:
+    sender, _, conclair, _, _ = make(tmp_path, ["Bohr"])
+
+    async def leaky() -> list[str]:
+        raise RuntimeError(f"upstream said {SENTINEL}")
+
+    sender._source = leaky  # type: ignore[assignment]
+    with structlog.testing.capture_logs() as logs:
+        assert await sender.tick() == "source_unusable"
+    assert logs
+    assert SENTINEL not in repr(logs)
+    assert conclair.puts == []
+
+
+#: Receiver-side boundary vectors for Conclair's ``api.relay.IDENTIFIER_RE``
+#: (``[A-Za-z0-9][A-Za-z0-9._-]{0,199}``, ASCII, fullmatch). If either side's
+#: rule changes, this table is where the drift shows.
+@pytest.mark.parametrize(
+    ("name", "accepted"),
+    [
+        ("a", True),
+        ("0", True),
+        ("a" * 200, True),
+        ("a" * 201, False),
+        ("a.b_c-d", True),
+        ("a-", True),
+        (".a", False),
+        ("_a", False),
+        ("-a", False),
+        ("", False),
+        ("a b", False),
+        ("a\n", False),
+        ("a\r", False),
+        ("\u00e9", False),
+        ("a\u00e9", False),
+        ("a/b", False),
+    ],
+)
+def test_name_check_matches_conclair_identifier_boundaries(name: str, accepted: bool) -> None:
+    assert (invalid_name_indexes([name]) == []) is accepted
