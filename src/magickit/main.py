@@ -14,6 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from magickit import __version__
+from magickit.adapters.prismind import set_prismind_entry_point
 from magickit.api.routes import router, set_dependencies
 from magickit.api.routes_v2 import router as router_v2, set_v2_dependencies
 from magickit.api.websocket import router as ws_router, broadcast_to_project
@@ -306,6 +307,9 @@ def create_app() -> FastAPI:
     # Q-1 (r2 Obj-1-6): inconsistent Prismind endpoint settings stop startup
     # here rather than at the first Prismind call.
     settings.prismind_endpoint_resolved()
+    # Q-1 (r4 §2.3): the entry point named in the ``prismind.call`` log
+    # (the REST API and the web dashboard share this process).
+    set_prismind_entry_point("api-web")
 
     app = FastAPI(
         title="Spirrow-Magickit",

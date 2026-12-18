@@ -47,6 +47,8 @@ from magickit.mcp.tools import (
     tierc_rules,
     verimend,
 )
+from magickit.adapters.prismind import set_prismind_entry_point
+from magickit.mcp.prismind_meta_guard import PrismindReservedMetaMiddleware
 from magickit.utils.logging import configure_logging, get_logger
 
 logger = get_logger(__name__)
@@ -150,6 +152,11 @@ into optimized workflows. Use these tools when you need multi-service operations
 rather than calling individual services separately.""",
         auth=_build_auth_provider(),
     )
+
+    # Q-1 (r1 §3-6): ``prismind/*`` in an inbound ``_meta`` is refused.
+    mcp.add_middleware(PrismindReservedMetaMiddleware())
+    # Q-1 (r4 §2.3): the entry point named in the ``prismind.call`` log.
+    set_prismind_entry_point("mcp-tailnet" if auth_disabled() else "mcp-oauth")
 
     # Register tools from modules
     health.register_tools(mcp, settings)
