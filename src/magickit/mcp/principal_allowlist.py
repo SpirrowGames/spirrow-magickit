@@ -1,7 +1,7 @@
 """OAuth principal allowlist (T-oauth-principal-allowlist, design v6 msg-3064).
 
-Every MCP request on the authenticated (OAuth) instance is checked against an
-explicit list of ``google:<email>`` principals kept in one host file
+The eight ``on_request`` MCP methods (listed below) on the authenticated
+(OAuth) instance are checked against an explicit list of ``google:<email>`` principals kept in one host file
 (``Settings.oauth_principals_file``, env ``MAGICKIT_OAUTH_PRINCIPALS_FILE``).
 
 - The file is read on every request; nothing is cached (Obj-1-1), so a
@@ -11,7 +11,7 @@ explicit list of ``google:<email>`` principals kept in one host file
   and tests/unit/test_principal_allowlist_integration.py::test_removed_principal_refused_same_token.
 - Fail-closed: no file configured, a missing or unreadable file, one invalid
   line, zero principals, or no verified principal on the request -- each one
-  refuses the request. Pinned by
+  refuses the request (one of the eight methods below; nothing else). Pinned by
   tests/unit/test_principal_allowlist.py::test_refusal_fail_closed.
 - Scope of the guarantee (Obj-1-2, Obj-2-3): the eight methods FastMCP 2.14.3
   routes through ``on_request`` -- ``initialize``, ``tools/list``,
@@ -39,6 +39,7 @@ import sys
 from collections.abc import Iterable
 from typing import Any
 
+import anyio
 from fastmcp.server.middleware import Middleware, MiddlewareContext
 from mcp.shared.exceptions import McpError
 from mcp.types import INVALID_REQUEST, ErrorData
@@ -162,8 +163,11 @@ class PrincipalAllowlistMiddleware(Middleware):
         self._path = settings.oauth_principals_file
 
     async def on_request(self, context: MiddlewareContext, call_next):  # type: ignore[override]
+        # The principal is read here, on the request's own context; the file
+        # read and parse run on a worker thread so a slow filesystem does not
+        # stall the event loop. Still read on every request (no cache).
         principal = current_principal()
-        reason = allowlist_refusal(principal, self._path)
+        reason = await anyio.to_thread.run_sync(allowlist_refusal, principal, self._path)
         if reason is not None:
             logger.warning(
                 "oauth principal refused",
@@ -184,16 +188,28 @@ def relay_unlisted_warning(settings: Settings) -> str | None:
     try:
         allowed = load_allowlist(settings.oauth_principals_file)
     except AllowlistError as e:
-        return f"oauth principal allowlist unusable, every OAuth MCP request will be refused: {e}"
+        return (
+            "oauth principal allowlist unusable, every allowlist-protected MCP method "
+            f"(the eight on_request methods) will be refused: {e}"
+        )
     relay = settings.chatroom_relay_principal
     if relay and relay not in allowed:
         return "chatroom_relay_principal is configured but not in the OAuth principal allowlist"
     return None
 
 
+#: Logged once by ``install()`` after the middleware is added. The runbook
+#: (Procedure B step 2) looks for this event in the running process's journal
+#: as evidence that the running release has the allowlist active. Pinned by
+#: tests/unit/test_principal_allowlist.py::test_install_logs_activation_event.
+ACTIVATION_EVENT = "oauth principal allowlist active"
+
+
 def install(mcp: Any, settings: Settings) -> None:
     """Add the middleware and log the startup check. OAuth instance only."""
     mcp.add_middleware(PrincipalAllowlistMiddleware(settings))
+    # Warning level so the event survives a production log level up to WARNING.
+    logger.warning(ACTIVATION_EVENT, path=settings.oauth_principals_file)
     warning = relay_unlisted_warning(settings)
     if warning is not None:
         logger.warning(warning)
@@ -210,8 +226,10 @@ def main(argv: list[str] | None = None, *, stdin: Any = None, stdout: Any = None
     """``--check <path> [--assert-absent]``.
 
     Prints only counts and errors with line numbers, never a principal.
-    ``--assert-absent`` reads exactly one valid principal from stdin (counted
-    before de-duplication); anything else is ``invalid input`` (exit 2).
+    ``--assert-absent`` reads stdin, which must be exactly one physical line
+    (an LF or CRLF terminator is allowed) holding one valid principal. Blank
+    lines, comment lines and any second line make it ``invalid input``
+    (exit 2), even though the allowlist file itself skips them.
     Exit 1 when that principal is still listed, 0 when it is not.
     """
     stdin = sys.stdin if stdin is None else stdin
@@ -230,14 +248,17 @@ def main(argv: list[str] | None = None, *, stdin: Any = None, stdout: Any = None
     if not args.assert_absent:
         return EXIT_OK
 
-    try:
-        targets = parse_lines(stdin.read().splitlines())
-    except AllowlistError:
-        targets = []
-    if len(targets) != 1:
+    lines = stdin.read().splitlines()
+    target: str | None = None
+    if len(lines) == 1:
+        try:
+            target = parse_principal_line(lines[0])
+        except ValueError:
+            target = None
+    if target is None:
         print("invalid input", file=stdout)
         return EXIT_INVALID
-    present = 1 if targets[0] in allowed else 0
+    present = 1 if target in allowed else 0
     print(f"present: {present} of 1", file=stdout)
     return EXIT_PRESENT if present else EXIT_OK
 

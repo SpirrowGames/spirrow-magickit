@@ -28,6 +28,7 @@ from magickit.config import Settings
 from magickit.mcp.tools import chatroom as chatroom_tools
 from magickit.mcp.tools import codepyxis
 from magickit.mcp.tools import health as health_tools
+from tests.unit._oauth_allowlist import allow_in_memory_principal
 
 SOCKET = "/run/codepyxis-test/codepyxis.sock"
 PRINCIPAL = "google:someone@example.com"
@@ -525,15 +526,8 @@ def _set_auth_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, authentica
         monkeypatch.setenv("JWT_SIGNING_KEY", secrets.token_hex(32))
         monkeypatch.setenv("MAGICKIT_OAUTH_STORAGE_DIR", str(tmp_path / "oauth"))
         monkeypatch.setenv("MAGICKIT_CONCLAIR_PRINCIPAL_SOCKET", "")
-        # T-oauth-principal-allowlist: the in-memory client carries no token,
-        # so stand in a listed principal for the entry check; the allowlist
-        # file itself is real and read on every request.
-        allowlist = tmp_path / "oauth-principals"
-        allowlist.write_text(PRINCIPAL + "\n", encoding="utf-8")
-        monkeypatch.setenv("MAGICKIT_OAUTH_PRINCIPALS_FILE", str(allowlist))
-        from magickit.mcp import principal_allowlist
-
-        monkeypatch.setattr(principal_allowlist, "current_principal", lambda: PRINCIPAL)
+        # T-oauth-principal-allowlist: list a principal for the entry check.
+        allow_in_memory_principal(monkeypatch, tmp_path, PRINCIPAL)
     else:
         monkeypatch.setenv("MAGICKIT_AUTH_DISABLED", "1")
 

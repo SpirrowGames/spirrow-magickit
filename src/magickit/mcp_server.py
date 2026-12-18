@@ -149,9 +149,9 @@ rather than calling individual services separately.""",
         auth=_build_auth_provider(),
     )
 
-    # T-oauth-principal-allowlist: on the OAuth instance every MCP request
-    # (the eight on_request methods; see magickit.mcp.principal_allowlist)
-    # is checked against the principal allowlist file. Added first, so it is
+    # T-oauth-principal-allowlist: on the OAuth instance the eight
+    # on_request MCP methods (see magickit.mcp.principal_allowlist) are
+    # checked against the principal allowlist file. Added first, so it is
     # the outermost middleware and wraps every tool registered below,
     # github dispatch and the M-4 relay confinement included. The tailnet
     # instance is unchanged: its trust boundary is the tailnet.

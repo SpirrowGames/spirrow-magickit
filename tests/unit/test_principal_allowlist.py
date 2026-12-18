@@ -264,3 +264,64 @@ def test_assert_absent_requires_exactly_one_valid_principal(tmp_path: Path, stdi
     assert code == 2
     assert out.endswith("invalid input\n")
     assert "alice" not in out
+
+
+@pytest.mark.parametrize(
+    "stdin",
+    [
+        f"# intended target\n{ALICE}\n",
+        f"\n{ALICE}\n",
+        f"{ALICE}\n\n",
+        f"{ALICE}\n# trailing comment\n",
+        f"{ALICE}\r\n\r\n",
+    ],
+    ids=["comment-then-principal", "blank-then-principal", "principal-then-blank",
+         "principal-then-comment", "crlf-then-blank"],
+)
+def test_assert_absent_rejects_extra_skipped_lines(tmp_path: Path, stdin: str) -> None:
+    """PR #196 gate finding 3: stdin is exactly one physical line. Blank and
+    comment lines, which the allowlist file skips, make the input invalid --
+    against a file where ALICE is absent, so a lenient count would exit 0."""
+    path = _write(tmp_path, f"{BOB}\n")
+    code, out = _run(["--check", path, "--assert-absent"], stdin=stdin)
+    assert code == 2
+    assert out.endswith("invalid input\n")
+
+
+@pytest.mark.parametrize("stdin", [ALICE, ALICE + "\n", ALICE + "\r\n"], ids=["bare", "lf", "crlf"])
+def test_assert_absent_accepts_one_line_with_or_without_terminator(tmp_path: Path, stdin: str) -> None:
+    path = _write(tmp_path, f"{BOB}\n")
+    code, out = _run(["--check", path, "--assert-absent"], stdin=stdin)
+    assert (code, out) == (0, "ok: 1 principals\npresent: 0 of 1\n")
+
+
+def test_install_logs_activation_event(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The runbook's running-release check greps the process journal for
+    ACTIVATION_EVENT; install() must log it once, after adding the middleware."""
+    path = _write(tmp_path, ALICE + "\n")
+    order: list[str] = []
+    events: list[tuple[str, dict]] = []
+
+    class _Mcp:
+        def add_middleware(self, mw: object) -> None:
+            assert isinstance(mw, pa.PrincipalAllowlistMiddleware)
+            order.append("middleware")
+
+    class _Logger:
+        def warning(self, event: str, **kw: object) -> None:
+            order.append(event)
+            events.append((event, kw))
+
+    monkeypatch.setattr(pa, "logger", _Logger())
+    pa.install(_Mcp(), Settings(oauth_principals_file=path))
+    assert order == ["middleware", pa.ACTIVATION_EVENT]
+    assert events == [(pa.ACTIVATION_EVENT, {"path": path})]
+
+
+def test_unusable_warning_states_the_eight_method_scope() -> None:
+    """PR #196 gate finding 4: the startup warning must not claim every OAuth
+    MCP request is refused; the guarantee is the eight on_request methods."""
+    warning = pa.relay_unlisted_warning(Settings(oauth_principals_file=""))
+    assert warning is not None
+    assert "every OAuth MCP request" not in warning
+    assert "eight" in warning

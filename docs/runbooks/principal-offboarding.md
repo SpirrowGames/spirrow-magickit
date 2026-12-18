@@ -33,9 +33,11 @@ is added). The OAuth endpoints (`/authorize`, `/token`, `/auth/callback`,
 `/.well-known/*`) are not MCP requests and are not affected: an unlisted Google
 account can still obtain a token, but no guaranteed method answers it.
 
-Zero principals in the file (a comment-only file) means every guaranteed method
-is refused for everyone, the relay included. A missing, unreadable or invalid
-file has the same effect (fail-closed).
+Zero principals in the file (a comment-only file) means the eight methods
+above are refused for everyone, the relay included. A missing, unreadable or
+invalid file has the same effect (fail-closed). In every one of these cases
+token issuance and the methods outside the eight are unchanged: the allowlist
+is authorization for the eight methods, not a switch for all OAuth access.
 
 ## The file
 
@@ -63,12 +65,19 @@ file has the same effect (fail-closed).
 
 ## Procedure A — change the list (add or remove a line)
 
-Run in a shell with `set -eu`; stop at the first failure.
+Run in a shell with `set -eu`; stop at the first failure. The directory is
+checked **before** any privileged write: a temporary file is only trusted while
+no one but root can replace entries in `/etc/magickit`.
 
 ```bash
 set -eu
 PY=<venv python of the Magickit service>
 # 0. Prepare the new content in a file you own, e.g. ./oauth-principals.edit
+# 1. The directory must be a real directory (not a symlink), root:root 755,
+#    and its parent /etc root-owned and not group/other-writable.
+[ -d /etc/magickit ] && [ ! -L /etc/magickit ] || exit 1
+[ "$(stat -c '%U:%G %a' /etc/magickit)" = "root:root 755" ] || exit 1
+[ "$(stat -c '%U:%G %a' /etc)" = "root:root 755" ] || exit 1
 T=$(sudo mktemp -p /etc/magickit .oauth-principals.XXXXXX)
 sudo install -o root -g root -m 0644 ./oauth-principals.edit "$T"
 sudo -u {{USER_SERVICES}} "$PY" -m magickit.mcp.principal_allowlist --check "$T"
@@ -80,9 +89,11 @@ sudo mv -T "$T" /etc/magickit/oauth-principals
 ```
 
 `--check` exits 2 with `error: ...` (a line number, never a line's content) if
-the file is invalid or unreadable. To stop all OAuth access at once, or to
-remove the last principal, use a comment-only file: `--check` then reports
-`ok: 0 principals`.
+the file is invalid or unreadable. To remove the last principal, or to refuse
+the eight protected methods to everyone at once, publish a comment-only file
+(an empty allowlist): `--check` then reports `ok: 0 principals`. This does
+**not** stop OAuth token issuance or the methods outside the eight (see
+"What the allowlist guarantees" above).
 
 ## Procedure B — offboard a person
 
@@ -90,22 +101,37 @@ Order: OAuth first (it takes effect on the next request and is under our
 control), then tailnet.
 
 1. **OAuth**: remove the person's `google:<email>` line with Procedure A.
-2. **Check the running instance reads that file.**
+2. **Check the running instance enforces that file.** Two checks, both
+   mandatory, against the same running process:
 
    ```bash
    set -eu
    PID=$(systemctl show -p MainPID --value <magickit OAuth unit>)
    [ -n "$PID" ] && [ "$PID" != 0 ] || exit 1
+   # 2a. The process received the expected path.
    COUNT=$(sudo grep -zFxc \
      'MAGICKIT_OAUTH_PRINCIPALS_FILE=/etc/magickit/oauth-principals' \
      "/proc/$PID/environ") || exit 1
    [ "$COUNT" = 1 ] || exit 1
+   # 2b. That same process is running a release with the allowlist active.
+   ACTIVE=$(sudo journalctl _PID="$PID" -o cat --no-pager \
+     | grep -cF 'oauth principal allowlist active') || exit 1
+   [ "$ACTIVE" -ge 1 ] || exit 1
    ```
 
-   This reads the environment the running process actually received
+   2a reads the environment the running process actually received
    (`Environment=` and `EnvironmentFile=` both end up there) and prints only a
-   count. If the path is ever changed, restart the service and repeat this
-   check before relying on the new path.
+   count. 2a alone is not enough: a process of a release from before the
+   allowlist can carry the same variable and ignore it. 2b is the evidence that
+   this process installed the middleware: `install()` logs the event
+   `oauth principal allowlist active` once at startup, after adding the
+   middleware (pinned by
+   `tests/unit/test_principal_allowlist.py::test_install_logs_activation_event`),
+   and the journal is filtered to this PID, so a line from an earlier process
+   does not count. If 2b finds nothing (including because the journal has
+   rotated past the start), restart the service and run step 2 again; until it
+   passes, the offboarding is *incomplete*. If the path is ever changed,
+   restart the service and repeat both checks before relying on the new path.
 
 3. **Check the person is gone, as the parser sees it.** The principal is read
    from stdin so it does not land in shell history or the process list.
@@ -136,19 +162,38 @@ control), then tailnet.
 
 ## First deployment (production, by Takahito's instruction only)
 
-Deploying the code before the file exists refuses every OAuth request, the
-relay included. Order:
+Activating the new release before the file exists refuses the eight protected
+methods for everyone, the relay included. The release that is running before
+this deployment has no `magickit.mcp.principal_allowlist` module, so its `$PY`
+cannot run `--check`: the file is validated with the **new** release, staged
+beside the live one, before the service is restarted. Order:
 
-1. Create `/etc/magickit` (`root:root 0755`) and the file with Procedure A,
-   listing Takahito's `google:` principal and the relay principal.
-2. Set `MAGICKIT_OAUTH_PRINCIPALS_FILE=/etc/magickit/oauth-principals` for the
+1. **Stage the new release without activating it.** Check out the commit to be
+   deployed in a separate directory that nothing serves (`STAGE=<that
+   checkout>`). Do not touch the live checkout and do not restart.
+2. **Create the directory** (`sudo install -d -o root -g root -m 0755
+   /etc/magickit`) and the file with Procedure A, except that the `--check`
+   line runs the staged code:
+
+   ```bash
+   sudo -u {{USER_SERVICES}} env PYTHONPATH="$STAGE/src" "$PY" \
+     -m magickit.mcp.principal_allowlist --check "$T"
+   ```
+
+   List Takahito's `google:` principal and the relay principal. `PYTHONPATH`
+   puts the staged `src` ahead of the live install, so the live venv's
+   dependencies run the new module. This holds only while the release adds no
+   dependency the live venv lacks; if it does, build a venv for the staged
+   release and use its python as `$PY` instead.
+3. Set `MAGICKIT_OAUTH_PRINCIPALS_FILE=/etc/magickit/oauth-principals` for the
    OAuth unit.
-3. Deploy and restart; run Procedure B step 2; confirm `tools/list` from
-   Takahito's connector and a relay post.
-4. Record the current state of the GCP OAuth consent screen (publishing
+4. Deploy the staged commit to the live checkout and restart; run Procedure B
+   step 2 (both 2a and 2b); confirm `tools/list` from Takahito's connector and
+   a relay post. From here on Procedure A runs with the live `$PY` unchanged.
+5. Record the current state of the GCP OAuth consent screen (publishing
    status, test users). It is an extra layer; the allowlist is required either
    way.
 
 The startup log warns if the relay principal is configured but not listed, or
-if the file is unusable; startup itself is never blocked (requests are refused
-instead).
+if the file is unusable; startup itself is never blocked (the eight protected
+methods are refused instead).

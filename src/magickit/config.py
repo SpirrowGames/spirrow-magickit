@@ -87,7 +87,9 @@ class Settings(BaseSettings):
     # T-oauth-principal-allowlist (design v6 msg-3064): path of the host file
     # listing the ``google:<email>`` principals the OAuth instance accepts,
     # one per line, read on every MCP request (magickit.mcp.principal_allowlist).
-    # Empty: every OAuth MCP request is refused (fail-closed). Production
+    # Empty: the eight allowlist-protected MCP methods are refused for every
+    # principal (fail-closed); token issuance and the other MCP methods are
+    # outside the allowlist's guarantee. Production
     # points it at /etc/magickit/oauth-principals
     # (docs/runbooks/principal-offboarding.md).
     oauth_principals_file: str = Field(default="")
