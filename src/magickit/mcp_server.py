@@ -12,6 +12,7 @@ from fastmcp import FastMCP
 
 from magickit.config import get_settings
 from magickit.identity_claim import tools as identity_claim_tools
+from magickit.mcp import principal_allowlist
 
 # Import tool modules (will be registered via decorators)
 from magickit.mcp.tools import (
@@ -147,6 +148,15 @@ into optimized workflows. Use these tools when you need multi-service operations
 rather than calling individual services separately.""",
         auth=_build_auth_provider(),
     )
+
+    # T-oauth-principal-allowlist: on the OAuth instance every MCP request
+    # (the eight on_request methods; see magickit.mcp.principal_allowlist)
+    # is checked against the principal allowlist file. Added first, so it is
+    # the outermost middleware and wraps every tool registered below,
+    # github dispatch and the M-4 relay confinement included. The tailnet
+    # instance is unchanged: its trust boundary is the tailnet.
+    if not auth_disabled():
+        principal_allowlist.install(mcp, settings)
 
     # Register tools from modules
     health.register_tools(mcp, settings)
