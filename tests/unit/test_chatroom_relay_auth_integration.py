@@ -434,3 +434,42 @@ async def test_codepyxis_public_writes_carry_the_token_principal(
         assert out == {"id": "F-9", "state": "draft"}
         assert [r.headers[cp.ENTRY_HEADER] for r in sent] == ["public"]
         assert [r.headers[cp.PRINCIPAL_HEADER] for r in sent] == [expected]
+
+
+_DECISION_TOOLS = {
+    "decision_inbox_list": {},
+    "decision_card_get": {"project": "spirrow-magickit", "thread_id": "T-x"},
+}
+
+
+async def test_relay_credential_refused_decision_inbox_tools(
+    authed_mcp: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T-duet-secretary-decision-api PR-1 (ruling A msg-3047): M-4 unchanged.
+
+    The relay credential is refused both read-only decision tools with the M-4
+    wording; an ordinary OAuth principal reaches them.
+    """
+    from magickit.web import decision_inbox_api
+
+    async def fake_list(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        return {"ok": True, "items": [], "partial": False, "notices": []}
+
+    async def fake_get(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        return {"ok": False, "error_type": "not_in_inbox", "message": "x"}
+
+    monkeypatch.setattr(decision_inbox_api, "inbox_list", fake_list)
+    monkeypatch.setattr(decision_inbox_api, "card_get", fake_get)
+    async with _serving(authed_mcp) as app:
+        relay = await _mint(authed_mcp.auth, "g-relay")
+        async with _client(app, relay) as c:
+            for name, args in _DECISION_TOOLS.items():
+                with pytest.raises(ToolError, match="may only call"):
+                    await c.call_tool(name, args)
+        human = await _mint(authed_mcp.auth, "g-human")
+        async with _client(app, human) as c:
+            names = {t.name for t in await c.list_tools()}
+            assert set(_DECISION_TOOLS) <= names
+            assert (await c.call_tool("decision_inbox_list", {})).data["ok"] is True
+            got = await c.call_tool("decision_card_get", _DECISION_TOOLS["decision_card_get"])
+            assert got.data["error_type"] == "not_in_inbox"
