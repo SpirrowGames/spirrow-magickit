@@ -1,17 +1,11 @@
 """The one place a Prismind adapter is built (Q-1, r1 §3-2/§3-4).
 
 T-magickit-asserts-prismind-principal. Every Prismind adapter in ``src/``
-comes from :func:`prismind_adapter`. ``tests/unit/test_prismind_factory_guard.py``
-is a syntactic check, and its module docstring is the contract: in short,
-outside ``adapters/prismind.py`` and this module ``PrismindAdapter`` may be
-imported only under ``TYPE_CHECKING`` and named only in annotations (plus the
-deprecated re-export in ``adapters/__init__.py``); ``prismind_url`` is read
-only in ``config.py`` and ``adapters/prismind_transport.py``; the factory is
-only ever called by its plain name, with the process settings. Since every
-site builds through the factory, an explicit ``tcp:`` endpoint is honoured
-everywhere and
-:func:`check_startup_settings` accepts it; a ``uds:`` endpoint is still
-refused at startup until the principal is asserted on the wire.
+comes from :func:`prismind_adapter`, as far as the syntactic check
+``tests/unit/test_prismind_factory_guard.py`` documents. Since every site
+builds through the factory, :func:`check_startup_settings` accepts an
+explicit ``tcp:`` endpoint; ``uds:`` is refused until the principal is
+asserted on the wire.
 
 The principal:
 
@@ -94,7 +88,7 @@ def check_startup_settings(settings: "Settings") -> PrismindEndpoint:
     wire (``_meta`` on each ``tools/call``): Prismind's principal socket must
     not be used by a Magickit that does not assert one.
     Pinned by tests/unit/test_prismind_settings.py::test_startup_accepts_tcp_refuses_uds_until_principal
-    and ::test_startup_refuses_uds_endpoint_in_both_entry_points.
+    and ::test_startup_tcp_and_uds_endpoints_in_both_entry_points.
     """
     endpoint = settings.prismind_endpoint_resolved()
     if endpoint.is_uds:

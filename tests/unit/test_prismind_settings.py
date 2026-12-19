@@ -94,32 +94,21 @@ def test_startup_accepts_tcp_refuses_uds_until_principal():
         )
 
 
-def _entry(monkeypatch, entry):
-    if entry == "mcp":
-        monkeypatch.setenv("MAGICKIT_AUTH_DISABLED", "1")
-        import magickit.mcp_server as mod
-
-        return mod, mod.create_mcp_server
-    import magickit.main as mod
-
-    return mod, mod.create_app
-
-
 @pytest.mark.parametrize("entry", ["mcp", "api"])
-def test_startup_refuses_uds_endpoint_in_both_entry_points(monkeypatch, entry):
-    mod, create = _entry(monkeypatch, entry)
+def test_startup_tcp_and_uds_endpoints_in_both_entry_points(monkeypatch, entry):
+    """Both entry points accept an explicit tcp: endpoint and refuse uds:."""
+    monkeypatch.setenv("MAGICKIT_AUTH_DISABLED", "1")
+    import magickit.main
+    import magickit.mcp_server
+
+    mod = magickit.mcp_server if entry == "mcp" else magickit.main
+    create = mod.create_mcp_server if entry == "mcp" else mod.create_app
+    monkeypatch.setattr(mod, "get_settings", lambda: Settings(prismind_endpoint="tcp:http://o:1"))
+    assert create() is not None
     uds = Settings(prismind_endpoint="uds:/run/p.sock", prismind_peer_uid=4242)
     monkeypatch.setattr(mod, "get_settings", lambda: uds)
     with pytest.raises(PrismindConfigError, match="uds: is not accepted yet"):
         create()
-
-
-@pytest.mark.parametrize("entry", ["mcp", "api"])
-def test_startup_accepts_explicit_tcp_endpoint_in_both_entry_points(monkeypatch, entry):
-    mod, create = _entry(monkeypatch, entry)
-    explicit = Settings(prismind_endpoint="tcp:http://other:8112")
-    monkeypatch.setattr(mod, "get_settings", lambda: explicit)
-    assert create() is not None
 
 
 def test_mcp_server_startup_refuses_conflicting_settings(monkeypatch):

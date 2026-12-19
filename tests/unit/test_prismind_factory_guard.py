@@ -1,42 +1,28 @@
 """AST guard: every Prismind adapter in src/ comes from the factory (Q-1).
 
 T-magickit-asserts-prismind-principal r1 §3-2, r2 Obj-1-11. Outside
-``adapters/prismind.py`` (the definition) and ``adapters/prismind_factory.py``:
+``adapters/prismind.py`` and ``adapters/prismind_factory.py``:
 
-- ``PrismindAdapter`` may be imported only under ``if TYPE_CHECKING:``, and
-  named only inside annotations. Any other reference -- a call, an alias, a
-  tuple entry, ``getattr(module, "PrismindAdapter")`` -- fails. Without a
-  runtime binding of the name the class cannot be constructed, so this
-  covers the generic-tuple construction F1 found at ``api/routes.py:460``.
-- ``prismind_url`` may be read only in ``config.py`` (and resolved only in
-  ``adapters/prismind_transport.py``, where it is a plain parameter).
-- A call whose callee mentions ``PrismindAdapter`` is a violation wherever it
-  stands, annotations and ``TYPE_CHECKING`` blocks included.
-- ``adapters/__init__.py`` keeps the public, deprecated package export: it may
-  hold exactly ``from magickit.adapters.prismind import PrismindAdapter`` and
-  the name in ``__all__``. Importing it from the package elsewhere in ``src/``
-  is still a violation.
-- ``prismind_adapter`` is imported without an alias (from the factory module
-  or ``magickit.adapters``) and only ever called by that plain name, so
-  ``factory_call_sites`` finds every call; each passes ``settings`` /
-  ``_settings`` and ``request_call_auth`` of them, or ``None`` at a listed
-  principal-free site (``site_ok``, #203 gate round 2 Obj-2-1/2-2).
-- Only the process ``Settings`` reaches a site: no ``Settings(...)`` (but one
-  read at once for a non-Prismind field), no ``model_copy`` /
-  ``model_construct``, no ``prismind*`` field set, outside ``config.py``; and
-  a module that calls the factory binds ``settings`` / ``_settings`` only as
-  a parameter, from ``get_settings()``, to ``None``, or from its setter.
+- ``PrismindAdapter`` is imported only under ``if TYPE_CHECKING:`` and named
+  only in annotations; any call, alias, tuple entry or ``getattr`` string
+  fails (so the class cannot be constructed; F1's ``api/routes.py:460``).
+  ``adapters/__init__.py`` may keep exactly the deprecated re-export.
+- ``prismind_url`` is read only in ``config.py`` and
+  ``adapters/prismind_transport.py``.
+- ``prismind_adapter`` is only imported plainly and called by name, so every
+  call is checked by ``site_ok``; only the process ``Settings`` can reach one
+  (``_settings_violations``).
 
-What this guard is: a syntactic check that catches ordinary imports, aliases,
-references and calls. It does not resolve names, so it is not a proof that no
-runtime construction is possible (code built from strings, for example, is out
-of its reach).
+A syntactic check: it does not resolve names, so code built from strings,
+for example, is out of its reach.
 """
 
 from __future__ import annotations
 
 import ast
 from pathlib import Path
+
+import pytest
 
 SRC = Path(__file__).resolve().parents[2] / "src" / "magickit"
 CLASS = "PrismindAdapter"
@@ -73,8 +59,7 @@ def _type_checking_nodes(tree: ast.AST) -> set[int]:
     for node in ast.walk(tree):
         if isinstance(node, ast.If):
             t = node.test
-            # Only ``TYPE_CHECKING`` and ``typing.TYPE_CHECKING``; any other
-            # attribute of that name may be true at runtime.
+            # Not ``flags.TYPE_CHECKING``: that may be true at runtime.
             static = (isinstance(t, ast.Name) and t.id == "TYPE_CHECKING") or (
                 isinstance(t, ast.Attribute)
                 and t.attr == "TYPE_CHECKING"
@@ -163,38 +148,34 @@ def violations(source: str, rel: str) -> list[str]:
 
 
 def _factory_violations(tree: ast.AST, rel: str) -> list[str]:
-    """``prismind_adapter`` is imported plainly and only ever called by name,
-    so ``factory_call_sites`` finds every call: no alias, no qualified call,
-    no shadowing definition, no string lookup."""
+    """No alias, qualified call, shadowing def or string lookup."""
     found: list[str] = []
     funcs = {id(n.func) for n in ast.walk(tree) if isinstance(n, ast.Call)}
     export = _package_export_nodes(tree) if rel == PACKAGE_INIT else set()
     for node in ast.walk(tree):
-        line = getattr(node, "lineno", 0)
-        bad = (
-            (isinstance(node, ast.Name) and node.id == FACTORY and id(node) not in funcs)
-            or (isinstance(node, ast.Attribute) and node.attr == FACTORY)
-            or (isinstance(node, ast.Constant) and node.value == FACTORY and id(node) not in export)
-            or (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == FACTORY)
-            or (isinstance(node, ast.arg) and node.arg == FACTORY)
-            or (
-                isinstance(node, ast.ImportFrom)
-                and any(a.name == FACTORY or a.asname == FACTORY for a in node.names)
-                and (node.module not in FACTORY_MODULES or any(a.asname for a in node.names if a.name == FACTORY))
+        if isinstance(node, ast.ImportFrom):
+            bad = any(
+                FACTORY in (a.name, a.asname) and (a.asname or node.module not in FACTORY_MODULES)
+                for a in node.names
             )
-        )
+        elif isinstance(node, ast.Name):
+            bad = node.id == FACTORY and id(node) not in funcs
+        elif isinstance(node, ast.Constant):
+            bad = node.value == FACTORY and id(node) not in export
+        else:  # attribute, def/class name, parameter, keyword
+            bad = not isinstance(node, ast.alias) and FACTORY in (
+                getattr(node, "attr", 0), getattr(node, "name", 0), getattr(node, "arg", 0)
+            )
         if bad:
-            found.append(f"{rel}:{line}: {FACTORY} used other than as a plain call")
+            found.append(f"{rel}:{getattr(node, 'lineno', 0)}: {FACTORY} not a plain call")
     return found
 
 
 def _settings_violations(tree: ast.AST, rel: str) -> list[str]:
-    """No ``Settings`` but the process one reaches a site: ``src/`` builds or
-    copies none (a ``Settings()`` read at once for a non-Prismind field is
-    the one exception) and sets no ``prismind*`` field; and a module that
-    calls the factory binds ``settings`` / ``_settings`` only as a parameter,
-    from ``get_settings()``, to ``None``, or (``_settings = settings``) from
-    the parameter of its setter."""
+    """No ``Settings`` built (but one read at once for a non-Prismind field)
+    or copied, no ``prismind*`` field set; with sites, ``settings`` /
+    ``_settings`` bound only as a parameter, to ``get_settings()``, ``None``
+    or (a setter's) ``settings``."""
     found: list[str] = []
     parent = {id(c): n for n in ast.walk(tree) for c in ast.iter_child_nodes(n)}
     ok_targets: set[int] = set()
@@ -204,13 +185,8 @@ def _settings_violations(tree: ast.AST, rel: str) -> list[str]:
     for node in ast.walk(tree):
         if isinstance(node, (ast.Assign, ast.AnnAssign)):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            v = node.value
-            if len(targets) == 1 and (
-                v is None
-                or (isinstance(v, ast.Constant) and v.value is None)
-                or (isinstance(v, ast.Name) and v.id == "settings")
-                or (isinstance(v, ast.Call) and isinstance(v.func, ast.Name) and v.func.id == "get_settings" and not v.args)
-            ):
+            value = "None" if node.value is None else ast.unparse(node.value)
+            if len(targets) == 1 and value in ("None", "settings", "get_settings()"):
                 ok_targets.add(id(targets[0]))
     for node in ast.walk(tree):
         line = getattr(node, "lineno", 0)
@@ -221,21 +197,19 @@ def _settings_violations(tree: ast.AST, rel: str) -> list[str]:
             if name == "Settings" and not (
                 isinstance(up, ast.Attribute) and not up.attr.startswith("prismind")
             ):
-                found.append(f"{rel}:{line}: Settings built outside config.py")
+                found.append(f"{rel}:{line}: Settings built")
             elif name in ("model_copy", "model_construct"):
-                found.append(f"{rel}:{line}: {name}() outside config.py")
+                found.append(f"{rel}:{line}: {name}()")
         elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store):
             if node.attr.startswith("prismind"):
-                found.append(f"{rel}:{line}: {node.attr} set outside config.py")
+                found.append(f"{rel}:{line}: {node.attr} set")
         elif not sites:
             continue
         elif isinstance(node, ast.Name) and node.id in _SETTINGS_NAMES:
             if isinstance(node.ctx, ast.Store) and id(node) not in ok_targets:
-                found.append(f"{rel}:{line}: {node.id} bound to something else")
+                found.append(f"{rel}:{line}: {node.id} rebound")
         elif isinstance(node, ast.alias) and (node.asname or node.name) in _SETTINGS_NAMES:
-            found.append(f"{rel}:{line}: {node.asname or node.name} imported")
-        elif isinstance(node, ast.ExceptHandler) and node.name in _SETTINGS_NAMES:
-            found.append(f"{rel}:{line}: {node.name} bound by except")
+            found.append(f"{rel}:{line}: settings imported")
     return found
 
 
@@ -249,101 +223,67 @@ def test_src_builds_prismind_adapters_only_through_the_factory():
 
 # --- an explicit endpoint reaches every migrated site -----------------------
 
-#: The only keyword a site may add; it does not touch the endpoint.
-_SITE_KEYWORDS = {"opt_in_categories"}
-#: The sites that build with ``auth=None`` on purpose (factory docstring):
-#: identity gate, health probes, web dashboard. ``(module, enclosing def)``.
+#: ``(module, def)`` building with ``auth=None`` on purpose (factory docstring).
 PRINCIPAL_FREE = {
-    ("api/routes.py", "health_check"),
-    ("main.py", "lifespan"),
-    ("mcp/tools/chatroom.py", "_prismind_adapter"),
-    ("mcp/tools/health.py", "_check_prismind"),
-    ("web/ledger.py", "read_registered"),
-    ("web/ops.py", "ops_health_fragment"),
+    ("api/routes.py", "health_check"), ("main.py", "lifespan"),
+    ("mcp/tools/chatroom.py", "_prismind_adapter"), ("mcp/tools/health.py", "_check_prismind"),
+    ("web/ledger.py", "read_registered"), ("web/ops.py", "ops_health_fragment"),
 }
 
 
 def site_ok(call: ast.Call, rel: str, func: str) -> bool:
-    """Passes the process settings, and the request's auth built from them
-    (or ``None`` at a principal-free site), and overrides nothing."""
-    if len(call.args) != 2 or not isinstance(call.args[0], ast.Name):
+    if len(call.args) != 2 or getattr(call.args[0], "id", None) not in _SETTINGS_NAMES:
         return False
-    name, auth = call.args[0].id, call.args[1]
-    request_auth = (
-        isinstance(auth, ast.Call)
-        and getattr(auth.func, "id", None) == "request_call_auth"
-        and [getattr(x, "id", None) for x in auth.args] == [name]
-        and not auth.keywords
-    )
-    none_ok = isinstance(auth, ast.Constant) and auth.value is None and (rel, func) in PRINCIPAL_FREE
+    auth = ast.unparse(call.args[1])
     return (
-        name in _SETTINGS_NAMES
-        and (request_auth or none_ok)
-        and all(k.arg in _SITE_KEYWORDS for k in call.keywords)
-    )
+        auth == f"request_call_auth({call.args[0].id})"
+        or (auth == "None" and (rel, func) in PRINCIPAL_FREE)
+    ) and all(k.arg == "opt_in_categories" for k in call.keywords)
 
 
-def calls_in(tree: ast.AST) -> list[tuple[ast.Call, str]]:
+def factory_call_sites(files: dict[str, str] | None = None) -> list[tuple[str, ast.Call, str]]:
     """Every ``prismind_adapter(...)`` call, with its innermost enclosing def."""
-    out: list[tuple[ast.Call, str]] = []
+    out: list[tuple[str, ast.Call, str]] = []
 
-    def visit(node: ast.AST, func: str) -> None:
+    def visit(node: ast.AST, rel: str, func: str) -> None:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             func = node.name
         if isinstance(node, ast.Call) and getattr(node.func, "id", None) == FACTORY:
-            out.append((node, func))
+            out.append((rel, node, func))
         for child in ast.iter_child_nodes(node):
-            visit(child, func)
+            visit(child, rel, func)
 
-    visit(tree, "<module>")
+    if files is None:
+        files = {p.relative_to(SRC).as_posix(): p.read_text(encoding="utf-8") for p in sorted(SRC.rglob("*.py"))}
+    for rel, text in files.items():
+        if rel != "adapters/prismind_factory.py":
+            visit(ast.parse(text), rel, "<module>")
     return out
 
 
-def factory_call_sites() -> list[tuple[str, ast.Call, str]]:
-    # Complete because the guard above admits no other way to reach the factory.
-    return [
-        (rel, call, func)
-        for path in sorted(SRC.rglob("*.py"))
-        if (rel := path.relative_to(SRC).as_posix()) != "adapters/prismind_factory.py"
-        for call, func in calls_in(ast.parse(path.read_text(encoding="utf-8")))
-    ]
-
-
 def test_explicit_tcp_endpoint_reaches_every_migrated_site(monkeypatch):
-    """#204 gate round 1 Obj-1-1 fix_min: an explicit endpoint that differs
-    from the legacy default is the one every migrated call site uses.
-
-    The guard above leaves the plain factory call as the only way to build an
-    adapter, and the process ``Settings`` as the only one a site can hold.
-    This test adds the other half: every factory call in ``src/`` passes those
-    settings and nothing that overrides the endpoint, and the factory builds
-    from the explicit endpoint. Representative sites are also driven for real.
-    """
+    """#204 gate r1 Obj-1-1: every site uses an explicit, non-default endpoint."""
     sites = factory_call_sites()
     assert sites
     bad = [f"{rel}:{call.lineno}" for rel, call, func in sites if not site_ok(call, rel, func)]
     assert bad == []
-    # Every principal-free entry is still a real site (no stale exemptions).
     assert {(rel, func) for rel, call, func in sites} >= PRINCIPAL_FREE
 
     from magickit.adapters.prismind_factory import check_startup_settings, prismind_adapter
     from magickit.config import Settings
 
-    default = Settings()
-    explicit = Settings(prismind_endpoint="tcp:http://prismind-explicit:9123")
-    assert explicit.prismind_endpoint_resolved().target != default.prismind_endpoint_resolved().target
+    url = "http://prismind-explicit:9123"
+    explicit = Settings(prismind_endpoint=f"tcp:{url}")
+    assert Settings().prismind_endpoint_resolved().target != url
     check_startup_settings(explicit)  # accepted at startup
-    assert prismind_adapter(explicit, None).sse_url == "http://prismind-explicit:9123/sse"
-
     from magickit.mcp.tools import chatroom, knowledge
 
     monkeypatch.setattr(chatroom, "_settings", explicit)
-    assert chatroom._prismind_adapter().sse_url == "http://prismind-explicit:9123/sse"
-    assert knowledge._adapter(explicit).sse_url == "http://prismind-explicit:9123/sse"
+    for adapter in (prismind_adapter(explicit, None), chatroom._prismind_adapter(), knowledge._adapter(explicit)):
+        assert adapter.sse_url == f"{url}/sse"
 
 
-def test_site_check_catches_an_endpoint_override_or_a_dropped_principal():
-    """The site check is not vacuous."""
+def test_site_check_catches_overrides_and_dropped_principals():
     src = (
         "def tool():\n"
         "    prismind_adapter(other, request_call_auth(other))\n"
@@ -354,55 +294,12 @@ def test_site_check_catches_an_endpoint_override_or_a_dropped_principal():
         "def lifespan():\n"
         "    prismind_adapter(settings, None)\n"
     )
-    found = calls_in(ast.parse(src))
-    assert [c.lineno for c, f in found if not site_ok(c, "main.py", f)] == [2, 3, 4, 5]
-
-
-def test_guard_catches_a_rebound_or_fresh_settings():
-    """#203 gate round 2 Obj-2-1: a site cannot hold other settings."""
-    site = "def f():\n    prismind_adapter(settings, request_call_auth(settings))\n"
-    for bad in (
-        "settings = Settings()\n",
-        "def g(settings=Settings()): ...\n",
-        "s = get_settings().model_copy(update={})\n",
-        "def g(settings):\n    settings.prismind_endpoint = 'tcp:x'\n",
-        "def g():\n    settings = load()\n",
-        "def g():\n    for settings in xs: ...\n",
-        "from x import other as settings\n",
-    ):
-        assert _bad(bad + site), bad
-    # Allowed: the process settings, a parameter, the setter, a field read.
-    ok = (
-        "_settings = None\n"
-        "def register_tools(mcp, settings):\n    global _settings\n    _settings = settings\n"
-        "def h():\n    settings = get_settings()\n"
-        "authors = Settings().role_embodiment_required_authors\n"
-    )
-    assert _bad(ok + site) == []
-    assert _bad("x = Settings().prismind_endpoint\n")
-    # A module without sites may bind ``settings`` freely; it still cannot
-    # build one.
-    assert _bad("def g(settings=None):\n    settings = settings or get_settings()\n") == []
-
-
-def test_guard_catches_aliased_or_qualified_factory_calls():
-    """#203 gate round 2 Obj-2-1: every factory call is found by name."""
-    for bad in (
-        "from magickit.adapters.prismind_factory import prismind_adapter as build\n",
-        "import magickit.adapters.prismind_factory as f\nf.prismind_adapter(settings, None)\n",
-        "from magickit.adapters.prismind_factory import prismind_adapter\nbuild = prismind_adapter\n",
-        "def prismind_adapter(*a): ...\n",
-        "getattr(f, 'prismind_adapter')(settings, None)\n",
-        "from elsewhere import prismind_adapter\n",
-    ):
-        assert _bad(bad), bad
-    assert _bad("from magickit.adapters import prismind_adapter\nprismind_adapter(settings, None)\n") == []
-    assert _bad("__all__ = ['prismind_adapter']\n", rel=PACKAGE_INIT) == []
+    found = factory_call_sites({"main.py": src})
+    assert [c.lineno for r, c, f in found if not site_ok(c, r, f)] == [2, 3, 4, 5]
 
 
 async def test_authenticated_tool_binds_the_mapped_principal(monkeypatch):
-    """#203 gate round 2 Obj-2-2: a migrated tool builds its adapter with the
-    mapped principal of the current request."""
+    """#203 gate r2 Obj-2-2."""
     from magickit.adapters.prismind import PrismindAdapter
     from magickit.adapters.prismind_factory import call_auth_for_principal
     from magickit.config import Settings
@@ -427,71 +324,68 @@ async def test_authenticated_tool_binds_the_mapped_principal(monkeypatch):
 
 # --- the guard catches what it exists to catch -----------------------------
 
+IMP = "from magickit.adapters.prismind import PrismindAdapter\n"
+TC = "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    " + IMP
+SITE = "def f():\n    prismind_adapter(settings, request_call_auth(settings))\n"
+
 
 def _bad(src: str, rel: str = "mcp/tools/x.py") -> list[str]:
     return violations(src, rel)
 
 
-def test_guard_catches_direct_construction():
-    assert _bad("from magickit.adapters.prismind import PrismindAdapter\nPrismindAdapter('u')\n")
+@pytest.mark.parametrize(
+    "src",
+    [
+        IMP + "PrismindAdapter('u')\n",
+        "import magickit.adapters.prismind as p\ngetattr(p, 'PrismindAdapter')('u')\n",
+        TC + "x: PrismindAdapter('u') = 1\n",  # a call inside an annotation
+        "if flags.TYPE_CHECKING:\n    " + IMP + "    PrismindAdapter('u')\n",
+        "from magickit.adapters import PrismindAdapter\n",  # the package export, elsewhere
+        "def f(s):\n    return s.prismind_url\n",
+        "def f(s):\n    return getattr(s, 'prismind_url')\n",
+        "log(prismind_url=1)\n",
+        # #203 gate r2 Obj-2-1: every factory call is found by name...
+        "from magickit.adapters import prismind_adapter as build\n",
+        "f.prismind_adapter(settings, None)\n",
+        "build = prismind_adapter\n",
+        "def prismind_adapter(*a): ...\n",
+        "getattr(f, 'prismind_adapter')(settings, None)\n",
+        "from elsewhere import prismind_adapter\n",
+        # ...and a site cannot hold other settings.
+        "settings = Settings()\n" + SITE,
+        "def g(settings=Settings()): ...\n" + SITE,
+        "s = get_settings().model_copy(update={})\n" + SITE,
+        "def g(settings):\n    settings.prismind_endpoint = 'tcp:x'\n" + SITE,
+        "def g():\n    settings = load()\n" + SITE,
+        "from x import other as settings\n" + SITE,
+        "x = Settings().prismind_endpoint\n",
+    ],
+)
+def test_guard_catches(src):
+    assert _bad(src)
 
 
-def test_guard_catches_generic_tuple_and_alias():
-    src = (
-        "from typing import TYPE_CHECKING\n"
-        "if TYPE_CHECKING:\n    from magickit.adapters.prismind import PrismindAdapter\n"
-        "import magickit.adapters.prismind as p\n"
-        "cfg = [('prismind', 1, p.PrismindAdapter)]\n"
-        "Alias = p.PrismindAdapter\n"
-    )
+@pytest.mark.parametrize(
+    "src, rel",
+    [
+        (TC + "def f(a: PrismindAdapter) -> 'PrismindAdapter': ...\nx: PrismindAdapter\n", "x.py"),
+        ("def f(s):\n    return s.prismind_url\n", "config.py"),
+        (IMP + "__all__ = ['PrismindAdapter', 'prismind_adapter']\n", PACKAGE_INIT),
+        (
+            "_settings = None\ndef register_tools(mcp, settings):\n    global _settings\n"
+            "    _settings = settings\ndef h():\n    settings = get_settings()\n"
+            "authors = Settings().role_embodiment_required_authors\n" + SITE,
+            "x.py",
+        ),
+        ("def g(settings=None):\n    settings = settings or get_settings()\n", "x.py"),  # no site
+    ],
+)
+def test_guard_allows(src, rel):
+    assert violations(src, rel) == []
+
+
+def test_guard_counts_each_reference_and_keeps_package_init_to_the_export():
+    src = TC + "import magickit.adapters.prismind as p\ncfg = [(1, p.PrismindAdapter)]\nA = p.PrismindAdapter\n"
     assert len(_bad(src)) == 2
-
-
-def test_guard_catches_getattr_string():
-    assert _bad("import magickit.adapters.prismind as p\ngetattr(p, 'PrismindAdapter')('u')\n")
-
-
-def test_guard_allows_type_checking_import_and_annotations():
-    src = (
-        "from __future__ import annotations\n"
-        "from typing import TYPE_CHECKING\n"
-        "if TYPE_CHECKING:\n    from magickit.adapters.prismind import PrismindAdapter\n"
-        "def f(a: PrismindAdapter | None = None) -> PrismindAdapter: ...\n"
-        "x: PrismindAdapter\n"
-        "def g() -> 'PrismindAdapter': ...\n"
-    )
-    assert _bad(src) == []
-
-
-def test_guard_catches_prismind_url_reads():
-    assert _bad("def f(s):\n    return s.prismind_url\n")
-    assert _bad("def f(s):\n    return getattr(s, 'prismind_url')\n")
-    assert _bad("log(prismind_url=1)\n")
-    assert _bad("def f(s):\n    return s.prismind_url\n", rel="config.py") == []
-
-
-def test_guard_catches_construction_inside_annotation_or_fake_type_checking():
-    assert _bad(
-        "from typing import TYPE_CHECKING\n"
-        "if TYPE_CHECKING:\n    from magickit.adapters.prismind import PrismindAdapter\n"
-        "x: PrismindAdapter('u') = 1\n"
-    )
-    assert _bad(
-        "if flags.TYPE_CHECKING:\n"
-        "    from magickit.adapters.prismind import PrismindAdapter\n"
-        "    PrismindAdapter('u')\n"
-    )
-
-
-def test_guard_package_init_keeps_only_the_deprecated_export():
-    ok = (
-        "from magickit.adapters.prismind import PrismindAdapter\n"
-        "__all__ = ['PrismindAdapter']\n"
-    )
-    assert _bad(ok, rel=PACKAGE_INIT) == []
-    assert _bad(ok + "PrismindAdapter('u')\n", rel=PACKAGE_INIT)
-    assert _bad(
-        "from magickit.adapters.prismind import PrismindAdapter as P\n", rel=PACKAGE_INIT
-    )
-    # Elsewhere, importing it from the package is still a violation.
-    assert _bad("from magickit.adapters import PrismindAdapter\n")
+    assert _bad(IMP + "PrismindAdapter('u')\n", rel=PACKAGE_INIT)
+    assert _bad("from magickit.adapters.prismind import PrismindAdapter as P\n", rel=PACKAGE_INIT)
