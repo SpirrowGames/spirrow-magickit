@@ -80,14 +80,9 @@ def request_call_auth(settings: "Settings") -> PrismindCallAuth | None:
 def check_startup_settings(settings: "Settings") -> PrismindEndpoint:
     """Startup check for both entry points; raises ``PrismindConfigError``.
 
-    Refuses inconsistent endpoint settings (r2 Obj-1-6). An explicit ``tcp:``
-    endpoint is accepted: every construction site goes through
-    :func:`prismind_adapter`, so it is the endpoint every call uses (pinned by
-    tests/unit/test_prismind_factory_guard.py::test_explicit_tcp_endpoint_reaches_every_migrated_site).
-    A ``uds:`` endpoint is refused until the principal is asserted on the
-    wire (``_meta`` on each ``tools/call``): Prismind's principal socket must
-    not be used by a Magickit that does not assert one.
-    Pinned by tests/unit/test_prismind_settings.py::test_startup_accepts_tcp_refuses_uds_until_principal
+    Refuses inconsistent endpoint settings (r2 Obj-1-6) and, until the
+    principal is asserted on the wire, a ``uds:`` endpoint; ``tcp:`` reaches
+    every site (tests/unit/test_prismind_factory_guard.py). Pinned by tests/unit/test_prismind_settings.py::test_startup_accepts_tcp_refuses_uds_until_principal
     and ::test_startup_tcp_and_uds_endpoints_in_both_entry_points.
     """
     endpoint = settings.prismind_endpoint_resolved()

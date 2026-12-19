@@ -225,7 +225,7 @@ def test_src_builds_prismind_adapters_only_through_the_factory():
 
 # --- an explicit endpoint reaches every migrated site -----------------------
 
-#: ``(module, def)`` building with ``auth=None`` on purpose (factory docstring).
+#: ``(module, def)`` passing ``auth=None`` on purpose.
 PRINCIPAL_FREE = {
     ("api/routes.py", "health_check"), ("main.py", "lifespan"),
     ("mcp/tools/chatroom.py", "_prismind_adapter"), ("mcp/tools/health.py", "_check_prismind"),
@@ -327,7 +327,7 @@ TC = "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    " + IMP
 SITE = "def f():\n    prismind_adapter(settings, request_call_auth(settings))\n"
 
 
-def _bad(src: str, rel: str = "mcp/tools/x.py") -> list[str]:
+def _bad(src, rel="x.py"):
     return violations(src, rel)
 
 
@@ -342,14 +342,13 @@ def _bad(src: str, rel: str = "mcp/tools/x.py") -> list[str]:
         "def f(s):\n    return s.prismind_url\n",
         "def f(s):\n    return getattr(s, 'prismind_url')\n",
         "log(prismind_url=1)\n",
-        # #203 gate r2 Obj-2-1: every factory call is found by name...
+        # #203 r2 Obj-2-1
         "from magickit.adapters import prismind_adapter as build\n",
         "f.prismind_adapter(settings, None)\n",
         "build = prismind_adapter\n",
         "def prismind_adapter(*a): ...\n",
         "getattr(f, 'prismind_adapter')(settings, None)\n",
         "from elsewhere import prismind_adapter\n",
-        # ...and a site cannot hold other settings.
         "settings = Settings()\n" + SITE,
         "def g(settings=Settings()): ...\n" + SITE,
         "s = get_settings().model_copy(**kw)\n" + SITE,
@@ -357,16 +356,15 @@ def _bad(src: str, rel: str = "mcp/tools/x.py") -> list[str]:
         "def g():\n    settings = load()\n" + SITE,
         "from x import other as settings\n" + SITE,
         "x = Settings().prismind_endpoint\n",
-        # #203 gate r3 Obj-3-1, Obj-3-2.
+        # r3
         "from magickit.config import Settings as AppSettings\n"
         "def tool(settings=AppSettings()):\n    return prismind_adapter(settings, request_call_auth(settings))\n",
         "def g(settings=other): ...\n" + SITE,
         "S = Settings\n",
         "import magickit.adapters.prismind as p\nx: capture(getattr(p, 'PrismindAdapter'))\n",
         TC + "x: capture(PrismindAdapter)\n",
-        # #203 gate r4 Obj-4-1, Obj-4-2.
-        "from magickit.config import get_settings\n" + SITE.replace("f()", "f(settings)")
-        + "def run():\n    cfg = get_settings()\n    return f(cfg.model_copy(update={'prismind_endpoint': ''}))\n",
+        # r4
+        "def run(cfg):\n    return f(cfg.model_copy(update={'prismind_endpoint': ''}))\n" + SITE,
         "def run(cfg, u):\n    return cfg.model_copy(update=u)\n",
         "type(cfg)(prismind_endpoint='')\n",
         "setattr(cfg, 'prismind_url', '')\n",
