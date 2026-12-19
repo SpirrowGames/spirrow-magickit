@@ -4,7 +4,8 @@ T-magickit-asserts-prismind-principal r1 §3-2, r2 Obj-1-11. Outside
 ``adapters/prismind.py`` and ``adapters/prismind_factory.py``:
 
 - ``PrismindAdapter`` is imported only under ``if TYPE_CHECKING:`` and named
-  only in annotations; any call, alias, tuple entry or ``getattr`` string
+  only in type-expression annotations (no call inside; a string only as the
+  whole annotation); any call, alias, tuple entry or ``getattr`` string
   fails (so the class cannot be constructed; F1's ``api/routes.py:460``).
   ``adapters/__init__.py`` may keep exactly the deprecated re-export.
 - ``prismind_url`` is read only in ``config.py`` and
@@ -35,12 +36,18 @@ FACTORY_MODULES = {"magickit.adapters.prismind_factory", "magickit.adapters"}
 _SETTINGS_NAMES = {"settings", "_settings"}
 
 
+#: An annotation is exempt only if built from these (no call, walrus, ...).
+_TYPE_EXPR = (ast.Name, ast.Attribute, ast.Subscript, ast.Constant, ast.BinOp, ast.BitOr,
+              ast.Tuple, ast.List, ast.expr_context)
+
+
 def _annotation_nodes(tree: ast.AST) -> set[int]:
+    """Nodes of type-expression annotations; a string only as the whole one."""
     ids: set[int] = set()
 
     def mark(node: ast.AST | None) -> None:
-        if node is not None:
-            ids.update(id(n) for n in ast.walk(node))
+        if node is not None and all(isinstance(n, _TYPE_EXPR) for n in ast.walk(node)):
+            ids.update(id(n) for n in ast.walk(node) if n is node or not isinstance(n, ast.Constant))
 
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -107,9 +114,9 @@ def _mentions_class(node: ast.AST) -> bool:
 def violations(source: str, rel: str) -> list[str]:
     tree = ast.parse(source)
     found: list[str] = []
+    ann = _annotation_nodes(tree)
+    tc = _type_checking_nodes(tree)
     if rel not in CLASS_ALLOWED:
-        ann = _annotation_nodes(tree)
-        tc = _type_checking_nodes(tree)
         export = _package_export_nodes(tree) if rel == PACKAGE_INIT else set()
         for node in ast.walk(tree):
             line = getattr(node, "lineno", 0)
@@ -143,7 +150,7 @@ def violations(source: str, rel: str) -> list[str]:
     if rel != "adapters/prismind_factory.py":
         found += _factory_violations(tree, rel)
     if rel != "config.py":
-        found += _settings_violations(tree, rel)
+        found += _settings_violations(tree, rel, ann | tc)
     return found
 
 
@@ -171,13 +178,15 @@ def _factory_violations(tree: ast.AST, rel: str) -> list[str]:
     return found
 
 
-def _settings_violations(tree: ast.AST, rel: str) -> list[str]:
-    """No ``Settings`` built (but one read at once for a non-Prismind field)
-    or copied, no ``prismind*`` field set; with sites, ``settings`` /
-    ``_settings`` bound only as a parameter, to ``get_settings()``, ``None``
-    or (a setter's) ``settings``."""
+def _settings_violations(tree: ast.AST, rel: str, typing_only: set[int]) -> list[str]:
+    """No ``Settings`` built (but one read at once for a non-Prismind field),
+    aliased, passed around or copied, no ``prismind*`` field set; with sites,
+    ``settings`` / ``_settings`` bound only as a parameter defaulting to
+    ``None`` (or none), to ``get_settings()``, ``None`` or (a setter's)
+    ``settings``."""
     found: list[str] = []
     parent = {id(c): n for n in ast.walk(tree) for c in ast.iter_child_nodes(n)}
+    funcs = {id(n.func) for n in ast.walk(tree) if isinstance(n, ast.Call)}
     ok_targets: set[int] = set()
     sites = any(
         isinstance(n, ast.Call) and getattr(n.func, "id", None) == FACTORY for n in ast.walk(tree)
@@ -198,13 +207,32 @@ def _settings_violations(tree: ast.AST, rel: str) -> list[str]:
                 isinstance(up, ast.Attribute) and not up.attr.startswith("prismind")
             ):
                 found.append(f"{rel}:{line}: Settings built")
-            elif name in ("model_copy", "model_construct"):
-                found.append(f"{rel}:{line}: {name}()")
+            elif name in ("model_copy", "model_construct") and "settings" in ast.unparse(
+                getattr(f, "value", f)
+            ).lower():
+                found.append(f"{rel}:{line}: {name}() of settings")
         elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store):
             if node.attr.startswith("prismind"):
                 found.append(f"{rel}:{line}: {node.attr} set")
-        elif not sites:
+        if (
+            (isinstance(node, ast.alias) and node.name == "Settings" and node.asname)
+            or (isinstance(node, ast.Constant) and node.value == "Settings" and id(node) not in typing_only)
+            or (
+                "Settings" in (getattr(node, "id", 0), getattr(node, "attr", 0))
+                and id(node) not in funcs | typing_only
+            )
+        ):
+            found.append(f"{rel}:{line}: Settings aliased or passed around")
+        if not sites:
             continue
+        if isinstance(node, ast.arguments):
+            line = parent[id(node)].lineno
+            pos = [*node.posonlyargs, *node.args]
+            pairs = [*zip(pos[len(pos) - len(node.defaults):], node.defaults),
+                     *zip(node.kwonlyargs, node.kw_defaults)]
+            for arg, default in pairs:
+                if arg.arg in _SETTINGS_NAMES and default is not None and ast.unparse(default) != "None":
+                    found.append(f"{rel}:{line}: {arg.arg} defaults to other settings")
         elif isinstance(node, ast.Name) and node.id in _SETTINGS_NAMES:
             if isinstance(node.ctx, ast.Store) and id(node) not in ok_targets:
                 found.append(f"{rel}:{line}: {node.id} rebound")
@@ -359,6 +387,13 @@ def _bad(src: str, rel: str = "mcp/tools/x.py") -> list[str]:
         "def g():\n    settings = load()\n" + SITE,
         "from x import other as settings\n" + SITE,
         "x = Settings().prismind_endpoint\n",
+        # #203 gate r3 Obj-3-1, Obj-3-2.
+        "from magickit.config import Settings as AppSettings\n"
+        "def tool(settings=AppSettings()):\n    return prismind_adapter(settings, request_call_auth(settings))\n",
+        "def g(settings=other): ...\n" + SITE,
+        "S = Settings\n",
+        "import magickit.adapters.prismind as p\nx: capture(getattr(p, 'PrismindAdapter'))\n",
+        TC + "x: capture(PrismindAdapter)\n",
     ],
 )
 def test_guard_catches(src):
@@ -378,6 +413,7 @@ def test_guard_catches(src):
             "x.py",
         ),
         ("def g(settings=None):\n    settings = settings or get_settings()\n", "x.py"),  # no site
+        ("r = response.model_copy(update={})\n" + SITE, "x.py"),
     ],
 )
 def test_guard_allows(src, rel):
