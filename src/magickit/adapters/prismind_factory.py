@@ -81,8 +81,7 @@ def check_startup_settings(settings: "Settings") -> PrismindEndpoint:
     ``prismind_endpoint``: the unmigrated sites read ``prismind_url`` only,
     so another endpoint would be reported while they talk to the legacy one.
     Pinned by tests/unit/test_prismind_settings.py::test_startup_refuses_explicit_endpoint_until_migration
-    and ::test_mcp_server_startup_refuses_explicit_endpoint /
-    ::test_api_startup_refuses_explicit_endpoint.
+    and ::test_startup_refuses_explicit_endpoint_in_both_entry_points.
     """
     endpoint = settings.prismind_endpoint_resolved()
     if settings.prismind_endpoint.strip():

@@ -266,6 +266,38 @@ async def test_backend_reader_error_becomes_peer_mismatch_and_closes():
     assert seen == [excinfo.value]
 
 
+class _CloseFailsStream(_FakeStream):
+    async def aclose(self) -> None:
+        self.closed = True
+        raise OSError("close failed")
+
+
+class _CloseFailsInner(_FakeInner):
+    async def connect_unix_socket(self, path, timeout=None, socket_options=None):
+        s = _CloseFailsStream(self._sock)
+        self.streams.append(s)
+        return s
+
+
+@pytest.mark.parametrize("reader_uid", [1234, None])
+async def test_backend_mismatch_reported_when_close_fails(reader_uid):
+    """A failing close of the refused socket neither hides the refusal nor
+    skips the mismatch hook (PR-gate round 2 objection 1)."""
+
+    def reader(sock):
+        if reader_uid is None:
+            raise OSError("no creds")
+        return reader_uid
+
+    inner = _CloseFailsInner()
+    seen: list[PrismindPeerMismatch] = []
+    backend = PeerCheckedBackend(999, inner=inner, uid_reader=reader, on_peer_mismatch=seen.append)
+    with pytest.raises(PrismindPeerMismatch) as excinfo:
+        await backend.connect_unix_socket("/run/p.sock")
+    assert seen == [excinfo.value]
+    assert inner.streams[0].closed and inner.streams[0].written == b""
+
+
 async def test_backend_reports_each_refused_socket_and_no_accepted_one():
     uids = iter([999, 1234])
     inner = _FakeInner()

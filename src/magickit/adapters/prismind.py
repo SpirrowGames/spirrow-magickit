@@ -13,7 +13,7 @@ from mcp import ClientSession
 from mcp.client.sse import sse_client
 from pydantic import BaseModel
 
-from magickit.adapters.mcp_base import MCPBaseAdapter
+from magickit.adapters.mcp_base import MCPBaseAdapter, normalize_sse_url
 from magickit.adapters.prismind_transport import (
     PrismindEndpoint,
     PrismindPeerMismatch,
@@ -347,10 +347,17 @@ class Document(BaseModel):
     score: float = 0.0
 
 
-def _normalized_sse_url(url: str) -> str:
-    """``url`` normalised the way ``MCPBaseAdapter.__init__`` normalises it."""
-    url = url.rstrip("/")
-    return url if url.endswith("/sse") else f"{url}/sse"
+def _refusal(recorded: PrismindPeerMismatch) -> PrismindPeerMismatch:
+    """The error a refused socket ends the UDS session with.
+
+    A new ``PrismindPeerMismatch`` caused by the recorded one, so the recorded
+    one keeps its own cause (e.g. the credential-read ``OSError``) and is
+    never given the SDK's wrapper -- which may contain it -- as its cause:
+    the chain stays acyclic (pinned by
+    tests/unit/test_prismind_uds_session.py::test_mismatch_is_raised_as_peer_mismatch_on_the_get
+    and ::test_unreadable_peer_on_the_get_keeps_its_cause).
+    """
+    return PrismindPeerMismatch(str(recorded))
 
 
 class PrismindAdapter(MCPBaseAdapter):
@@ -391,7 +398,7 @@ class PrismindAdapter(MCPBaseAdapter):
         # a TCP adapter for ``sse_url`` (the pre-Q-1 shape, kept for tests).
         # Given both, they must name the same place: one endpoint authority
         # (pinned by tests/unit/test_prismind_factory.py::test_adapter_refuses_inconsistent_endpoint).
-        if endpoint is not None and _normalized_sse_url(endpoint.sse_url) != self.sse_url:
+        if endpoint is not None and normalize_sse_url(endpoint.sse_url) != self.sse_url:
             raise ValueError(
                 f"sse_url {self.sse_url!r} does not match endpoint {endpoint.display!r}"
             )
@@ -451,14 +458,14 @@ class PrismindAdapter(MCPBaseAdapter):
                     async with ClientSession(read, write) as session:
                         await session.initialize()
                         yield session
-        except BaseException as exc:
+        except BaseException:
             # Whatever the SDK wrapped it in, a refused socket surfaces as
-            # itself; anything else propagates untouched.
+            # PrismindPeerMismatch; anything else propagates untouched.
             if refused:
-                raise refused[0] from exc
+                raise _refusal(refused[0]) from refused[0]
             raise
         if refused:
-            raise refused[0]
+            raise _refusal(refused[0]) from refused[0]
 
     @property
     def opt_in_categories(self) -> frozenset[str]:

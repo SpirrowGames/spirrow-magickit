@@ -30,6 +30,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
+import anyio
 import httpcore
 import httpx
 
@@ -209,6 +210,19 @@ def _default_inner_backend() -> httpcore.AsyncNetworkBackend:
     return AutoBackend()
 
 
+async def _close_quietly(stream: httpcore.AsyncNetworkStream, path: str) -> None:
+    """Close a socket that is being refused; a close error is logged only.
+
+    Shielded, so a cancellation that the refusal itself triggers (the
+    adapter's mismatch hook cancels the session) cannot leave it open.
+    """
+    try:
+        with anyio.CancelScope(shield=True):
+            await stream.aclose()
+    except Exception as close_exc:
+        logger.warning("prismind.refused_socket_close_failed", path=path, error=str(close_exc))
+
+
 class PeerCheckedBackend(httpcore.AsyncNetworkBackend):
     """A network backend that only opens peer-checked Unix sockets.
 
@@ -277,13 +291,19 @@ class PeerCheckedBackend(httpcore.AsyncNetworkBackend):
                     f"Prismind socket peer uid {uid} != expected {self._expected_uid}"
                 )
         except PrismindPeerMismatch as exc:
-            await stream.aclose()
+            # The refusal is reported and raised even when closing the
+            # refused socket fails: the close error is logged, never raised
+            # in its place (pinned by
+            # tests/unit/test_prismind_transport.py::test_backend_mismatch_reported_when_close_fails).
             logger.warning("prismind.peer_mismatch", path=path)
-            if self._on_peer_mismatch is not None:
-                self._on_peer_mismatch(exc)
+            try:
+                await _close_quietly(stream, path)
+            finally:
+                if self._on_peer_mismatch is not None:
+                    self._on_peer_mismatch(exc)
             raise
         except BaseException:
-            await stream.aclose()
+            await _close_quietly(stream, path)
             raise
         return stream
 
