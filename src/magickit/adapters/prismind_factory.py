@@ -1,12 +1,11 @@
 """The one place a Prismind adapter is built (Q-1, r1 §3-2/§3-4).
 
-T-magickit-asserts-prismind-principal. Every Prismind adapter in ``src/`` is
-to come from :func:`prismind_adapter`. Moving the existing construction sites
-here, and the AST guard that holds them here, is a separate change; until it
-lands, sites outside this module still build ``PrismindAdapter`` directly
-from ``prismind_url`` (TCP only, as before). So that no endpoint can be in
-force that those sites ignore, :func:`check_startup_settings` refuses any
-non-empty ``prismind_endpoint`` at startup until that change lifts it.
+T-magickit-asserts-prismind-principal. Every Prismind adapter in ``src/``
+comes from :func:`prismind_adapter`, as far as the syntactic check
+``tests/unit/test_prismind_factory_guard.py`` documents. Since every site
+builds through the factory, :func:`check_startup_settings` accepts an
+explicit ``tcp:`` endpoint; ``uds:`` is refused until the principal is
+asserted on the wire.
 
 The principal:
 
@@ -19,6 +18,9 @@ The principal:
 - The auth is handed to the factory explicitly and bound, frozen, to the
   adapter it builds; each factory call builds a new adapter
   (tests/unit/test_prismind_factory.py::test_each_factory_call_builds_a_new_adapter).
+  Measured by reading the call sites on 2026-12-19 when this module was
+  added: every site calls the factory inside a tool function or request
+  handler, and none keeps an adapter at module level.
 - Binding is all this module does. Nothing here puts the principal on the
   wire: the session ``PrismindAdapter._get_session`` opens does not read
   ``auth``, and tool calls keep their own ``user`` arguments. Asserting the
@@ -26,7 +28,9 @@ The principal:
   increment, in ``PrismindAdapter.call_tool``; until it lands, a ``uds:``
   endpoint must not be deployed.
 - Callers that have no authenticated principal of their own pass
-  ``auth=None`` on purpose: the identity-sync sender in ``main.py``.
+  ``auth=None`` on purpose: the identity gates (``GateRead`` was cut, r2
+  Obj-1-1; pinned by ::test_gate_adapter_carries_no_principal), the web
+  dashboard (the web principal was cut, r2 Obj-1-2) and the health probes.
 """
 
 from __future__ import annotations
@@ -76,18 +80,17 @@ def request_call_auth(settings: "Settings") -> PrismindCallAuth | None:
 def check_startup_settings(settings: "Settings") -> PrismindEndpoint:
     """Startup check for both entry points; raises ``PrismindConfigError``.
 
-    Refuses inconsistent endpoint settings (r2 Obj-1-6) and, until every
-    construction site goes through :func:`prismind_adapter`, any non-empty
-    ``prismind_endpoint``: the unmigrated sites read ``prismind_url`` only,
-    so another endpoint would be reported while they talk to the legacy one.
-    Pinned by tests/unit/test_prismind_settings.py::test_startup_refuses_explicit_endpoint_until_migration
-    and ::test_startup_refuses_explicit_endpoint_in_both_entry_points.
+    Refuses inconsistent endpoint settings (r2 Obj-1-6) and, until the
+    principal is asserted on the wire, a ``uds:`` endpoint; ``tcp:`` reaches
+    every site (tests/unit/test_prismind_factory_guard.py). Pinned by tests/unit/test_prismind_settings.py::test_startup_accepts_tcp_refuses_uds_until_principal
+    and ::test_startup_tcp_and_uds_endpoints_in_both_entry_points.
     """
     endpoint = settings.prismind_endpoint_resolved()
-    if settings.prismind_endpoint.strip():
+    if endpoint.is_uds:
         raise PrismindConfigError(
-            "prismind_endpoint is not accepted yet: some Prismind adapters are "
-            "still built from prismind_url, so set prismind_url instead"
+            "prismind_endpoint uds: is not accepted yet: Magickit does not "
+            "assert a principal on Prismind calls, so use a tcp: endpoint or "
+            "prismind_url"
         )
     return endpoint
 

@@ -100,7 +100,7 @@ async def _checkpoint_kwargs(tools: dict[str, Any], **call: Any) -> dict[str, An
     caller-visible ``success`` does not distract from what this helper is
     inspecting (which field-set actually got forwarded).
     """
-    with patch.object(session_tools, "PrismindAdapter") as MockAdapter:
+    with patch.object(session_tools, "prismind_adapter") as MockAdapter:
         inst = MockAdapter.return_value
         inst.save_session = AsyncMock(
             return_value={"success": True, "saved_to": ["MCP Memory Server"]}
@@ -126,7 +126,7 @@ async def _checkpoint_result(
 
     Used for the D1 receipt tests where the *response* is what matters.
     """
-    with patch.object(session_tools, "PrismindAdapter") as MockAdapter:
+    with patch.object(session_tools, "prismind_adapter") as MockAdapter:
         inst = MockAdapter.return_value
         inst.save_session = AsyncMock(return_value=save_return)
 
@@ -210,7 +210,7 @@ class TestCheckpointRejectsBrokenRequiredValues:
     """
 
     async def _rejected(self, tools: dict[str, Any], **call: Any) -> Any:
-        with patch.object(session_tools, "PrismindAdapter") as MockAdapter:
+        with patch.object(session_tools, "prismind_adapter") as MockAdapter:
             inst = MockAdapter.return_value
             inst.save_session = AsyncMock(
                 return_value={"success": True, "saved_to": ["MCP Memory Server"]}
@@ -259,7 +259,7 @@ class TestRequiredFieldsAtTheMcpBoundary:
 
         server = FastMCP("t")
         session_tools.register_tools(server, settings)
-        with patch.object(session_tools, "PrismindAdapter") as MockAdapter:
+        with patch.object(session_tools, "prismind_adapter") as MockAdapter:
             inst = MockAdapter.return_value
             inst.save_session = AsyncMock(
                 return_value={"success": True, "saved_to": ["MCP Memory Server"]}
@@ -651,7 +651,7 @@ class TestCheckpointSuccessIsFailClosed:
     @pytest.mark.asyncio
     async def test_success_false_when_save_session_raises(self, tools):
         """An exception was already the loud path; keep it loud in the receipt."""
-        with patch.object(session_tools, "PrismindAdapter") as MockAdapter:
+        with patch.object(session_tools, "prismind_adapter") as MockAdapter:
             inst = MockAdapter.return_value
             inst.save_session = AsyncMock(side_effect=RuntimeError("boom"))
 
@@ -674,7 +674,7 @@ class TestCheckpointSuccessIsFailClosed:
         existing behaviour), and the session-persisted receipt remains
         the truth of what happened to the checkpoint itself.
         """
-        with patch.object(session_tools, "PrismindAdapter") as MockAdapter:
+        with patch.object(session_tools, "prismind_adapter") as MockAdapter:
             inst = MockAdapter.return_value
             inst.save_session = AsyncMock(
                 return_value={"success": True, "saved_to": ["MCP Memory Server"]}
@@ -723,7 +723,7 @@ class TestCheckpointReceiptShapeIsStable:
 
     @pytest.mark.asyncio
     async def test_receipt_keys_present_even_when_save_raises(self, tools):
-        with patch.object(session_tools, "PrismindAdapter") as MockAdapter:
+        with patch.object(session_tools, "prismind_adapter") as MockAdapter:
             inst = MockAdapter.return_value
             inst.save_session = AsyncMock(side_effect=RuntimeError("boom"))
 
@@ -770,7 +770,7 @@ class TestMessageAlwaysReportsUnsavedDecisions:
         shared accumulator would print it twice and could evict the
         decision failure from the truncation window (msg-323 §2(b)).
         """
-        with patch.object(session_tools, "PrismindAdapter") as MockAdapter:
+        with patch.object(session_tools, "prismind_adapter") as MockAdapter:
             inst = MockAdapter.return_value
             inst.save_session = AsyncMock(side_effect=RuntimeError("boom"))
             inst.add_knowledge = AsyncMock(side_effect=RuntimeError("knowledge down"))
@@ -794,7 +794,7 @@ class TestMessageAlwaysReportsUnsavedDecisions:
     @pytest.mark.asyncio
     async def test_an_empty_saved_to_still_reports_the_decision_failure(self, tools):
         """``persisted is False`` keeps its own reason *and* gains the decision."""
-        with patch.object(session_tools, "PrismindAdapter") as MockAdapter:
+        with patch.object(session_tools, "prismind_adapter") as MockAdapter:
             inst = MockAdapter.return_value
             inst.save_session = AsyncMock(
                 return_value={"success": True, "saved_to": []}
@@ -818,7 +818,7 @@ class TestMessageAlwaysReportsUnsavedDecisions:
     @pytest.mark.asyncio
     async def test_a_missing_saved_to_still_reports_the_decision_failure(self, tools):
         """``persisted is None`` likewise: the no-answer text is not a swallow."""
-        with patch.object(session_tools, "PrismindAdapter") as MockAdapter:
+        with patch.object(session_tools, "prismind_adapter") as MockAdapter:
             inst = MockAdapter.return_value
             inst.save_session = AsyncMock(return_value={"success": True})
             inst.add_knowledge = AsyncMock(side_effect=RuntimeError("knowledge down"))
@@ -849,7 +849,7 @@ class TestMessageAlwaysReportsUnsavedDecisions:
         That is this thread's defect in its purest form, so it is one of
         the cases R5 has to cover.
         """
-        with patch.object(session_tools, "PrismindAdapter") as MockAdapter:
+        with patch.object(session_tools, "prismind_adapter") as MockAdapter:
             inst = MockAdapter.return_value
             inst.save_session = AsyncMock(
                 return_value={"success": True, "saved_to": ["MCP Memory Server"]}

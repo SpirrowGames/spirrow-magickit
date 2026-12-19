@@ -16,11 +16,11 @@ from magickit.adapters.prismind import (
     THREAD_STATE_FOUND,
     THREAD_STATE_NONE,
     THREAD_STATE_UNREAD,
-    PrismindAdapter,
     check_partition,
     downstream_failure,
     validate_thread_partition,
 )
+from magickit.adapters.prismind_factory import prismind_adapter, request_call_auth
 from magickit.config import Settings
 from magickit.core.identity_normalize import normalize_identity_key
 from magickit.utils.logging import get_logger
@@ -162,10 +162,7 @@ async def _begin_task_impl(
     # Auto-detect user if not specified
     effective_user = user or get_current_user()
 
-    prismind = PrismindAdapter(
-        sse_url=_settings.prismind_url,
-        timeout=_settings.prismind_timeout,
-    )
+    prismind = prismind_adapter(_settings, request_call_auth(_settings))
 
     logger.info(
         "Starting task session",
@@ -642,10 +639,7 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
         # Auto-detect user if not specified
         effective_user = user or get_current_user()
 
-        prismind = PrismindAdapter(
-            sse_url=_settings.prismind_url,
-            timeout=_settings.prismind_timeout,
-        )
+        prismind = prismind_adapter(_settings, request_call_auth(_settings))
 
         saved_to = []
         knowledge_added = 0
@@ -980,10 +974,7 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
         # Auto-detect user if not specified
         effective_user = user or get_current_user()
 
-        prismind = PrismindAdapter(
-            sse_url=_settings.prismind_url,
-            timeout=_settings.prismind_timeout,
-        )
+        prismind = prismind_adapter(_settings, request_call_auth(_settings))
 
         saved_to = []
         insights_saved = 0
@@ -1278,10 +1269,7 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
         # Auto-detect user if not specified
         effective_user = user or get_current_user()
 
-        prismind = PrismindAdapter(
-            sse_url=_settings.prismind_url,
-            timeout=_settings.prismind_timeout,
-        )
+        prismind = prismind_adapter(_settings, request_call_auth(_settings))
 
         logger.info(
             "Updating progress",
@@ -1373,10 +1361,7 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
         if _settings is None:
             raise RuntimeError("Settings not initialized")
 
-        prismind = PrismindAdapter(
-            sse_url=_settings.prismind_url,
-            timeout=_settings.prismind_timeout,
-        )
+        prismind = prismind_adapter(_settings, request_call_auth(_settings))
 
         logger.info("Listing context authors", project=project, user=user or "all")
 
@@ -1509,10 +1494,7 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
                 ),
             }
 
-        prismind = PrismindAdapter(
-            sse_url=_settings.prismind_url,
-            timeout=_settings.prismind_timeout,
-        )
+        prismind = prismind_adapter(_settings, request_call_auth(_settings))
 
         logger.info(
             "Upserting identity",
@@ -1625,10 +1607,7 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
                 "error": "identity_name is required",
             }
 
-        prismind = PrismindAdapter(
-            sse_url=_settings.prismind_url,
-            timeout=_settings.prismind_timeout,
-        )
+        prismind = prismind_adapter(_settings, request_call_auth(_settings))
 
         logger.info("Reading identity", identity_name=identity_name, user=user or "")
 

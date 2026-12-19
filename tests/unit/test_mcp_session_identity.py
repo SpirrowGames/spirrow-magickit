@@ -73,7 +73,7 @@ class TestUpsertIdentityTool:
             "message": "ok",
         }
 
-        with patch.object(session_tools, "PrismindAdapter") as MockAdapter:
+        with patch.object(session_tools, "prismind_adapter") as MockAdapter:
             inst = MockAdapter.return_value
             inst.upsert_identity = AsyncMock(return_value=upstream)
 
@@ -105,7 +105,7 @@ class TestUpsertIdentityTool:
     @pytest.mark.asyncio
     async def test_empty_persona_description_becomes_none(self, tools):
         """Empty persona_description default is forwarded as None so upstream preserves."""
-        with patch.object(session_tools, "PrismindAdapter") as MockAdapter:
+        with patch.object(session_tools, "prismind_adapter") as MockAdapter:
             inst = MockAdapter.return_value
             inst.upsert_identity = AsyncMock(
                 return_value={"success": True, "created": False, "identity": {}}
@@ -125,7 +125,7 @@ class TestUpsertIdentityTool:
     @pytest.mark.asyncio
     async def test_keep_allowed_roles_forwarded(self, tools):
         """keep_allowed_roles=True is forwarded to the adapter."""
-        with patch.object(session_tools, "PrismindAdapter") as MockAdapter:
+        with patch.object(session_tools, "prismind_adapter") as MockAdapter:
             inst = MockAdapter.return_value
             inst.upsert_identity = AsyncMock(
                 return_value={"success": True, "created": False, "identity": {}}
@@ -145,7 +145,7 @@ class TestUpsertIdentityTool:
     @pytest.mark.asyncio
     async def test_empty_identity_name_fails_fast(self, tools):
         """Empty identity_name returns an error without hitting the adapter."""
-        with patch.object(session_tools, "PrismindAdapter") as MockAdapter:
+        with patch.object(session_tools, "prismind_adapter") as MockAdapter:
             inst = MockAdapter.return_value
             inst.upsert_identity = AsyncMock()
 
@@ -163,7 +163,7 @@ class TestUpsertIdentityTool:
     @pytest.mark.asyncio
     async def test_adapter_exception_becomes_failure_dict(self, tools):
         """A raised exception is converted to {success: False, ...}."""
-        with patch.object(session_tools, "PrismindAdapter") as MockAdapter:
+        with patch.object(session_tools, "prismind_adapter") as MockAdapter:
             inst = MockAdapter.return_value
             inst.upsert_identity = AsyncMock(side_effect=RuntimeError("boom"))
 
@@ -190,7 +190,7 @@ class TestUpsertIdentityTool:
             "details": {"field": "independence_class", "value": "cli_robot"},
         }
 
-        with patch.object(session_tools, "PrismindAdapter") as MockAdapter:
+        with patch.object(session_tools, "prismind_adapter") as MockAdapter:
             inst = MockAdapter.return_value
             inst.upsert_identity = AsyncMock(return_value=envelope)
 
@@ -226,7 +226,7 @@ class TestUpsertIdentityEmbodimentRemoved:
         server = FastMCP("t")
         session_tools.register_tools(server, settings)
 
-        with patch.object(session_tools, "PrismindAdapter") as MockAdapter:
+        with patch.object(session_tools, "prismind_adapter") as MockAdapter:
             async with Client(server) as client:
                 with pytest.raises(ToolError, match="embodiment"):
                     await client.call_tool(
@@ -281,7 +281,7 @@ class TestListContextAuthorsTool:
             "message": "ok",
         }
 
-        with patch.object(session_tools, "PrismindAdapter") as MockAdapter:
+        with patch.object(session_tools, "prismind_adapter") as MockAdapter:
             inst = MockAdapter.return_value
             inst.list_context_authors = AsyncMock(return_value=upstream)
 
@@ -312,7 +312,7 @@ class TestGetIdentityTool:
 
     @staticmethod
     async def _call(tools, upstream=None, exc=None, **kwargs):
-        with patch.object(session_tools, "PrismindAdapter") as MockAdapter:
+        with patch.object(session_tools, "prismind_adapter") as MockAdapter:
             inst = MockAdapter.return_value
             inst.get_identity = AsyncMock(return_value=upstream, side_effect=exc)
             return await tools["get_identity"](**kwargs)
@@ -520,7 +520,7 @@ class TestGetIdentityTool:
 
     @pytest.mark.asyncio
     async def test_explicit_user_is_forwarded_and_echoed_as_resolved(self, tools):
-        with patch.object(session_tools, "PrismindAdapter") as MockAdapter:
+        with patch.object(session_tools, "prismind_adapter") as MockAdapter:
             inst = MockAdapter.return_value
             inst.get_identity = AsyncMock(
                 return_value=self._ok({"identity_name": "Bohr", "user": "sgadmin"})
@@ -565,7 +565,7 @@ class TestGetIdentityTool:
 
     @pytest.mark.asyncio
     async def test_never_calls_upsert(self, tools):
-        with patch.object(session_tools, "PrismindAdapter") as MockAdapter:
+        with patch.object(session_tools, "prismind_adapter") as MockAdapter:
             inst = MockAdapter.return_value
             inst.get_identity = AsyncMock(return_value=self._ok({"user": "u"}))
             inst.upsert_identity = AsyncMock()

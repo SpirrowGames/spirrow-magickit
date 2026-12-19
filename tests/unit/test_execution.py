@@ -509,7 +509,7 @@ class TestFinalizeExecution:
     @pytest.mark.asyncio
     async def test_saves_to_knowledge_when_enabled(self):
         """Test that results are saved to Prismind when enabled."""
-        with patch.object(execution, "PrismindAdapter") as mock_prismind_class:
+        with patch.object(execution, "prismind_adapter") as mock_prismind_class:
             mock_prismind = AsyncMock()
             mock_prismind.add_knowledge = AsyncMock(return_value={"success": True})
             mock_prismind_class.return_value = mock_prismind

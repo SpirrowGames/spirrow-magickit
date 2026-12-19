@@ -79,34 +79,35 @@ def test_peer_uid_numeric_env_string_still_accepted(monkeypatch):
     assert Settings(prismind_peer_uid=4242).prismind_peer_uid == 4242
 
 
-def test_startup_refuses_explicit_endpoint_until_migration():
-    """Unmigrated sites read prismind_url only (gate #204 obj 1)."""
+def test_startup_accepts_tcp_refuses_uds_until_principal():
+    """Every site is migrated, so tcp: is honoured; uds: waits for the
+    principal on the wire (Bohr msg-3220 DECIDED, security-tighten)."""
     from magickit.adapters.prismind_factory import check_startup_settings
 
     ep = check_startup_settings(Settings(prismind_url="http://localhost:8112"))
     assert (ep.kind, ep.target) == ("tcp", "http://localhost:8112")
-    for bad in (
-        Settings(prismind_endpoint="tcp:http://other:8112"),
-        Settings(prismind_endpoint="uds:/run/p.sock", prismind_peer_uid=4242),
-    ):
-        with pytest.raises(PrismindConfigError):
-            check_startup_settings(bad)
+    ep = check_startup_settings(Settings(prismind_endpoint="tcp:http://other:8112"))
+    assert (ep.kind, ep.target) == ("tcp", "http://other:8112")
+    with pytest.raises(PrismindConfigError, match="uds: is not accepted yet"):
+        check_startup_settings(
+            Settings(prismind_endpoint="uds:/run/p.sock", prismind_peer_uid=4242)
+        )
 
 
 @pytest.mark.parametrize("entry", ["mcp", "api"])
-def test_startup_refuses_explicit_endpoint_in_both_entry_points(monkeypatch, entry):
-    explicit = Settings(prismind_endpoint="tcp:http://other:8112")
-    if entry == "mcp":
-        monkeypatch.setenv("MAGICKIT_AUTH_DISABLED", "1")
-        import magickit.mcp_server as mod
+def test_startup_tcp_and_uds_endpoints_in_both_entry_points(monkeypatch, entry):
+    """Both entry points accept an explicit tcp: endpoint and refuse uds:."""
+    monkeypatch.setenv("MAGICKIT_AUTH_DISABLED", "1")
+    import magickit.main
+    import magickit.mcp_server
 
-        create = mod.create_mcp_server
-    else:
-        import magickit.main as mod
-
-        create = mod.create_app
-    monkeypatch.setattr(mod, "get_settings", lambda: explicit)
-    with pytest.raises(PrismindConfigError, match="not accepted yet"):
+    mod = magickit.mcp_server if entry == "mcp" else magickit.main
+    create = mod.create_mcp_server if entry == "mcp" else mod.create_app
+    monkeypatch.setattr(mod, "get_settings", lambda: Settings(prismind_endpoint="tcp:http://o:1"))
+    assert create() is not None
+    uds = Settings(prismind_endpoint="uds:/run/p.sock", prismind_peer_uid=4242)
+    monkeypatch.setattr(mod, "get_settings", lambda: uds)
+    with pytest.raises(PrismindConfigError, match="uds: is not accepted yet"):
         create()
 
 

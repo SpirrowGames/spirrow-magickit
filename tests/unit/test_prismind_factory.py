@@ -70,6 +70,18 @@ def test_each_factory_call_builds_a_new_adapter():
     assert prismind_adapter(s, None) is not prismind_adapter(s, None)
 
 
+def test_gate_adapter_carries_no_principal(monkeypatch):
+    """GateRead was cut (r2 Obj-1-1): the identity gates build with auth=None."""
+    from magickit.mcp.tools import chatroom
+
+    monkeypatch.setattr(chatroom, "_settings", Settings(prismind_principal_users=USERS))
+    with patch(
+        "magickit.mcp.tools.chatroom_relay.current_principal",
+        return_value="google:alice@example.com",
+    ):
+        assert chatroom._prismind_adapter().auth is None
+
+
 def test_adapter_refuses_inconsistent_endpoint():
     """One endpoint authority: sse_url and endpoint must agree (gate #204 obj 5)."""
     from magickit.adapters.prismind import PrismindAdapter
@@ -88,3 +100,12 @@ def test_adapter_refuses_inconsistent_endpoint():
 def test_factory_module_exports():
     assert pf.prismind_adapter is prismind_adapter
 
+
+async def test_health_reports_unresolved_endpoint():
+    """A resolution failure is reported once, not re-raised by the handler."""
+    from magickit.mcp.tools.health import _check_prismind
+
+    s = Settings(prismind_endpoint="uds:/run/p.sock")  # no peer uid
+    out = await _check_prismind(s)
+    assert out["status"] == "error" and out["url"] == "<unresolved>"
+    assert "prismind_peer_uid" in out["error"]

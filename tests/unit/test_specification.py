@@ -116,7 +116,7 @@ class TestStartSpecification:
         """Test that Prismind is searched for templates when feature_type is given."""
         with (
             patch.object(specification, "LexoraAdapter") as mock_lexora_class,
-            patch.object(specification, "PrismindAdapter") as mock_prismind_class,
+            patch.object(specification, "prismind_adapter") as mock_prismind_class,
         ):
             mock_lexora = AsyncMock()
             mock_lexora.chat = AsyncMock(
