@@ -84,6 +84,18 @@ class Settings(BaseSettings):
     # match only; an unmapped principal carries no principal at all.
     prismind_principal_users: dict[str, str] = Field(default_factory=dict)
 
+    @field_validator("prismind_peer_uid", mode="before")
+    @classmethod
+    def _peer_uid_not_bool(cls, v: Any) -> Any:
+        """Refuse ``true``/``false``: lax int coercion would make ``true`` uid 1.
+
+        Numeric strings (from the environment) still validate as ints.
+        Pinned by tests/unit/test_prismind_settings.py::test_peer_uid_bool_refused.
+        """
+        if isinstance(v, bool):
+            raise ValueError("prismind_peer_uid must be an integer uid, not a boolean")
+        return v
+
     unrealwise_url: str = Field(default="http://localhost:8005")
     unrealwise_timeout: float = Field(default=120.0)
 

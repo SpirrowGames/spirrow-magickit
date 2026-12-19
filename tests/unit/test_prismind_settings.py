@@ -56,6 +56,60 @@ def test_env_url_counts_as_explicit(monkeypatch):
         Settings().prismind_endpoint_resolved()
 
 
+@pytest.mark.parametrize("value", [True, False])
+def test_peer_uid_bool_refused(tmp_path, value):
+    """Lax int coercion would turn ``true`` into uid 1 (gate #204 obj 2)."""
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        Settings(prismind_peer_uid=value)
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text(
+        "services:\n  prismind:\n    endpoint: uds:/run/p.sock\n"
+        f"    peer_uid: {str(value).lower()}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValidationError):
+        Settings.from_yaml(cfg)
+
+
+def test_peer_uid_numeric_env_string_still_accepted(monkeypatch):
+    monkeypatch.setenv("MAGICKIT_PRISMIND_PEER_UID", "4242")
+    assert Settings().prismind_peer_uid == 4242
+    assert Settings(prismind_peer_uid=4242).prismind_peer_uid == 4242
+
+
+def test_startup_refuses_explicit_endpoint_until_migration():
+    """Unmigrated sites read prismind_url only (gate #204 obj 1)."""
+    from magickit.adapters.prismind_factory import check_startup_settings
+
+    ep = check_startup_settings(Settings(prismind_url="http://localhost:8112"))
+    assert (ep.kind, ep.target) == ("tcp", "http://localhost:8112")
+    for bad in (
+        Settings(prismind_endpoint="tcp:http://other:8112"),
+        Settings(prismind_endpoint="uds:/run/p.sock", prismind_peer_uid=4242),
+    ):
+        with pytest.raises(PrismindConfigError):
+            check_startup_settings(bad)
+
+
+@pytest.mark.parametrize("entry", ["mcp", "api"])
+def test_startup_refuses_explicit_endpoint_in_both_entry_points(monkeypatch, entry):
+    explicit = Settings(prismind_endpoint="tcp:http://other:8112")
+    if entry == "mcp":
+        monkeypatch.setenv("MAGICKIT_AUTH_DISABLED", "1")
+        import magickit.mcp_server as mod
+
+        create = mod.create_mcp_server
+    else:
+        import magickit.main as mod
+
+        create = mod.create_app
+    monkeypatch.setattr(mod, "get_settings", lambda: explicit)
+    with pytest.raises(PrismindConfigError, match="not accepted yet"):
+        create()
+
+
 def test_mcp_server_startup_refuses_conflicting_settings(monkeypatch):
     # The module builds a server at import time; import it on the no-auth path.
     monkeypatch.setenv("MAGICKIT_AUTH_DISABLED", "1")

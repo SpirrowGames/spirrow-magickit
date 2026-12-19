@@ -4,7 +4,9 @@ T-magickit-asserts-prismind-principal. Every Prismind adapter in ``src/`` is
 to come from :func:`prismind_adapter`. Moving the existing construction sites
 here, and the AST guard that holds them here, is a separate change; until it
 lands, sites outside this module still build ``PrismindAdapter`` directly
-(TCP only, as before).
+from ``prismind_url`` (TCP only, as before). So that no endpoint can be in
+force that those sites ignore, :func:`check_startup_settings` refuses any
+non-empty ``prismind_endpoint`` at startup until that change lifts it.
 
 The principal:
 
@@ -34,6 +36,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 from magickit.adapters.prismind import PrismindAdapter
+from magickit.adapters.prismind_transport import PrismindConfigError, PrismindEndpoint
 
 if TYPE_CHECKING:
     from magickit.config import Settings
@@ -68,6 +71,26 @@ def request_call_auth(settings: "Settings") -> PrismindCallAuth | None:
     from magickit.mcp.tools.chatroom_relay import current_principal
 
     return call_auth_for_principal(current_principal(), settings.prismind_principal_users)
+
+
+def check_startup_settings(settings: "Settings") -> PrismindEndpoint:
+    """Startup check for both entry points; raises ``PrismindConfigError``.
+
+    Refuses inconsistent endpoint settings (r2 Obj-1-6) and, until every
+    construction site goes through :func:`prismind_adapter`, any non-empty
+    ``prismind_endpoint``: the unmigrated sites read ``prismind_url`` only,
+    so another endpoint would be reported while they talk to the legacy one.
+    Pinned by tests/unit/test_prismind_settings.py::test_startup_refuses_explicit_endpoint_until_migration
+    and ::test_mcp_server_startup_refuses_explicit_endpoint /
+    ::test_api_startup_refuses_explicit_endpoint.
+    """
+    endpoint = settings.prismind_endpoint_resolved()
+    if settings.prismind_endpoint.strip():
+        raise PrismindConfigError(
+            "prismind_endpoint is not accepted yet: some Prismind adapters are "
+            "still built from prismind_url, so set prismind_url instead"
+        )
+    return endpoint
 
 
 def prismind_adapter(

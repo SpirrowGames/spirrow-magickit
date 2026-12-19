@@ -70,6 +70,21 @@ def test_each_factory_call_builds_a_new_adapter():
     assert prismind_adapter(s, None) is not prismind_adapter(s, None)
 
 
+def test_adapter_refuses_inconsistent_endpoint():
+    """One endpoint authority: sse_url and endpoint must agree (gate #204 obj 5)."""
+    from magickit.adapters.prismind import PrismindAdapter
+    from magickit.adapters.prismind_transport import PrismindEndpoint
+
+    ep = PrismindEndpoint(kind="tcp", target="http://a:1")
+    assert PrismindAdapter("http://a:1", endpoint=ep).endpoint is ep
+    assert PrismindAdapter("http://a:1/sse/", endpoint=ep).endpoint is ep
+    with pytest.raises(ValueError):
+        PrismindAdapter("http://b:2", endpoint=ep)
+    uds = PrismindEndpoint(kind="uds", target="/run/p.sock", peer_uid=4242)
+    with pytest.raises(ValueError):
+        PrismindAdapter("http://a:1", endpoint=uds)
+
+
 def test_factory_module_exports():
     assert pf.prismind_adapter is prismind_adapter
 
