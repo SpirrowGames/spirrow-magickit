@@ -166,13 +166,14 @@ async def _check_cognilens(settings: Settings) -> dict[str, Any]:
 async def _check_prismind(settings: Settings) -> dict[str, Any]:
     """Check Prismind service health."""
     start = asyncio.get_event_loop().time()
-    # Resolved once; if resolution itself fails, the error below reports that
-    # failure instead of raising it a second time from the handler (pinned by
+    # Reported from the adapter the probe uses; if building it fails, the
+    # error below reports that failure instead of raising it a second time
+    # from the handler (pinned by
     # tests/unit/test_prismind_factory.py::test_health_reports_unresolved_endpoint).
     url = "<unresolved>"
     try:
-        url = settings.prismind_endpoint_resolved().display
         adapter = prismind_adapter(settings, None)
+        url = adapter.endpoint.display
         healthy = await adapter.health_check()
         elapsed = asyncio.get_event_loop().time() - start
 

@@ -1,11 +1,15 @@
 """The one place a Prismind adapter is built (Q-1, r1 §3-2/§3-4).
 
 T-magickit-asserts-prismind-principal. Every Prismind adapter in ``src/``
-comes from :func:`prismind_adapter`; ``tests/unit/test_prismind_factory_guard.py``
-fails on any import of or reference to ``PrismindAdapter`` outside
-``adapters/prismind.py`` (the definition) and this module, and on any read of
-``prismind_url`` outside ``config.py``. Since every site now builds through
-the factory, an explicit ``tcp:`` endpoint is honoured everywhere and
+comes from :func:`prismind_adapter`. ``tests/unit/test_prismind_factory_guard.py``
+is a syntactic check, and its module docstring is the contract: in short,
+outside ``adapters/prismind.py`` and this module ``PrismindAdapter`` may be
+imported only under ``TYPE_CHECKING`` and named only in annotations (plus the
+deprecated re-export in ``adapters/__init__.py``); ``prismind_url`` is read
+only in ``config.py`` and ``adapters/prismind_transport.py``; the factory is
+only ever called by its plain name, with the process settings. Since every
+site builds through the factory, an explicit ``tcp:`` endpoint is honoured
+everywhere and
 :func:`check_startup_settings` accepts it; a ``uds:`` endpoint is still
 refused at startup until the principal is asserted on the wire.
 
