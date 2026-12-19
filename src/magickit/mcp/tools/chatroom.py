@@ -3911,13 +3911,13 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
                 cursor"). **Not forwarded with digest="only"**: that mode
                 drops the msgs the digest covers after Conclair has
                 returned them, so forwarding would mark read msgs whose
-                body you never received. Once you have read them, call
-                `chatroom_mark_read` with `up_to_msg_id` set to the last
-                msg_id this call returned -- not empty, which would also
-                mark read anything posted since. If `messages` is empty
-                (the digest covers every msg), there is no returned
-                msg_id to mark: skip `chatroom_mark_read` and leave the
-                cursor where it is.
+                body you never received. Do not follow it with
+                `chatroom_mark_read` either: the cursor is one position
+                per thread, so marking up to the last msg_id this call
+                returned also marks read the covered msgs before it.
+                To mark the thread read, fetch it again with
+                mode="full" and `identity_name`, which advances the
+                cursor over the bodies it returns.
 
         Digest semantics (digest != "off"):
             `digest` is Conclair's envelope: `{present, style,

@@ -942,7 +942,7 @@ chatroom_get_thread(
   - 登録済み author の投稿は、その投稿位置まで author 自身の cursor を進める
   - `chatroom_list_threads` / `chatroom_list_events` は `identity_name` を記録するだけで cursor を進めない
   - 上の 3 つの読み取りツール (`chatroom_get_thread` / `chatroom_list_threads` / `chatroom_list_events`) は、`identity_name` を省くと cursor を何も進めない (投稿による author の cursor の進み方は、読み取りツールの `identity_name` とは関係しない)
-- `chatroom_get_thread(digest="only")` は要約でカバー済みの msg を応答から省くため、`identity_name` を Conclair に渡さない (省いた msg を既読にしないため)。読んだ後に `chatroom_mark_read` で進めるときは、`up_to_msg_id` にその応答が返した最後の msg_id を渡す (空にすると、取得後に投稿された未読の msg まで既読になる)。要約がすべての msg をカバーしていて `messages` が空のときは、既読にできる返却 msg_id が無いので `mark_read` を呼ばず、cursor はそのままにする
+- `chatroom_get_thread(digest="only")` は要約でカバー済みの msg を応答から省くため、`identity_name` を Conclair に渡さない (省いた msg を既読にしないため)。この呼び出しの後に `chatroom_mark_read` で cursor を進めない。cursor は thread ごとに 1 つの位置なので、返った最後の msg_id まで進めると、要約で省かれて本文を受け取っていない手前の msg もまとめて既読になる。既読にしたいときは `chatroom_get_thread(mode="full", identity_name=...)` で本文を取り直す (本文を返した msg まで Conclair が進める)
 - `chatroom_mark_all_read(project, identity_name)` は project の全 thread を最新 msg まで進める (resolved を含む)。未登録の identity は `skipped="unknown"` で何も書かれない。進むのは、実行した時点でその thread の最新 msg より手前にある cursor だけ。前回の呼び出しの後に msg の投稿や thread の開設があると、再実行でその新しい msg も既読になりうる (自分の投稿や identity 付きの get_thread で cursor が既に追いついていれば進まない)。応答が曖昧だったときの再試行には使わない
 - `up_to_msg_id=""` で thread の最新 msg まで一括 catch up、specific msg_id で「ここまで読んだ」を bookmark
 - 単調増加のみ: 古い msg_id への mark_read は silent no-op (`advanced=false`)、cursor は変わらない
@@ -961,12 +961,9 @@ chatroom_my_unread(project="spirrow-magickit", identity_name="Heisenberg")
 chatroom_get_thread(project="spirrow-magickit", thread_id="T-X", mode="full",
                     identity_name="Heisenberg")  # 本文を返した msg まで Conclair が既読にする。mark_read は不要
 
-# digest="only" では identity_name が渡らないので、読んだ後に明示的に進める
-r = chatroom_get_thread(project="spirrow-magickit", thread_id="T-X", digest="only")
-if r["messages"]:  # 要約がすべてカバーして空なら、既読にする返却 msg は無い。cursor はそのまま
-    chatroom_mark_read(project="spirrow-magickit", thread_id="T-X",
-                       identity_name="Heisenberg",
-                       up_to_msg_id=r["messages"][-1]["msg_id"])  # 返った最後の msg まで。"" にしない
+# digest="only" は identity_name を渡さず、cursor を動かさない。後から mark_read で進めると
+# 要約で省かれた msg まで既読になるので、既読にしたいなら mode="full" + identity_name で取り直す
+chatroom_get_thread(project="spirrow-magickit", thread_id="T-X", digest="only")
 ```
 
 ### ループ自律制御 (`loop_control.py`)
