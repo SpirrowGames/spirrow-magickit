@@ -46,6 +46,7 @@ from magickit.core.chatroom_relay import RELAY_TOOL_NAME
 RELAY_EMAIL = "relay@example.com"
 HUMAN_EMAIL = "human@example.com"
 RELAY = f"google:{RELAY_EMAIL}"
+ALLOWLIST_NAME = "oauth-principals"
 SCOPES = ["openid", "https://www.googleapis.com/auth/userinfo.email"]
 
 # upstream Google access token -> (email, verified_email)
@@ -95,6 +96,11 @@ def authed_mcp(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> Any:
     monkeypatch.setenv("MAGICKIT_OAUTH_STORAGE_DIR", str(tmp_path / "oauth"))
     monkeypatch.setenv("MAGICKIT_CHATROOM_RELAY_PRINCIPAL", RELAY)
     monkeypatch.setenv("MAGICKIT_CONCLAIR_PRINCIPAL_SOCKET", "")
+    # T-oauth-principal-allowlist: the OAuth instance refuses every principal
+    # not in this file; both test principals are listed here.
+    allowlist = tmp_path / ALLOWLIST_NAME
+    allowlist.write_text(f"google:{HUMAN_EMAIL}\n{RELAY}\n", encoding="utf-8")
+    monkeypatch.setenv("MAGICKIT_OAUTH_PRINCIPALS_FILE", str(allowlist))
 
     from fastmcp.server.auth.providers import google as google_mod
 
@@ -265,14 +271,17 @@ async def test_ordinary_credential_keeps_everything_but_relay(authed_mcp: Any) -
 
 
 async def test_unverified_email_is_no_principal(authed_mcp: Any) -> None:
-    """Google reporting the relay email as unverified yields no principal:
-    the relay is refused and nothing is attributed."""
+    """Google reporting the relay email as unverified yields no principal.
+
+    Since T-oauth-principal-allowlist a request with no principal is refused
+    at the server entry (fail-closed), before any tool runs: the session
+    cannot even initialize, so nothing is relayed or attributed.
+    """
     async with _serving(authed_mcp) as app:
         token = await _mint(authed_mcp.auth, "g-relay-unverified")
-        async with _client(app, token) as c:
-            assert (await c.call_tool("whoami", {})).data is None
-            with pytest.raises(ToolError, match="requires the relay credential"):
-                await c.call_tool(RELAY_TOOL_NAME, _RELAY_ARGS)
+        with pytest.raises(McpError, match="principal is not allowed"):
+            async with _client(app, token):
+                pass
 
 
 async def test_tailnet_instance_has_no_relay_tool(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -321,15 +330,14 @@ class _RecordingAdapter:
         return None
 
 
-@pytest.mark.parametrize(
-    "upstream,expected", [("g-human", f"google:{HUMAN_EMAIL}"), ("g-relay-unverified", None)]
-)
+@pytest.mark.parametrize("upstream,expected", [("g-human", f"google:{HUMAN_EMAIL}")])
 async def test_mcp_writes_forward_token_principal(
     authed_mcp: Any, monkeypatch: pytest.MonkeyPatch, upstream: str, expected: Any
 ) -> None:
     """M-2 at runtime: open / post / close called over the authenticated
-    instance hand Conclair the principal derived from the request's token
-    (None when Google does not report the email verified).
+    instance hand Conclair the principal derived from the request's token.
+    (An unverified email no longer reaches a tool at all: the principal
+    allowlist refuses it at the entry -- see test_unverified_email_is_no_principal.)
 
     The Prismind-backed gates in front of the adapter are stubbed to
     "proceed"; they are not what this test is about.
@@ -387,17 +395,15 @@ async def test_mcp_writes_forward_token_principal(
     ]
 
 
-@pytest.mark.parametrize(
-    "upstream,expected", [("g-human", f"google:{HUMAN_EMAIL}"), ("g-relay-unverified", None)]
-)
+@pytest.mark.parametrize("upstream,expected", [("g-human", f"google:{HUMAN_EMAIL}")])
 async def test_codepyxis_public_writes_carry_the_token_principal(
     authed_mcp: Any, monkeypatch: pytest.MonkeyPatch, upstream: str, expected: Any
 ) -> None:
     """spirrow-codepyxis T-codepyxis-v1 stage 3 (magickit PR #189 gate round 1
     Obj-3): a CodePyxis write over the authenticated instance sends the
     principal derived from the request's real token, through the real
-    ``current_principal()``. An unverified email yields no principal, and the
-    write is refused before anything reaches CodePyxis.
+    ``current_principal()``. (An unverified email yields no principal and is
+    now refused at the entry by the principal allowlist, before any tool.)
 
     Only CodePyxis (its socket) and the identity registry are faked.
     """
@@ -427,10 +433,6 @@ async def test_codepyxis_public_writes_carry_the_token_principal(
         token = await _mint(authed_mcp.auth, upstream)
         async with _client(app, token) as c:
             out = (await c.call_tool("codepyxis_add_finding", args)).data
-    if expected is None:
-        assert out["error_type"] == "PrincipalUnavailable"
-        assert sent == []
-    else:
-        assert out == {"id": "F-9", "state": "draft"}
-        assert [r.headers[cp.ENTRY_HEADER] for r in sent] == ["public"]
-        assert [r.headers[cp.PRINCIPAL_HEADER] for r in sent] == [expected]
+    assert out == {"id": "F-9", "state": "draft"}
+    assert [r.headers[cp.ENTRY_HEADER] for r in sent] == ["public"]
+    assert [r.headers[cp.PRINCIPAL_HEADER] for r in sent] == [expected]

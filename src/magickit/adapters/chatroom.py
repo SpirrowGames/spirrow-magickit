@@ -613,6 +613,28 @@ class ChatroomAdapter(BaseAdapter):
             "GET", f"/v1/projects/{project}/integrity"
         )
 
+    # --- identity registry copy (T-chatroom-ops-pass-identity PR-A1) -----
+
+    async def put_identities(
+        self, *, generation: int, names: list[str]
+    ) -> dict[str, Any]:
+        """``PUT /v1/identities``: replace Conclair's registry copy.
+
+        Thin wrapper. ``{"applied", "generation", "count"}`` on 2xx (a stale or
+        repeated generation is a 2xx with ``applied=False``); Conclair's error
+        envelope on >= 400 (``error_type="RegistryGenerationConflict"`` for a
+        409). The only caller is ``core.identity_registry_sender``.
+        """
+        return await self._request_json(
+            "PUT",
+            "/v1/identities",
+            json={"generation": generation, "names": list(names)},
+        )
+
+    async def get_identities(self) -> dict[str, Any]:
+        """``GET /v1/identities``: the copy as stored, with its generation."""
+        return await self._request_json("GET", "/v1/identities")
+
     # --- read cursor (per-identity inbox / mark_read) -------------------
 
     async def mark_read(

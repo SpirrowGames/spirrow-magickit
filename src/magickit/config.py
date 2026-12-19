@@ -98,6 +98,30 @@ class Settings(BaseSettings):
     # ``chatroom_relay_post``, and confined to it (M-4). Empty: every relay
     # is refused (fail-closed).
     chatroom_relay_principal: str = Field(default="")
+    # T-oauth-principal-allowlist (design v6 msg-3064): path of the host file
+    # listing the ``google:<email>`` principals the OAuth instance accepts,
+    # one per line, read on every MCP request (magickit.mcp.principal_allowlist).
+    # Empty: the eight allowlist-protected MCP methods are refused for every
+    # principal (fail-closed); token issuance and the other MCP methods are
+    # outside the allowlist's guarantee. Production
+    # points it at /etc/magickit/oauth-principals
+    # (docs/runbooks/principal-offboarding.md).
+    oauth_principals_file: str = Field(default="")
+
+    # T-chatroom-ops-pass-identity PR-A1: the registry sender
+    # (core/identity_registry_sender.py). Off by default. Turning it on is a
+    # production config change made on ONE instance only, after Conclair's
+    # requests 1/2 and Magickit's PR-A3 are live, on Takahito's instruction
+    # (design v0.6 Obj-5-1, v0.7 Obj-6-6 / ADR-24).
+    conclair_identity_sync_enabled: bool = Field(default=False)
+    # Persisted ``{generation, sha256}``; the OS lock file is ``<path>.lock``.
+    conclair_identity_sync_state_path: str = Field(
+        default="data/conclair_identity_sync.json"
+    )
+    # Change-detection interval (not a sync-completion guarantee) and the
+    # periodic resend interval of Conclair #44's sender contract.
+    conclair_identity_sync_poll_seconds: float = Field(default=30.0, gt=0)
+    conclair_identity_sync_resend_seconds: float = Field(default=600.0, gt=0)
 
     # spirrow-codepyxis T-codepyxis-v1 stage 3: CodePyxis's Unix socket
     # (``magickit.mcp.tools.codepyxis``). Empty: the seven codepyxis_* tools
@@ -1184,6 +1208,18 @@ class Settings(BaseSettings):
                 flat_config["codepyxis_socket"] = codepyxis_cfg.get("socket") or ""
             if "timeout" in codepyxis_cfg:
                 flat_config["codepyxis_timeout"] = codepyxis_cfg.get("timeout")
+
+        # Registry sender (T-chatroom-ops-pass-identity PR-A1). Keys are
+        # copied only when present; ``enabled: false`` survives the None-strip.
+        if (sync_cfg := yaml_config.get("identity_sync")) is not None:
+            for yaml_key, fld in (
+                ("enabled", "conclair_identity_sync_enabled"),
+                ("state_path", "conclair_identity_sync_state_path"),
+                ("poll_seconds", "conclair_identity_sync_poll_seconds"),
+                ("resend_seconds", "conclair_identity_sync_resend_seconds"),
+            ):
+                if yaml_key in sync_cfg:
+                    flat_config[fld] = sync_cfg.get(yaml_key)
 
         # Chatroom ページ。キーがあるときだけ写す (無ければ上の既定値)。
         if (chat_view := yaml_config.get("chatroom_view")) is not None:
