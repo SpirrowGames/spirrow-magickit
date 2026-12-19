@@ -1,12 +1,12 @@
 """AST guard: every Prismind adapter in src/ comes from the factory (Q-1).
 
-T-magickit-asserts-prismind-principal r1 §3-2, r2 Obj-1-11. Outside
+r1 §3-2, r2 Obj-1-11. Outside
 ``adapters/prismind.py`` and ``adapters/prismind_factory.py``:
 
 - ``PrismindAdapter`` is imported only under ``if TYPE_CHECKING:`` and named
   only bare in type-expression annotations (no call or ``p.PrismindAdapter``;
   a string only as the whole annotation); any call, alias or ``getattr`` string
-  fails (so the class cannot be constructed; F1's ``api/routes.py:460``).
+  fails (F1's ``api/routes.py:460``).
   ``adapters/__init__.py`` may keep exactly the deprecated re-export.
 - ``prismind_url`` is read only in ``config.py`` and
   ``adapters/prismind_transport.py``.
@@ -35,13 +35,12 @@ URL_ALLOWED = {"config.py", "adapters/prismind_transport.py"}
 PACKAGE_INIT = "adapters/__init__.py"
 FACTORY = "prismind_adapter"
 FACTORY_MODULES = {"magickit.adapters.prismind_factory", "magickit.adapters"}
-#: The names a site passes the process ``Settings`` under (see ``site_ok``).
 _SETTINGS_NAMES = {"settings", "_settings"}
 PRISMIND_FIELDS = {f for f in Settings.model_fields if f.startswith("prismind")}
 _LOG_CALLS = {"debug", "info", "warning", "error", "exception"}
 
 
-#: An annotation is exempt only if built from these (no call, walrus, ...).
+#: The node types of an exempt annotation.
 _TYPE_EXPR = (ast.Name, ast.Attribute, ast.Subscript, ast.Constant, ast.BinOp, ast.BitOr,
               ast.Tuple, ast.List, ast.expr_context)
 
@@ -262,7 +261,7 @@ def factory_call_sites(files: dict[str, str] | None = None) -> list[tuple[str, a
 
 
 def test_explicit_tcp_endpoint_reaches_every_migrated_site(monkeypatch):
-    """#204 gate r1 Obj-1-1: every site uses an explicit, non-default endpoint."""
+    """#204 r1 Obj-1-1."""
     sites = factory_call_sites()
     assert sites
     bad = [f"{rel}:{call.lineno}" for rel, call, func in sites if not site_ok(call, rel, func)]
