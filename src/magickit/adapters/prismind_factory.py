@@ -4,7 +4,10 @@ T-magickit-asserts-prismind-principal. Every Prismind adapter in ``src/``
 comes from :func:`prismind_adapter`; ``tests/unit/test_prismind_factory_guard.py``
 fails on any import of or reference to ``PrismindAdapter`` outside
 ``adapters/prismind.py`` (the definition) and this module, and on any read of
-``prismind_url`` outside ``config.py``.
+``prismind_url`` outside ``config.py``. Since every site now builds through
+the factory, an explicit ``tcp:`` endpoint is honoured everywhere and
+:func:`check_startup_settings` accepts it; a ``uds:`` endpoint is still
+refused at startup until the principal is asserted on the wire.
 
 The principal:
 
@@ -39,6 +42,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 from magickit.adapters.prismind import PrismindAdapter
+from magickit.adapters.prismind_transport import PrismindConfigError, PrismindEndpoint
 
 if TYPE_CHECKING:
     from magickit.config import Settings
@@ -73,6 +77,29 @@ def request_call_auth(settings: "Settings") -> PrismindCallAuth | None:
     from magickit.mcp.tools.chatroom_relay import current_principal
 
     return call_auth_for_principal(current_principal(), settings.prismind_principal_users)
+
+
+def check_startup_settings(settings: "Settings") -> PrismindEndpoint:
+    """Startup check for both entry points; raises ``PrismindConfigError``.
+
+    Refuses inconsistent endpoint settings (r2 Obj-1-6). An explicit ``tcp:``
+    endpoint is accepted: every construction site goes through
+    :func:`prismind_adapter`, so it is the endpoint every call uses (pinned by
+    tests/unit/test_prismind_factory_guard.py::test_explicit_tcp_endpoint_reaches_every_migrated_site).
+    A ``uds:`` endpoint is refused until the principal is asserted on the
+    wire (``_meta`` on each ``tools/call``): Prismind's principal socket must
+    not be used by a Magickit that does not assert one.
+    Pinned by tests/unit/test_prismind_settings.py::test_startup_accepts_tcp_refuses_uds_until_principal
+    and ::test_startup_refuses_uds_endpoint_in_both_entry_points.
+    """
+    endpoint = settings.prismind_endpoint_resolved()
+    if endpoint.is_uds:
+        raise PrismindConfigError(
+            "prismind_endpoint uds: is not accepted yet: Magickit does not "
+            "assert a principal on Prismind calls, so use a tcp: endpoint or "
+            "prismind_url"
+        )
+    return endpoint
 
 
 def prismind_adapter(

@@ -151,6 +151,91 @@ def test_src_builds_prismind_adapters_only_through_the_factory():
     assert found == []
 
 
+# --- an explicit endpoint reaches every migrated site -----------------------
+
+#: The names every site passes the process ``Settings`` under: a module's
+#: ``_settings`` (set by ``register_tools``/``configure``/``set_dependencies``
+#: from the process settings) or a ``settings`` local/parameter (from
+#: ``get_settings()`` or a caller passing it on).
+_SETTINGS_NAMES = {"settings", "_settings"}
+#: The only keyword a site may add; it does not touch the endpoint.
+_SITE_KEYWORDS = {"opt_in_categories"}
+
+
+def site_ok(call: ast.Call) -> bool:
+    """Passes the process settings and a principal, and overrides nothing."""
+    return (
+        len(call.args) == 2
+        and isinstance(call.args[0], ast.Name)
+        and call.args[0].id in _SETTINGS_NAMES
+        and all(k.arg in _SITE_KEYWORDS for k in call.keywords)
+    )
+
+
+def factory_call_sites() -> list[tuple[str, int, ast.Call]]:
+    sites: list[tuple[str, int, ast.Call]] = []
+    for path in sorted(SRC.rglob("*.py")):
+        rel = path.relative_to(SRC).as_posix()
+        if rel == "adapters/prismind_factory.py":
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "prismind_adapter"
+            ):
+                sites.append((rel, node.lineno, node))
+    return sites
+
+
+def test_explicit_tcp_endpoint_reaches_every_migrated_site(monkeypatch):
+    """#204 gate round 1 Obj-1-1 fix_min: an explicit endpoint that differs
+    from the legacy default is the one every migrated call site uses.
+
+    The guard above leaves the factory as the only way to build an adapter.
+    This test adds the other half: every factory call in ``src/`` passes the
+    process settings and nothing that overrides the endpoint, and the factory
+    builds from the explicit endpoint. Representative sites are also driven
+    for real.
+    """
+    sites = factory_call_sites()
+    assert len(sites) >= 60  # the 63 migrated sites, minus shared helpers
+    bad = [f"{rel}:{line}" for rel, line, call in sites if not site_ok(call)]
+    assert bad == []
+
+    from magickit.adapters.prismind_factory import check_startup_settings, prismind_adapter
+    from magickit.config import Settings
+
+    default = Settings()
+    explicit = Settings(prismind_endpoint="tcp:http://prismind-explicit:9123")
+    assert explicit.prismind_endpoint_resolved().target != default.prismind_endpoint_resolved().target
+    check_startup_settings(explicit)  # accepted at startup
+    assert prismind_adapter(explicit, None).sse_url == "http://prismind-explicit:9123/sse"
+
+    from magickit.mcp.tools import chatroom, knowledge
+
+    monkeypatch.setattr(chatroom, "_settings", explicit)
+    assert chatroom._prismind_adapter().sse_url == "http://prismind-explicit:9123/sse"
+    assert knowledge._adapter(explicit).sse_url == "http://prismind-explicit:9123/sse"
+
+
+def test_site_check_catches_an_endpoint_override():
+    """The site check above is not vacuous: a site that builds from other
+    settings, or overrides anything but ``opt_in_categories``, is reported."""
+    src = (
+        "prismind_adapter(other, None)\n"
+        "prismind_adapter(settings, None, endpoint=x)\n"
+        "prismind_adapter(settings, None, opt_in_categories=c)\n"
+    )
+    calls = [
+        n
+        for n in ast.walk(ast.parse(src))
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "prismind_adapter"
+    ]
+    assert [c.lineno for c in calls if not site_ok(c)] == [1, 2]
+
+
 # --- the guard catches what it exists to catch -----------------------------
 
 

@@ -8,12 +8,17 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
+import anyio
 from mcp import ClientSession
 from mcp.client.sse import sse_client
 from pydantic import BaseModel
 
-from magickit.adapters.mcp_base import MCPBaseAdapter
-from magickit.adapters.prismind_transport import PrismindEndpoint, uds_client_factory
+from magickit.adapters.mcp_base import MCPBaseAdapter, normalize_sse_url
+from magickit.adapters.prismind_transport import (
+    PrismindEndpoint,
+    PrismindPeerMismatch,
+    uds_client_factory,
+)
 
 if TYPE_CHECKING:
     from magickit.adapters.prismind_factory import PrismindCallAuth
@@ -342,6 +347,19 @@ class Document(BaseModel):
     score: float = 0.0
 
 
+def _refusal(recorded: PrismindPeerMismatch) -> PrismindPeerMismatch:
+    """The error a refused socket ends the UDS session with.
+
+    A new ``PrismindPeerMismatch`` caused by the recorded one, so the recorded
+    one keeps its own cause (e.g. the credential-read ``OSError``) and is
+    never given the SDK's wrapper -- which may contain it -- as its cause:
+    the chain stays acyclic (pinned by
+    tests/unit/test_prismind_uds_session.py::test_mismatch_is_raised_as_peer_mismatch_on_the_get
+    and ::test_unreadable_peer_on_the_get_keeps_its_cause).
+    """
+    return PrismindPeerMismatch(str(recorded))
+
+
 class PrismindAdapter(MCPBaseAdapter):
     """Adapter for Prismind MCP service.
 
@@ -378,6 +396,12 @@ class PrismindAdapter(MCPBaseAdapter):
         super().__init__(sse_url, timeout)
         # Q-1: built by adapters/prismind_factory.py. ``endpoint`` None means
         # a TCP adapter for ``sse_url`` (the pre-Q-1 shape, kept for tests).
+        # Given both, they must name the same place: one endpoint authority
+        # (pinned by tests/unit/test_prismind_factory.py::test_adapter_refuses_inconsistent_endpoint).
+        if endpoint is not None and normalize_sse_url(endpoint.sse_url) != self.sse_url:
+            raise ValueError(
+                f"sse_url {self.sse_url!r} does not match endpoint {endpoint.display!r}"
+            )
         self._endpoint: PrismindEndpoint = endpoint or PrismindEndpoint(
             kind="tcp", target=self.sse_url
         )
@@ -403,19 +427,45 @@ class PrismindAdapter(MCPBaseAdapter):
 
     @asynccontextmanager
     async def _get_session(self) -> AsyncGenerator[ClientSession, None]:
-        """A new MCP session; over the peer-checked UDS client in UDS mode."""
+        """A new MCP session; over the peer-checked UDS client in UDS mode.
+
+        A refused socket ends the session at once with ``PrismindPeerMismatch``.
+        The pinned SDK's POST writer swallows a POST's error and leaves the
+        session waiting, so the backend reports every refused socket here and
+        the session's scope is cancelled (pinned by
+        tests/unit/test_prismind_uds_session.py::test_mismatched_post_peer_sends_no_post
+        and ::test_mismatch_is_raised_as_peer_mismatch_on_the_get).
+        """
         if not self._endpoint.is_uds:
             async with super()._get_session() as session:
                 yield session
             return
-        async with sse_client(
-            self._endpoint.sse_url,
-            sse_read_timeout=self.timeout,
-            httpx_client_factory=uds_client_factory(self._endpoint),
-        ) as (read, write):
-            async with ClientSession(read, write) as session:
-                await session.initialize()
-                yield session
+        refused: list[PrismindPeerMismatch] = []
+        try:
+            with anyio.CancelScope() as scope:
+
+                def on_peer_mismatch(exc: PrismindPeerMismatch) -> None:
+                    refused.append(exc)
+                    scope.cancel()
+
+                async with sse_client(
+                    self._endpoint.sse_url,
+                    sse_read_timeout=self.timeout,
+                    httpx_client_factory=uds_client_factory(
+                        self._endpoint, on_peer_mismatch=on_peer_mismatch
+                    ),
+                ) as (read, write):
+                    async with ClientSession(read, write) as session:
+                        await session.initialize()
+                        yield session
+        except BaseException:
+            # Whatever the SDK wrapped it in, a refused socket surfaces as
+            # PrismindPeerMismatch; anything else propagates untouched.
+            if refused:
+                raise _refusal(refused[0]) from refused[0]
+            raise
+        if refused:
+            raise _refusal(refused[0]) from refused[0]
 
     @property
     def opt_in_categories(self) -> frozenset[str]:

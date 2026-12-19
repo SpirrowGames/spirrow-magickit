@@ -154,15 +154,56 @@ async def test_factory_built_uds_adapter_runs_a_session_over_checked_sockets(
     assert posts  # initialize, initialized and tools/call arrived as POSTs
 
 
+def _links(exc: BaseException) -> list[BaseException]:
+    out = list(getattr(exc, "exceptions", ()))
+    out += [e for e in (exc.__cause__, exc.__context__) if e is not None]
+    return out
+
+
+def _assert_acyclic(exc: BaseException) -> None:
+    """No exception reaches itself through causes, contexts or group members."""
+    on_path: set[int] = set()
+
+    def visit(e: BaseException) -> None:
+        assert id(e) not in on_path, f"cyclic exception graph at {e!r}"
+        on_path.add(id(e))
+        for sub in _links(e):
+            visit(sub)
+        on_path.discard(id(e))
+
+    visit(exc)
+
+
+def _chain(exc: BaseException):
+    """Every exception reachable from ``exc``; call _assert_acyclic first."""
+    yield exc
+    for sub in _links(exc):
+        yield from _chain(sub)
+
+
 async def test_mismatched_post_peer_sends_no_post(monkeypatch, fixture_server):
-    """The GET's socket passes; the POST's socket has the wrong peer."""
+    """The GET's socket passes; the POST's socket has the wrong peer.
+
+    The session ends with ``PrismindPeerMismatch`` itself -- not the test's
+    watchdog timeout, not a cancellation, and well before the 3 s
+    ``sse_read_timeout`` (the SDK's POST writer swallows the error; the
+    adapter's mismatch hook is what ends the session).
+    """
     port, posts = fixture_server
     adapter, inner, seen = _uds_adapter(monkeypatch, port, [PEER_UID, 1234])
 
-    with pytest.raises(BaseException) as excinfo:  # noqa: PT011 - SDK wraps it
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    with pytest.raises(PrismindPeerMismatch) as excinfo:
         await asyncio.wait_for(adapter.call_tool("echo", {}), 15)
+    elapsed = loop.time() - started
 
-    assert not isinstance(excinfo.value, AssertionError)
+    assert "1234" in str(excinfo.value)
+    _assert_acyclic(excinfo.value)
+    assert not any(
+        isinstance(e, (TimeoutError, asyncio.CancelledError)) for e in _chain(excinfo.value)
+    )
+    assert elapsed < 2.5
     assert seen[:2] == [PEER_UID, 1234]  # the POST socket was checked and refused
     assert posts == []  # not one POST reached the server
     assert inner.tcp_requests == 0
@@ -172,16 +213,36 @@ async def test_mismatch_is_raised_as_peer_mismatch_on_the_get(monkeypatch, fixtu
     port, posts = fixture_server
     adapter, inner, _seen = _uds_adapter(monkeypatch, port, [1234])
 
-    with pytest.raises(BaseException) as excinfo:  # noqa: PT011 - SDK wraps it
+    with pytest.raises(PrismindPeerMismatch) as excinfo:
         await asyncio.wait_for(adapter.call_tool("echo", {}), 15)
 
-    def chain(exc: BaseException):
-        yield exc
-        for sub in getattr(exc, "exceptions", ()):
-            yield from chain(sub)
-        if exc.__cause__ is not None:
-            yield from chain(exc.__cause__)
+    _assert_acyclic(excinfo.value)
+    assert "1234" in str(excinfo.value)
+    assert posts == []
+    assert inner.tcp_requests == 0
 
-    assert any(isinstance(e, PrismindPeerMismatch) for e in chain(excinfo.value))
+
+async def test_unreadable_peer_on_the_get_keeps_its_cause(monkeypatch, fixture_server):
+    """A credential read that fails on the GET ends the session with
+    PrismindPeerMismatch whose chain still reaches the original OSError,
+    and the chain is acyclic (PR-gate round 2 objection 2)."""
+    port, posts = fixture_server
+    adapter, inner, _seen = _uds_adapter(monkeypatch, port, [PEER_UID])
+
+    def reader(sock) -> int:
+        raise OSError("SO_PEERCRED unavailable")
+
+    monkeypatch.setattr(pt, "read_peer_uid", reader)
+
+    with pytest.raises(PrismindPeerMismatch) as excinfo:
+        await asyncio.wait_for(adapter.call_tool("echo", {}), 15)
+
+    _assert_acyclic(excinfo.value)
+    causes = []
+    e: BaseException | None = excinfo.value
+    while e is not None:
+        causes.append(e)
+        e = e.__cause__
+    assert any(isinstance(c, OSError) and "SO_PEERCRED" in str(c) for c in causes)
     assert posts == []
     assert inner.tcp_requests == 0

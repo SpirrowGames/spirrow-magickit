@@ -355,7 +355,9 @@ def create_app() -> FastAPI:
     settings = get_settings()
     # Q-1 (r2 Obj-1-6): inconsistent Prismind endpoint settings stop startup
     # here rather than at the first Prismind call.
-    settings.prismind_endpoint_resolved()
+    from magickit.adapters.prismind_factory import check_startup_settings
+
+    check_startup_settings(settings)
 
     app = FastAPI(
         title="Spirrow-Magickit",

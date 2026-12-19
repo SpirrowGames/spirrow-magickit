@@ -222,6 +222,96 @@ def test_read_peer_uid_decodes_uid_unsigned(monkeypatch, uid):
     assert pt.read_peer_uid(sock) == uid  # type: ignore[arg-type]
 
 
+class _ErrSock:
+    def getsockopt(self, level, opt, size):
+        raise OSError(107, "Transport endpoint is not connected")
+
+
+@pytest.mark.parametrize(
+    "sock,cause",
+    [(_ErrSock(), OSError), (_CredSock(b"\x00" * 12), None), (None, None)],
+    ids=["getsockopt-oserror", "full-buffer", "short-buffer"],
+)
+def test_read_peer_uid_unreadable_raises_peer_mismatch(monkeypatch, sock, cause):
+    """getsockopt errors and short buffers are peer-check failures (gate #204 obj 3)."""
+    import struct
+
+    monkeypatch.setattr(socket, "SO_PEERCRED", 17, raising=False)
+    if sock is None:  # a short credential buffer: struct.error on unpack
+
+        class _Short:
+            def getsockopt(self, level, opt, size):
+                return b"\x01\x02"
+
+        sock, cause = _Short(), struct.error
+    elif cause is None:  # a full buffer decodes; this row is the control
+        assert pt.read_peer_uid(sock) == 0
+        return
+    with pytest.raises(PrismindPeerMismatch) as excinfo:
+        pt.read_peer_uid(sock)  # type: ignore[arg-type]
+    assert isinstance(excinfo.value.__cause__, cause)
+
+
+async def test_backend_reader_error_becomes_peer_mismatch_and_closes():
+    def reader(sock):
+        raise OSError("boom")
+
+    inner = _FakeInner()
+    seen: list[PrismindPeerMismatch] = []
+    backend = PeerCheckedBackend(999, inner=inner, uid_reader=reader, on_peer_mismatch=seen.append)
+    with pytest.raises(PrismindPeerMismatch) as excinfo:
+        await backend.connect_unix_socket("/run/p.sock")
+    assert isinstance(excinfo.value.__cause__, OSError)
+    assert inner.streams[0].closed and inner.streams[0].written == b""
+    assert seen == [excinfo.value]
+
+
+class _CloseFailsStream(_FakeStream):
+    async def aclose(self) -> None:
+        self.closed = True
+        raise OSError("close failed")
+
+
+class _CloseFailsInner(_FakeInner):
+    async def connect_unix_socket(self, path, timeout=None, socket_options=None):
+        s = _CloseFailsStream(self._sock)
+        self.streams.append(s)
+        return s
+
+
+@pytest.mark.parametrize("reader_uid", [1234, None])
+async def test_backend_mismatch_reported_when_close_fails(reader_uid):
+    """A failing close of the refused socket neither hides the refusal nor
+    skips the mismatch hook (PR-gate round 2 objection 1)."""
+
+    def reader(sock):
+        if reader_uid is None:
+            raise OSError("no creds")
+        return reader_uid
+
+    inner = _CloseFailsInner()
+    seen: list[PrismindPeerMismatch] = []
+    backend = PeerCheckedBackend(999, inner=inner, uid_reader=reader, on_peer_mismatch=seen.append)
+    with pytest.raises(PrismindPeerMismatch) as excinfo:
+        await backend.connect_unix_socket("/run/p.sock")
+    assert seen == [excinfo.value]
+    assert inner.streams[0].closed and inner.streams[0].written == b""
+
+
+async def test_backend_reports_each_refused_socket_and_no_accepted_one():
+    uids = iter([999, 1234])
+    inner = _FakeInner()
+    seen: list[PrismindPeerMismatch] = []
+    backend = PeerCheckedBackend(
+        999, inner=inner, uid_reader=lambda s: next(uids), on_peer_mismatch=seen.append
+    )
+    await backend.connect_unix_socket("/run/p.sock")
+    assert seen == []
+    with pytest.raises(PrismindPeerMismatch):
+        await backend.connect_unix_socket("/run/p.sock")
+    assert len(seen) == 1
+
+
 def test_read_peer_uid_without_so_peercred_fails_closed(monkeypatch):
     monkeypatch.delattr(socket, "SO_PEERCRED", raising=False)
     with pytest.raises(PrismindPeerMismatch):
@@ -286,6 +376,58 @@ async def test_transport_checks_every_new_socket(monkeypatch):
     assert len(checked) == 2
 
 
+# --- httpcore -> httpx exception translation (gate #204 obj 6) -----------------
+
+
+def test_exception_map_matches_httpx_own_map():
+    """Our hand-kept map must equal httpx's; an upgrade that changes either reds here."""
+    from httpx._transports.default import _load_httpcore_exceptions
+
+    assert dict(pt._HTTPCORE_TO_HTTPX) == _load_httpcore_exceptions()  # noqa: SLF001
+
+
+class _RaisingPool:
+    def __init__(self, exc: Exception) -> None:
+        self.exc = exc
+
+    async def handle_async_request(self, request):
+        raise self.exc
+
+    async def aclose(self) -> None:
+        pass
+
+
+@pytest.mark.parametrize(
+    "core,mapped",
+    [
+        (httpcore.ConnectError, httpx.ConnectError),
+        (httpcore.ConnectTimeout, httpx.ConnectTimeout),
+        (httpcore.RemoteProtocolError, httpx.RemoteProtocolError),
+    ],
+)
+async def test_connection_errors_are_mapped(core, mapped):
+    transport = PeerCheckedUDSTransport("/run/p.sock", 999, inner=_FakeInner())
+    transport._pool = _RaisingPool(core("x"))  # noqa: SLF001
+    async with httpx.AsyncClient(transport=transport) as client:
+        with pytest.raises(mapped):
+            await client.get("http://prismind/x")
+
+
+@pytest.mark.parametrize(
+    "core,mapped",
+    [(httpcore.ReadError, httpx.ReadError), (httpcore.ReadTimeout, httpx.ReadTimeout)],
+)
+async def test_streaming_errors_are_mapped(core, mapped):
+    async def body():
+        yield b"a"
+        raise core("x")
+
+    stream = pt._ResponseStream(body())  # noqa: SLF001
+    with pytest.raises(mapped):
+        async for _ in stream:
+            pass
+
+
 # --- a real socket (Linux CI) -------------------------------------------------
 
 _HAS_PEERCRED = hasattr(socket, "SO_PEERCRED") and hasattr(socket, "AF_UNIX")
@@ -295,6 +437,7 @@ _HAS_PEERCRED = hasattr(socket, "SO_PEERCRED") and hasattr(socket, "AF_UNIX")
 @pytest.mark.parametrize("offset,ok", [(0, True), (1, False)])
 async def test_real_socket_peer_check(offset, ok):
     received = bytearray()
+    handled = asyncio.Event()  # set once the handler saw data or EOF
 
     async def handle(reader, writer):
         try:
@@ -304,6 +447,7 @@ async def test_real_socket_peer_check(offset, ok):
                 writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
                 await writer.drain()
         finally:
+            handled.set()
             writer.close()
 
     with tempfile.TemporaryDirectory() as d:
@@ -319,7 +463,7 @@ async def test_real_socket_peer_check(offset, ok):
                 else:
                     with pytest.raises(PrismindPeerMismatch):
                         await client.get("http://prismind/x")
-                    await asyncio.sleep(0.05)
+                    await asyncio.wait_for(handled.wait(), 5)
                     assert bytes(received) == b""
         finally:
             server.close()

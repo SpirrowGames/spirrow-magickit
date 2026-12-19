@@ -56,6 +56,72 @@ def test_env_url_counts_as_explicit(monkeypatch):
         Settings().prismind_endpoint_resolved()
 
 
+@pytest.mark.parametrize("value", [True, False])
+def test_peer_uid_bool_refused(tmp_path, value):
+    """Lax int coercion would turn ``true`` into uid 1 (gate #204 obj 2)."""
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        Settings(prismind_peer_uid=value)
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text(
+        "services:\n  prismind:\n    endpoint: uds:/run/p.sock\n"
+        f"    peer_uid: {str(value).lower()}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValidationError):
+        Settings.from_yaml(cfg)
+
+
+def test_peer_uid_numeric_env_string_still_accepted(monkeypatch):
+    monkeypatch.setenv("MAGICKIT_PRISMIND_PEER_UID", "4242")
+    assert Settings().prismind_peer_uid == 4242
+    assert Settings(prismind_peer_uid=4242).prismind_peer_uid == 4242
+
+
+def test_startup_accepts_tcp_refuses_uds_until_principal():
+    """Every site is migrated, so tcp: is honoured; uds: waits for the
+    principal on the wire (Bohr msg-3220 DECIDED, security-tighten)."""
+    from magickit.adapters.prismind_factory import check_startup_settings
+
+    ep = check_startup_settings(Settings(prismind_url="http://localhost:8112"))
+    assert (ep.kind, ep.target) == ("tcp", "http://localhost:8112")
+    ep = check_startup_settings(Settings(prismind_endpoint="tcp:http://other:8112"))
+    assert (ep.kind, ep.target) == ("tcp", "http://other:8112")
+    with pytest.raises(PrismindConfigError, match="uds: is not accepted yet"):
+        check_startup_settings(
+            Settings(prismind_endpoint="uds:/run/p.sock", prismind_peer_uid=4242)
+        )
+
+
+def _entry(monkeypatch, entry):
+    if entry == "mcp":
+        monkeypatch.setenv("MAGICKIT_AUTH_DISABLED", "1")
+        import magickit.mcp_server as mod
+
+        return mod, mod.create_mcp_server
+    import magickit.main as mod
+
+    return mod, mod.create_app
+
+
+@pytest.mark.parametrize("entry", ["mcp", "api"])
+def test_startup_refuses_uds_endpoint_in_both_entry_points(monkeypatch, entry):
+    mod, create = _entry(monkeypatch, entry)
+    uds = Settings(prismind_endpoint="uds:/run/p.sock", prismind_peer_uid=4242)
+    monkeypatch.setattr(mod, "get_settings", lambda: uds)
+    with pytest.raises(PrismindConfigError, match="uds: is not accepted yet"):
+        create()
+
+
+@pytest.mark.parametrize("entry", ["mcp", "api"])
+def test_startup_accepts_explicit_tcp_endpoint_in_both_entry_points(monkeypatch, entry):
+    mod, create = _entry(monkeypatch, entry)
+    explicit = Settings(prismind_endpoint="tcp:http://other:8112")
+    monkeypatch.setattr(mod, "get_settings", lambda: explicit)
+    assert create() is not None
+
+
 def test_mcp_server_startup_refuses_conflicting_settings(monkeypatch):
     # The module builds a server at import time; import it on the no-auth path.
     monkeypatch.setenv("MAGICKIT_AUTH_DISABLED", "1")
