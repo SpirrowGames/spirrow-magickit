@@ -376,6 +376,79 @@ async def test_transport_checks_every_new_socket(monkeypatch):
     assert len(checked) == 2
 
 
+class _BodyWriteFailsStream(_FakeStream):
+    """A peer-accepted socket whose write of the request body fails."""
+
+    def __init__(self, marker: bytes) -> None:
+        super().__init__()
+        self.marker = marker
+        self.failed = False
+
+    async def write(self, buffer: bytes, timeout: float | None = None) -> None:
+        if self.marker in buffer:
+            self.failed = True
+            raise httpcore.WriteError("body write failed")
+        await super().write(buffer, timeout)
+
+    async def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+        if self.failed:
+            raise httpcore.ReadError("connection lost")
+        return await super().read(max_bytes, timeout)
+
+
+class _BodyWriteFailsInner(_FakeInner):
+    def __init__(self, marker: bytes) -> None:
+        super().__init__()
+        self.marker = marker
+
+    async def connect_unix_socket(self, path, timeout=None, socket_options=None):
+        s = _BodyWriteFailsStream(self.marker)
+        self.streams.append(s)
+        return s
+
+
+def _written_client(monkeypatch, inner, written: list[bytes]) -> httpx.AsyncClient:
+    monkeypatch.setattr(pt, "read_peer_uid", lambda s: 999)
+    transport = PeerCheckedUDSTransport(
+        "/run/p.sock",
+        999,
+        inner=inner,
+        on_request_written=lambda request: written.append(request.content),
+    )
+    return httpx.AsyncClient(transport=transport)
+
+
+async def test_request_written_not_called_when_body_write_fails(monkeypatch):
+    """Peer check passes, headers go out, the body write fails: no written callback.
+
+    Runs the real httpcore request path, so a callback fired before the body
+    chunk is written (rather than after httpcore resumes the iterator) reds here
+    (gate #202 round 3).
+    """
+    marker = b"TOOLS-CALL-BODY"
+    inner = _BodyWriteFailsInner(marker)
+    written: list[bytes] = []
+    async with _written_client(monkeypatch, inner, written) as client:
+        with pytest.raises(httpx.TransportError):
+            await client.post("http://prismind/messages/", content=marker)
+    (stream,) = inner.streams
+    assert stream.failed  # the peer was accepted and the body write was attempted
+    assert b"POST /messages/" in stream.written  # the headers did go out
+    assert written == []
+
+
+async def test_request_written_called_once_after_body_write(monkeypatch):
+    """The same path with a body write that succeeds fires the callback once."""
+    marker = b"TOOLS-CALL-BODY"
+    inner = _FakeInner()
+    written: list[bytes] = []
+    async with _written_client(monkeypatch, inner, written) as client:
+        resp = await client.post("http://prismind/messages/", content=marker)
+        assert resp.text == "hello"
+    assert written == [marker]
+    assert inner.streams[0].written.endswith(marker)
+
+
 # --- httpcore -> httpx exception translation (gate #204 obj 6) -----------------
 
 

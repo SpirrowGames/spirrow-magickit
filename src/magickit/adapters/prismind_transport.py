@@ -367,7 +367,9 @@ class _WrittenBody:
     httpcore asks for the next chunk only after the previous one was
     written to the socket, so the end of iteration is the write boundary: a
     socket refused at connect never reaches it
-    (tests/unit/test_prismind_uds_session.py::test_tool_post_refused_after_initialize_is_not_logged_sent).
+    (tests/unit/test_prismind_uds_session.py::test_tool_post_refused_after_initialize_is_not_logged_sent),
+    and neither does a peer-accepted socket whose body write fails
+    (tests/unit/test_prismind_transport.py::test_request_written_not_called_when_body_write_fails).
     """
 
     def __init__(self, inner: typing.AsyncIterable[bytes], on_written: Callable[[], None]) -> None:
