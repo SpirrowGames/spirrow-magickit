@@ -1,0 +1,53 @@
+{
+  "_about": "Shared cases for the runtime package set (T-magickit-runs-as-dedicated-service-user r9 §E7 3). Both ops/service_user/gen_manifest.py and ops/service_user/install_slot.py must give the same answer for every case; they share these data and no code. The real uv.lock is checked the same way in tests/unit/test_service_user_manifest.py.",
+  "target": {
+    "abi": "cp312",
+    "glibc": "2.39",
+    "implementation": "cpython",
+    "machine": "x86_64",
+    "python_full_version": "3.12.3",
+    "sys_platform": "linux"
+  },
+  "cases": [
+    {
+      "name": "markers, extras and the dev extra",
+      "lock": "version = 1\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\nsource = { editable = \".\" }\ndependencies = [\n  { name = \"a\" },\n  { name = \"b\", extra = [\"fast\"] },\n  { name = \"winonly\", marker = \"sys_platform == 'win32'\" },\n  { name = \"old\", marker = \"python_full_version < '3.12'\" },\n  { name = \"edge\", marker = \"python_full_version <= '3.12.3'\" },\n  { name = \"cp\", marker = \"platform_python_implementation != 'PyPy' and sys_platform != 'cygwin'\" },\n  { name = \"impl\", marker = \"implementation_name != 'PyPy'\" },\n]\n[package.optional-dependencies]\ndev = [{ name = \"devtool\" }]\n\n[[package]]\nname = \"a\"\nversion = \"1\"\nsource = { registry = \"r\" }\ndependencies = [{ name = \"c\" }]\n\n[[package]]\nname = \"b\"\nversion = \"1\"\nsource = { registry = \"r\" }\n[package.optional-dependencies]\nfast = [{ name = \"d\" }, { name = \"winonly\", marker = \"sys_platform == 'win32'\" }]\nslow = [{ name = \"e\" }]\n\n[[package]]\nname = \"c\"\nversion = \"1\"\nsource = { registry = \"r\" }\n\n[[package]]\nname = \"d\"\nversion = \"1\"\nsource = { registry = \"r\" }\n\n[[package]]\nname = \"e\"\nversion = \"1\"\nsource = { registry = \"r\" }\n\n[[package]]\nname = \"winonly\"\nversion = \"1\"\nsource = { registry = \"r\" }\n\n[[package]]\nname = \"old\"\nversion = \"1\"\nsource = { registry = \"r\" }\n\n[[package]]\nname = \"edge\"\nversion = \"1\"\nsource = { registry = \"r\" }\n\n[[package]]\nname = \"cp\"\nversion = \"1\"\nsource = { registry = \"r\" }\n\n[[package]]\nname = \"impl\"\nversion = \"1\"\nsource = { registry = \"r\" }\n\n[[package]]\nname = \"devtool\"\nversion = \"1\"\nsource = { registry = \"r\" }\n",
+      "expect": ["a", "b", "c", "cp", "d", "edge", "impl"]
+    },
+    {
+      "name": "boundary: 3.12.3 is not < 3.12.3",
+      "lock": "version = 1\n\n[[package]]\nname = \"app\"\nversion = \"0\"\nsource = { editable = \".\" }\ndependencies = [{ name = \"x\", marker = \"python_full_version < '3.12.3'\" }, { name = \"y\", marker = \"python_full_version >= '3.12'\" }]\n\n[[package]]\nname = \"x\"\nversion = \"1\"\nsource = { registry = \"r\" }\n\n[[package]]\nname = \"y\"\nversion = \"1\"\nsource = { registry = \"r\" }\n",
+      "expect": ["y"]
+    },
+    {
+      "name": "an 'or' marker is not defined",
+      "lock": "version = 1\n\n[[package]]\nname = \"app\"\nversion = \"0\"\nsource = { editable = \".\" }\ndependencies = [{ name = \"x\", marker = \"sys_platform == 'linux' or sys_platform == 'darwin'\" }]\n\n[[package]]\nname = \"x\"\nversion = \"1\"\nsource = { registry = \"r\" }\n",
+      "expect": "error"
+    },
+    {
+      "name": "an extra marker on an edge is not defined",
+      "lock": "version = 1\n\n[[package]]\nname = \"app\"\nversion = \"0\"\nsource = { editable = \".\" }\ndependencies = [{ name = \"x\", marker = \"extra == 'dev'\" }]\n\n[[package]]\nname = \"x\"\nversion = \"1\"\nsource = { registry = \"r\" }\n",
+      "expect": "error"
+    },
+    {
+      "name": "an unknown marker variable is not defined",
+      "lock": "version = 1\n\n[[package]]\nname = \"app\"\nversion = \"0\"\nsource = { editable = \".\" }\ndependencies = [{ name = \"x\", marker = \"platform_machine == 'x86_64'\" }]\n\n[[package]]\nname = \"x\"\nversion = \"1\"\nsource = { registry = \"r\" }\n",
+      "expect": "error"
+    },
+    {
+      "name": "a git source is not a registry package",
+      "lock": "version = 1\n\n[[package]]\nname = \"app\"\nversion = \"0\"\nsource = { editable = \".\" }\ndependencies = [{ name = \"x\" }]\n\n[[package]]\nname = \"x\"\nversion = \"1\"\nsource = { git = \"https://example.invalid/x\" }\n",
+      "expect": "error"
+    },
+    {
+      "name": "a forked resolution (same name twice) is not defined",
+      "lock": "version = 1\n\n[[package]]\nname = \"app\"\nversion = \"0\"\nsource = { editable = \".\" }\ndependencies = [{ name = \"x\" }]\n\n[[package]]\nname = \"x\"\nversion = \"1\"\nsource = { registry = \"r\" }\n\n[[package]]\nname = \"x\"\nversion = \"2\"\nsource = { registry = \"r\" }\n",
+      "expect": "error"
+    },
+    {
+      "name": "an unknown extra is refused",
+      "lock": "version = 1\n\n[[package]]\nname = \"app\"\nversion = \"0\"\nsource = { editable = \".\" }\ndependencies = [{ name = \"x\", extra = [\"nope\"] }]\n\n[[package]]\nname = \"x\"\nversion = \"1\"\nsource = { registry = \"r\" }\n",
+      "expect": "error"
+    }
+  ]
+}
