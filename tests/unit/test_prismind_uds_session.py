@@ -31,6 +31,7 @@ from starlette.applications import Starlette
 from starlette.responses import Response
 from starlette.routing import Mount, Route
 
+from magickit.adapters import prismind as prismind_mod
 from magickit.adapters import prismind_transport as pt
 from magickit.adapters.prismind import PRINCIPAL_META_KEY, REQUEST_ID_META_KEY
 from magickit.adapters.prismind_factory import call_auth_for_principal, prismind_adapter
@@ -63,7 +64,15 @@ def _app(posts: list[bytes], metas: list[dict]) -> Starlette:
 
     async def handle_post(scope, receive, send):
         posts.append(b"post")
-        await sse.handle_post_message(scope, receive, send)
+
+        async def send_and_close(message):
+            # Every POST gets its own socket, so each one is peer-checked
+            # (the tool POST included, not only the first).
+            if message["type"] == "http.response.start":
+                message = {**message, "headers": [*message.get("headers", []), (b"connection", b"close")]}
+            await send(message)
+
+        await sse.handle_post_message(scope, receive, send_and_close)
 
     return Starlette(
         routes=[
@@ -122,6 +131,18 @@ async def fixture_server():
         sock.close()
 
 
+@pytest.fixture
+def log(monkeypatch) -> list[str]:
+    outcomes: list[str] = []
+
+    def info(event: str, **kw) -> None:
+        if event == "prismind.call":
+            outcomes.append(kw.get("outcome"))
+
+    monkeypatch.setattr(prismind_mod.logger, "info", info)
+    return outcomes
+
+
 def _uds_adapter(monkeypatch, port: int, uids: list[int]):
     inner = _LoopbackInner(port)
     monkeypatch.setattr(pt, "_default_inner_backend", lambda: inner)
@@ -165,6 +186,43 @@ async def test_factory_built_uds_adapter_runs_a_session_over_checked_sockets(
     assert len(metas) == 1
     assert metas[0][PRINCIPAL_META_KEY] == "alice"
     assert set(metas[0]) == {PRINCIPAL_META_KEY, REQUEST_ID_META_KEY}
+
+
+async def test_sent_logged_once_after_the_tool_post_is_written(monkeypatch, fixture_server, log):
+    port, _posts, metas = fixture_server
+    adapter, _inner, _seen = _uds_adapter(monkeypatch, port, [PEER_UID])
+
+    await asyncio.wait_for(adapter.call_tool("echo", {}), 15)
+
+    assert log == ["attempted", "sent"]
+    assert len(metas) == 1
+
+
+async def test_tool_post_refused_after_initialize_is_not_logged_sent(
+    monkeypatch, fixture_server, log
+):
+    """r2 Obj-2-1 on #202: initialize succeeds, then the tools/call POST's
+    own socket fails the peer check. No tool-request byte left Magickit, so
+    the log has no ``sent``."""
+    port, posts, metas = fixture_server
+    adapter, inner, seen = _uds_adapter(monkeypatch, port, [PEER_UID])
+
+    def reader(sock) -> int:
+        # initialize and notifications/initialized arrived: refuse the next socket.
+        uid = 1234 if len(posts) >= 2 else PEER_UID
+        seen.append(uid)
+        return uid
+
+    monkeypatch.setattr(pt, "read_peer_uid", reader)
+
+    with pytest.raises(PrismindPeerMismatch):
+        await asyncio.wait_for(adapter.call_tool("echo", {}), 15)
+
+    assert len(posts) == 2  # the session initialized; the tool POST never arrived
+    assert seen[-1] == 1234
+    assert metas == []
+    assert log == ["attempted", "peer_mismatch"]
+    assert inner.tcp_requests == 0
 
 
 def _links(exc: BaseException) -> list[BaseException]:

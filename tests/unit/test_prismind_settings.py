@@ -118,7 +118,7 @@ async def test_uds_starts_and_enforces_the_principal_in_both_entry_points(
     assert prismind_mod._entry_point == ("mcp-tailnet" if entry == "mcp" else "api-web")
 
     opened: list[object] = []
-    monkeypatch.setattr(PrismindAdapter, "_uds_streams", lambda self, hook: opened.append(hook))
+    monkeypatch.setattr(PrismindAdapter, "_uds_streams", lambda self, hook, written=None: opened.append(hook))
     adapter = prismind_adapter(uds, request_call_auth(uds))
     assert adapter.endpoint.is_uds and adapter.auth is None
     with pytest.raises(PrismindPrincipalRefused) as refused:

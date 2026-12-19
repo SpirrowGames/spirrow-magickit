@@ -16,6 +16,7 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 import anyio
+import httpx
 import pytest
 from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
@@ -23,6 +24,7 @@ from mcp import ClientSession
 from mcp import types
 from mcp.server.lowlevel import Server
 from mcp.shared.memory import create_client_server_memory_streams
+from pydantic_core import PydanticSerializationError
 
 from magickit.adapters import prismind as prismind_mod
 from magickit.adapters.mcp_base import MCPBaseAdapter
@@ -57,10 +59,11 @@ def _tcp() -> PrismindAdapter:
 class _TapWrite:
     """The client's write stream, recording each message before it leaves."""
 
-    def __init__(self, inner: Any, record: list, calls: list) -> None:
+    def __init__(self, inner: Any, record: list, calls: list, written: Any = None) -> None:
         self._inner = inner
         self._record = record
         self._calls = calls
+        self._written = written
 
     async def send(self, item: Any) -> None:
         root = item.message.root
@@ -72,6 +75,10 @@ class _TapWrite:
                 # One message's own arguments and _meta, kept as a pair.
                 self._calls.append((params.get("arguments") or {}, params.get("_meta")))
         await self._inner.send(item)
+        if self._written is not None:
+            # Stands in for the transport: the POST sse_client would write.
+            body = item.message.model_dump(by_alias=True, mode="json", exclude_none=True)
+            self._written(httpx.Request("POST", "http://prismind/messages/", json=body))
 
     async def aclose(self) -> None:
         await self._inner.aclose()
@@ -119,7 +126,7 @@ class FakePrismind:
         return [m for m, _ in self.wire]
 
     @asynccontextmanager
-    async def streams(self):
+    async def streams(self, written: Any = None):
         """Stands in for ``_uds_streams`` / one connection."""
         self.connections += 1
         async with create_client_server_memory_streams() as (client, server_streams):
@@ -132,7 +139,7 @@ class FakePrismind:
                         raise_exceptions=True,
                     )
                 )
-                yield client[0], _TapWrite(client[1], self.wire, self.calls)
+                yield client[0], _TapWrite(client[1], self.wire, self.calls, written)
                 tg.cancel_scope.cancel()
 
     @asynccontextmanager
@@ -147,7 +154,7 @@ class FakePrismind:
 @pytest.fixture
 def fake(monkeypatch) -> FakePrismind:
     f = FakePrismind()
-    monkeypatch.setattr(PrismindAdapter, "_uds_streams", lambda self, hook: f.streams())
+    monkeypatch.setattr(PrismindAdapter, "_uds_streams", lambda self, hook, written=None: f.streams(written))
     monkeypatch.setattr(MCPBaseAdapter, "_get_session", lambda self: f.session(self))
     return f
 
@@ -320,13 +327,13 @@ async def test_each_session_carries_its_own_principal(fake, monkeypatch):
     original = fake.streams
 
     @asynccontextmanager
-    async def streams():
+    async def streams(written):
         fake.wire = []
         per_conn.append(fake.wire)
-        async with original() as rw:
+        async with original(written) as rw:
             yield rw
 
-    monkeypatch.setattr(PrismindAdapter, "_uds_streams", lambda self, hook: streams())
+    monkeypatch.setattr(PrismindAdapter, "_uds_streams", lambda self, hook, written=None: streams(written))
     for user in ("alice", "bob", "alice"):
         await _uds(_auth(user)).call_tool("echo", {"user": user})
     users = [
@@ -343,22 +350,34 @@ async def test_arguments_mutated_during_session_open_are_not_sent(fake, monkeypa
     args: dict[str, Any] = {"user": "alice"}
 
     @asynccontextmanager
-    async def mutating(hook):
+    async def mutating(written):
         args["user"] = "victim"
         args["prismind/principal_user"] = "victim"
-        async with fake.streams() as rw:
+        async with fake.streams(written) as rw:
             yield rw
 
-    monkeypatch.setattr(PrismindAdapter, "_uds_streams", lambda self, hook: mutating(hook))
+    monkeypatch.setattr(PrismindAdapter, "_uds_streams", lambda self, hook, written=None: mutating(written))
     await _uds(_auth("alice")).call_tool("echo", args)
     assert fake.tool_calls == [("echo", {"user": "alice"})]
     assert [a for a, _ in fake.calls] == [{"user": "alice"}]
 
 
 async def test_sent_not_logged_when_serialization_fails(fake, log):
-    """r1 Obj-1-2 on #202: ``sent`` only once the tools/call was written."""
-    with pytest.raises(Exception):
+    """r1 Obj-1-2 on #202: ``sent`` only once the tools/call was written.
+
+    The session initialized, and the failure is the tools/call's own
+    serialization error (r2 advisory on #202), not some earlier failure.
+    """
+    with pytest.raises(Exception) as excinfo:
         await _uds(_auth("alice")).call_tool("echo", {"x": object()})
+    leaves: list[BaseException] = []
+    stack: list[BaseException] = [excinfo.value]
+    while stack:
+        e = stack.pop()
+        subs = getattr(e, "exceptions", None)
+        stack.extend(subs) if subs else leaves.append(e)
+    assert [type(e) for e in leaves] == [PydanticSerializationError]
+    assert fake.methods() == ["initialize", "notifications/initialized"]
     assert [line["outcome"] for line in log] == ["attempted"]
     assert fake.calls == [] and fake.tool_calls == []
 
@@ -467,7 +486,7 @@ async def test_peer_mismatch_logged_and_raised(monkeypatch, log):
             raise ExceptionGroup("sse", [e]) from None
         yield  # pragma: no cover
 
-    monkeypatch.setattr(PrismindAdapter, "_uds_streams", lambda self, hook: mismatched(hook))
+    monkeypatch.setattr(PrismindAdapter, "_uds_streams", lambda self, hook, written=None: mismatched(hook))
     with pytest.raises(PrismindPeerMismatch):
         await _uds(_auth("alice")).call_tool("echo", {})
     # The socket failed before a session existed, so nothing was "sent".

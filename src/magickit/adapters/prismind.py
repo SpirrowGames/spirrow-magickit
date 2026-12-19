@@ -155,31 +155,30 @@ def _log_call(
     logger.info("prismind.call", **fields)
 
 
-class _ToolsCallWriteHook:
-    """A session write stream that reports each ``tools/call`` it wrote.
+def _on_tools_call_written(request_id: str, callback: Callable[[], None]) -> Callable[[Any], None]:
+    """A transport hook calling ``callback`` once the POST of *this* call's
+    ``tools/call`` (matched by its ``_meta`` request id) was written.
 
-    ``callback`` runs after the inner ``send`` returned, so a request the SDK
-    failed to serialize never reaches it.
+    It is given every request the peer-checked transport wrote, after the
+    last body byte (``prismind_transport._WrittenBody``), so ``sent`` is
+    logged at the socket write: not for a request the SDK failed to
+    serialize (tests/unit/test_prismind_principal.py::test_sent_not_logged_when_serialization_fails)
+    nor for a tool POST whose socket was refused
+    (tests/unit/test_prismind_uds_session.py::test_tool_post_refused_after_initialize_is_not_logged_sent).
     """
 
-    def __init__(self, inner: Any, callback: Callable[[], None]) -> None:
-        self._inner = inner
-        self._callback = callback
+    def hook(request: Any) -> None:
+        try:
+            body = json.loads(request.content)
+        except (ValueError, TypeError, AttributeError):
+            return
+        if not isinstance(body, dict) or body.get("method") != "tools/call":
+            return
+        meta = (body.get("params") or {}).get("_meta") or {}
+        if isinstance(meta, dict) and meta.get(REQUEST_ID_META_KEY) == request_id:
+            callback()
 
-    async def send(self, item: Any) -> None:
-        await self._inner.send(item)
-        if getattr(item.message.root, "method", None) == "tools/call":
-            self._callback()
-
-    async def __aenter__(self) -> "_ToolsCallWriteHook":
-        await self._inner.__aenter__()
-        return self
-
-    async def __aexit__(self, *exc: Any) -> Any:
-        return await self._inner.__aexit__(*exc)
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._inner, name)
+    return hook
 
 
 def _is_peer_mismatch(exc: BaseException) -> bool:
@@ -596,13 +595,12 @@ class PrismindAdapter(MCPBaseAdapter):
 
     @asynccontextmanager
     async def _get_session(
-        self, on_tools_call_written: Callable[[], None] | None = None
+        self, on_request_written: Callable[[Any], None] | None = None
     ) -> AsyncGenerator[ClientSession, None]:
         """A new MCP session; over the peer-checked UDS client in UDS mode.
 
-        In UDS mode ``on_tools_call_written`` runs once a ``tools/call`` has
-        been accepted by the transport's write stream, that is after the SDK
-        serialized it (tests/unit/test_prismind_principal.py::test_sent_not_logged_when_serialization_fails).
+        In UDS mode ``on_request_written`` is given to the transport, which
+        calls it with each HTTP request whose body it wrote to the socket.
 
         A refused socket ends the session at once with ``PrismindPeerMismatch``.
         The pinned SDK's POST writer swallows a POST's error and leaves the
@@ -623,9 +621,10 @@ class PrismindAdapter(MCPBaseAdapter):
                     refused.append(exc)
                     scope.cancel()
 
-                async with self._uds_streams(on_peer_mismatch) as (read, write):
-                    if on_tools_call_written is not None:
-                        write = _ToolsCallWriteHook(write, on_tools_call_written)
+                async with self._uds_streams(on_peer_mismatch, on_request_written) as (
+                    read,
+                    write,
+                ):
                     async with ClientSession(read, write) as session:
                         await session.initialize()
                         yield session
@@ -640,14 +639,18 @@ class PrismindAdapter(MCPBaseAdapter):
 
     @asynccontextmanager
     async def _uds_streams(
-        self, on_peer_mismatch: Callable[[PrismindPeerMismatch], None]
+        self,
+        on_peer_mismatch: Callable[[PrismindPeerMismatch], None],
+        on_request_written: Callable[[Any], None] | None = None,
     ) -> AsyncGenerator[tuple[Any, Any], None]:
         """The read / write streams over the peer-checked socket (a test seam)."""
         async with sse_client(
             self._endpoint.sse_url,
             sse_read_timeout=self.timeout,
             httpx_client_factory=uds_client_factory(
-                self._endpoint, on_peer_mismatch=on_peer_mismatch
+                self._endpoint,
+                on_peer_mismatch=on_peer_mismatch,
+                on_request_written=on_request_written,
             ),
         ) as (read, write):
             yield read, write
@@ -684,7 +687,8 @@ class PrismindAdapter(MCPBaseAdapter):
         assert auth is not None
         meta = {PRINCIPAL_META_KEY: auth.user, REQUEST_ID_META_KEY: request_id}
         try:
-            async with self._get_session(lambda: _log_call("sent", **log)) as session:
+            written = _on_tools_call_written(request_id, lambda: _log_call("sent", **log))
+            async with self._get_session(written) as session:
                 result = await session.call_tool(name, arguments, meta=meta)
                 return self._tool_result_content(name, result)
         except Exception as e:
