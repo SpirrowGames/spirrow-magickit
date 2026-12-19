@@ -90,7 +90,7 @@ Adapter で抽象化。命名は class=PascalCase, 関数変数=snake_case, 定�
 | `progress.py` | `get_burndown` `estimate_completion` `track_velocity` `get_risk_indicators` |
 | `quality.py` | `define_quality_gate` `check_quality_gate` `list_quality_gates` |
 | `reporting.py` | `generate_status_report` `generate_release_notes` `analyze_project_performance` |
-| `chatroom.py` | `chatroom_open_thread` `chatroom_post_message` `chatroom_close_thread` `chatroom_list_threads` `chatroom_get_thread` `chatroom_list_events` `chatroom_check_integrity` `chatroom_mark_read` `chatroom_my_unread` |
+| `chatroom.py` | `chatroom_open_thread` `chatroom_post_message` `chatroom_close_thread` `chatroom_list_threads` `chatroom_get_thread` `chatroom_list_events` `chatroom_check_integrity` `chatroom_mark_read` `chatroom_mark_all_read` `chatroom_my_unread` |
 | `loop_control.py` | `loop_control_get` `loop_control_set` `loop_control_report_observed` |
 | `summon.py` | `summon_set` `summon_clear` (人間専用。ループに渡さない) |
 | `document.py` | `smart_create_document` `smart_update_document` |
@@ -339,9 +339,15 @@ msg type と status 遷移 (Conclair 側で 1 transaction / msg INSERT + thread 
 - msg_id 採番は Conclair 側で `pg_advisory_xact_lock(hashtext(project))` により直列化、衝突なし
 - close は thread.owner と一致する author のみ (それ以外は `ChatroomPermissionError`)
 - `mode="summary"` の filter 効果は resolved 時のみ (active/awaiting_reply では full と同じ)
-- **`chatroom_mark_read` が read cursor を進める唯一の手段**。`get_thread` / `list_threads` は
-  read-only で cursor を変えない (誤った auto-mark で「見たことにされる」事故を防ぐ意図的な分離)。
-  cursor row が無い thread は**全 msg 未読扱い** (handoff 見落とし防止の安全側 default)
+- **既読の判定は Conclair が持つ。Magickit は `identity_name` をそのまま渡すだけ**
+  (T-chatroom-ops-pass-identity D-1)。`get_thread` / `list_threads` / `list_events` は
+  `identity_name` を任意で受け取る。Conclair のソース (55cc79e、2026-12-19 に読んだ) では、
+  `get_thread` に `identity_name` を付けると本文を返した msg まで cursor が進み、登録済み
+  author の投稿でもその投稿位置まで進む。`list_threads` / `list_events` は進めない。
+  `get_thread(digest="only")` は要約で省いた msg を既読にしないよう `identity_name` を渡さない。
+  明示的に進めるのは `chatroom_mark_read`、全 thread をまとめて進めるのは
+  `chatroom_mark_all_read` (D-4)。cursor row が無い thread は**全 msg 未読扱い**
+  (handoff 見落とし防止の安全側 default)
 - **session 開始ルーチンに `chatroom_my_unread(project, identity_name=自分)` を組み込む**と
   対応漏れを構造的に減らせる
 

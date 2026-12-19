@@ -1592,10 +1592,14 @@ class PrismindAdapter(MCPBaseAdapter):
         identity PR-A1), over the loopback MCP endpoint. Not relayed to any
         MCP tool of Magickit (ruling msg-3052: no OAuth relay in this PR).
 
-        Contract consumed (to be provided by spirrow-prismind PR-0):
-        ``{"success": true, "identities": [<record>, ...]}`` where each record
-        is the ``identity`` object ``get_identity`` returns, so it carries
-        ``identity_name: str``. Only ``identity_name`` is read here.
+        Contract consumed (to be provided by spirrow-prismind PR-0, fixed in
+        T-chatroom-ops-pass-identity msg-3196 Obj-9-1):
+        ``{"success": true, "identities": [{"identity_name": "<name>"}, ...]}``.
+        Each element is an object whose only required key is
+        ``identity_name: str``; PR-0 returns that key alone (ruling msg-3052).
+        Any other key is ignored -- not read, not logged -- and a list of bare
+        strings (``["Bohr"]``) is outside the contract and refused. Pinned by
+        tests/unit/test_identity_registry_sender.py::test_list_identities_name_only_record_contract.
 
         Fail-closed: anything else -- ``success`` not ``True``, a missing or
         non-list ``identities``, a record without a string ``identity_name``
