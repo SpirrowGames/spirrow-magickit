@@ -81,22 +81,14 @@ def _package_export_nodes(tree: ast.AST) -> set[int]:
     """The two nodes ``adapters/__init__.py`` may hold for the re-export."""
     ids: set[int] = set()
     for node in getattr(tree, "body", []):
-        if (
-            isinstance(node, ast.ImportFrom)
-            and node.module == "magickit.adapters.prismind"
-            and [(a.name, a.asname) for a in node.names] == [(CLASS, None)]
-        ):
+        if isinstance(node, ast.ImportFrom) and node.module == "magickit.adapters.prismind" and [
+            (a.name, a.asname) for a in node.names
+        ] == [(CLASS, None)]:
             ids.add(id(node))
-        elif (
-            isinstance(node, ast.Assign)
-            and [getattr(t, "id", None) for t in node.targets] == ["__all__"]
-            and isinstance(node.value, (ast.List, ast.Tuple))
-        ):
-            ids.update(
-                id(e)
-                for e in node.value.elts
-                if isinstance(e, ast.Constant) and e.value in (CLASS, FACTORY)
-            )
+        elif isinstance(node, ast.Assign) and [getattr(t, "id", None) for t in node.targets] == [
+            "__all__"
+        ] and isinstance(node.value, (ast.List, ast.Tuple)):
+            ids.update(id(e) for e in node.value.elts if getattr(e, "value", 0) in (CLASS, FACTORY))
     return ids
 
 
@@ -117,9 +109,7 @@ def violations(source: str, rel: str) -> list[str]:
                 continue
             if isinstance(node, ast.Call) and _mentions_class(node.func):
                 found.append(f"{rel}:{line}: call naming {CLASS}")
-            if isinstance(node, ast.ImportFrom) and any(
-                a.name == CLASS for a in node.names
-            ):
+            if isinstance(node, ast.ImportFrom) and any(a.name == CLASS for a in node.names):
                 if id(node) not in tc:
                     found.append(f"{rel}:{line}: runtime import of {CLASS}")
             elif CLASS in (getattr(node, "id", 0), getattr(node, "attr", 0), getattr(node, "value", 0)):
@@ -376,10 +366,10 @@ def _bad(src, rel="x.py"):
         "import magickit.adapters.prismind as p\nx: p.PrismindAdapter\n"
         "adapter = __annotations__['x']('http://legacy:8112')\n",
         # r5
-        "def run(o):\n    return f(get_settings().model_copy(update={**o}))\n" + SITE,
-        "def run(k, v):\n    return f(get_settings().model_copy(update={k: v}))\n" + SITE,
-        "def run():\n    return f(get_settings().model_construct())\n" + SITE,
-        "def run():\n    info = type(get_settings())\n    return f(info(prismind_endpoint=''))\n" + SITE,
+        "c.model_copy(update={**o})\n",
+        "c.model_copy(update={k: v})\n",
+        "get_settings().model_construct()\n",
+        "info = type(get_settings())\ninfo(prismind_endpoint='')\n",
         "log.info(prismind_endpoint='')\n",
     ],
 )
