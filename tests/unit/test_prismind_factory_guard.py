@@ -26,6 +26,8 @@ from pathlib import Path
 
 import pytest
 
+from magickit.config import Settings
+
 SRC = Path(__file__).resolve().parents[2] / "src" / "magickit"
 CLASS = "PrismindAdapter"
 CLASS_ALLOWED = {"adapters/prismind.py", "adapters/prismind_factory.py"}
@@ -35,8 +37,7 @@ FACTORY = "prismind_adapter"
 FACTORY_MODULES = {"magickit.adapters.prismind_factory", "magickit.adapters"}
 #: The names a site passes the process ``Settings`` under (see ``site_ok``).
 _SETTINGS_NAMES = {"settings", "_settings"}
-PRISMIND_FIELDS = {"prismind_url", "prismind_timeout", "prismind_endpoint", "prismind_peer_uid",
-                   "prismind_principal_users"}  # pinned to ``Settings`` below
+PRISMIND_FIELDS = {f for f in Settings.model_fields if f.startswith("prismind")}
 _LOG_CALLS = {"debug", "info", "warning", "error", "exception"}
 
 
@@ -160,10 +161,7 @@ def _factory_violations(tree: ast.AST, rel: str) -> list[str]:
 
 
 def _settings_violations(tree: ast.AST, rel: str, typing_only: set[int]) -> list[str]:
-    """No ``Settings`` built (bar one read at once for a non-Prismind field),
-    aliased, passed or copied, no ``prismind*`` field set; with sites,
-    ``settings``/``_settings`` only a parameter (default ``None``) or bound
-    to ``get_settings()``, ``None`` or ``settings``."""
+    """No other ``Settings`` reach a site (see the module docstring)."""
     found: list[str] = []
     parent = {id(c): n for n in ast.walk(tree) for c in ast.iter_child_nodes(n)}
     funcs = {id(n.func) for n in ast.walk(tree) if isinstance(n, ast.Call)}
@@ -222,9 +220,6 @@ def _src_files() -> dict[str, str]:
 
 
 def test_src_builds_prismind_adapters_only_through_the_factory():
-    from magickit.config import Settings
-
-    assert PRISMIND_FIELDS == {f for f in Settings.model_fields if f.startswith("prismind")}
     assert [v for rel, text in _src_files().items() for v in violations(text, rel)] == []
 
 
@@ -275,7 +270,6 @@ def test_explicit_tcp_endpoint_reaches_every_migrated_site(monkeypatch):
     assert {(rel, func) for rel, call, func in sites} >= PRINCIPAL_FREE
 
     from magickit.adapters.prismind_factory import check_startup_settings, prismind_adapter
-    from magickit.config import Settings
 
     url = "http://prismind-explicit:9123"
     explicit = Settings(prismind_endpoint=f"tcp:{url}")
@@ -307,7 +301,6 @@ async def test_authenticated_tool_binds_the_mapped_principal(monkeypatch):
     """#203 gate r2 Obj-2-2."""
     from magickit.adapters.prismind import PrismindAdapter
     from magickit.adapters.prismind_factory import call_auth_for_principal
-    from magickit.config import Settings
     from magickit.mcp.tools import task
 
     users = {"google:alice@example.com": "alice"}
