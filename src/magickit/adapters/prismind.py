@@ -3,13 +3,20 @@
 import json
 import re
 import time
-from collections.abc import Iterable
+from collections.abc import AsyncGenerator, Iterable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import Any, Literal, TypedDict
+from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
+from mcp import ClientSession
+from mcp.client.sse import sse_client
 from pydantic import BaseModel
 
 from magickit.adapters.mcp_base import MCPBaseAdapter
+from magickit.adapters.prismind_transport import PrismindEndpoint, uds_client_factory
+
+if TYPE_CHECKING:
+    from magickit.adapters.prismind_factory import PrismindCallAuth
 from magickit.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -347,6 +354,9 @@ class PrismindAdapter(MCPBaseAdapter):
         sse_url: str,
         timeout: float = 30.0,
         opt_in_categories: Iterable[str] | None = None,
+        *,
+        endpoint: PrismindEndpoint | None = None,
+        auth: "PrismindCallAuth | None" = None,
     ) -> None:
         """Initialize the adapter.
 
@@ -366,11 +376,46 @@ class PrismindAdapter(MCPBaseAdapter):
                 f"not a single string ({opt_in_categories!r})"
             )
         super().__init__(sse_url, timeout)
+        # Q-1: built by adapters/prismind_factory.py. ``endpoint`` None means
+        # a TCP adapter for ``sse_url`` (the pre-Q-1 shape, kept for tests).
+        self._endpoint: PrismindEndpoint = endpoint or PrismindEndpoint(
+            kind="tcp", target=self.sse_url
+        )
+        self._auth = auth
         self._opt_in: frozenset[str] | None = (
             None
             if opt_in_categories is None
             else frozenset(c for c in opt_in_categories if c)
         )
+
+    @property
+    def endpoint(self) -> PrismindEndpoint:
+        """The endpoint this adapter talks to."""
+        return self._endpoint
+
+    @property
+    def auth(self) -> "PrismindCallAuth | None":
+        """The immutable auth bound by the factory (None: no principal).
+
+        Bound only: the session this adapter opens does not send it yet.
+        """
+        return self._auth
+
+    @asynccontextmanager
+    async def _get_session(self) -> AsyncGenerator[ClientSession, None]:
+        """A new MCP session; over the peer-checked UDS client in UDS mode."""
+        if not self._endpoint.is_uds:
+            async with super()._get_session() as session:
+                yield session
+            return
+        async with sse_client(
+            self._endpoint.sse_url,
+            sse_read_timeout=self.timeout,
+            httpx_client_factory=uds_client_factory(self._endpoint),
+        ) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                yield session
 
     @property
     def opt_in_categories(self) -> frozenset[str]:
