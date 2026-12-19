@@ -1,23 +1,17 @@
 """AST guard: every Prismind adapter in src/ comes from the factory (Q-1).
 
-r1 §3-2, r2 Obj-1-11. Outside
-``adapters/prismind.py`` and ``adapters/prismind_factory.py``:
+Outside ``adapters/prismind.py`` and ``adapters/prismind_factory.py``:
 
 - ``PrismindAdapter`` is imported only under ``if TYPE_CHECKING:`` and named
-  only bare in type-expression annotations (no call or ``p.PrismindAdapter``;
-  a string only as the whole annotation); any call, alias or ``getattr`` string
-  fails (F1's ``api/routes.py:460``).
-  ``adapters/__init__.py`` may keep exactly the deprecated re-export.
-- ``prismind_url`` is read only in ``config.py`` and
-  ``adapters/prismind_transport.py``.
-- ``prismind_adapter`` is only imported plainly and called by name, so every
-  call is checked by ``site_ok``; only the process ``Settings`` can reach one
-  (``_settings_violations``); a ``prismind*`` field is named only in
-  ``config.py`` (bar a ``logger`` field), ``model_construct`` is not called, and a
-  ``model_copy`` update is a dict with literal string keys.
+  only bare, or quoted as a whole annotation, in type expressions.
+  ``adapters/__init__.py`` may keep the deprecated re-export.
+- ``prismind_url`` is read only in ``config.py`` and ``prismind_transport.py``.
+- ``prismind_adapter`` is imported plainly and called by name (``site_ok``);
+  only the process ``Settings`` reaches it: none built, aliased or rebound,
+  no ``model_construct``, ``model_copy`` updates keyed by literals, and no
+  ``prismind*`` field named outside ``config.py`` bar ``logger.<level>(...)``.
 
-A syntactic check: it does not resolve names, so code built from strings,
-for example, is out of its reach.
+Syntactic only: names are not resolved, so code built from strings is out of reach.
 """
 
 from __future__ import annotations
@@ -151,7 +145,7 @@ def _factory_violations(tree: ast.AST, rel: str) -> list[str]:
 
 
 def _settings_violations(tree: ast.AST, rel: str, typing_only: set[int]) -> list[str]:
-    """No other ``Settings`` reach a site (see the module docstring)."""
+    """See the module docstring."""
     found: list[str] = []
     parent = {id(c): n for n in ast.walk(tree) for c in ast.iter_child_nodes(n)}
     funcs = {id(n.func) for n in ast.walk(tree) if isinstance(n, ast.Call)}
