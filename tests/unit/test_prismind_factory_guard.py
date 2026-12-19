@@ -13,7 +13,8 @@ r1 §3-2, r2 Obj-1-11. Outside
 - ``prismind_adapter`` is only imported plainly and called by name, so every
   call is checked by ``site_ok``; only the process ``Settings`` can reach one
   (``_settings_violations``); a ``prismind*`` field is named only in
-  ``config.py`` (bar a log field), and a ``model_copy`` update is a literal.
+  ``config.py`` (bar a ``logger`` field), ``model_construct`` is not called, and a
+  ``model_copy`` update is a dict with literal string keys.
 
 A syntactic check: it does not resolve names, so code built from strings,
 for example, is out of its reach.
@@ -182,12 +183,17 @@ def _settings_violations(tree: ast.AST, rel: str, typing_only: set[int]) -> list
                 isinstance(up, ast.Attribute) and not up.attr.startswith("prismind")
             ):
                 found.append(f"{rel}:{line}: Settings built")
-            elif name in ("model_copy", "model_construct") and any(
-                k.arg is None or k.arg == "update" and not isinstance(k.value, ast.Dict) for k in node.keywords
-            ):
-                found.append(f"{rel}:{line}: {name}() with an opaque update")
-            for k in node.keywords:  # bar a log field, as in ``mcp_server.py``
-                if k.arg in PRISMIND_FIELDS and name not in _LOG_CALLS:
+            elif name == "model_construct":  # fresh defaults, not the process env
+                found.append(f"{rel}:{line}: model_construct()")
+            elif name == "model_copy" and (node.args or any(
+                k.arg is None or k.arg == "update" and not (isinstance(k.value, ast.Dict) and all(
+                    isinstance(d, ast.Constant) and isinstance(d.value, str) for d in k.value.keys
+                )) for k in node.keywords
+            )):
+                found.append(f"{rel}:{line}: model_copy() with an opaque update")
+            log = isinstance(f, ast.Attribute) and getattr(f.value, "id", 0) == "logger" and name in _LOG_CALLS
+            for k in node.keywords:  # bar ``logger.info(prismind_endpoint=...)`` in ``mcp_server.py``
+                if k.arg in PRISMIND_FIELDS and not log:
                     found.append(f"{rel}:{line}: {k.arg}= passed")
         elif isinstance(node, ast.Constant) and node.value in PRISMIND_FIELDS:
             found.append(f"{rel}:{line}: {node.value!r} named")  # an update key, setattr, ...
@@ -369,6 +375,12 @@ def _bad(src, rel="x.py"):
         "setattr(cfg, 'prismind_url', '')\n",
         "import magickit.adapters.prismind as p\nx: p.PrismindAdapter\n"
         "adapter = __annotations__['x']('http://legacy:8112')\n",
+        # r5
+        "def run(o):\n    return f(get_settings().model_copy(update={**o}))\n" + SITE,
+        "def run(k, v):\n    return f(get_settings().model_copy(update={k: v}))\n" + SITE,
+        "def run():\n    return f(get_settings().model_construct())\n" + SITE,
+        "def run():\n    info = type(get_settings())\n    return f(info(prismind_endpoint=''))\n" + SITE,
+        "log.info(prismind_endpoint='')\n",
     ],
 )
 def test_guard_catches(src):
@@ -389,6 +401,7 @@ def test_guard_catches(src):
         ),
         ("def g(settings=None):\n    settings = settings or get_settings()\n", "x.py"),  # no site
         ("r = response.model_copy(update={})\n" + SITE, "x.py"),
+        ("r = response.model_copy(update={'status': 'ok'})\nlogger.info('x', prismind_endpoint=e)\n", "x.py"),
     ],
 )
 def test_guard_allows(src, rel):
