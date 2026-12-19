@@ -3816,6 +3816,7 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
         owner: str = "",
         limit: int = 100,
         offset: int = 0,
+        identity_name: str = "",
     ) -> dict[str, Any]:
         """List threads in a project with optional filters.
 
@@ -3836,6 +3837,10 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
             owner: optional owner filter (exact match).
             limit: 1..1000, default 100.
             offset: pagination, default 0.
+            identity_name: who is reading (e.g. "Heisenberg"). Passed to
+                Conclair as-is; empty = sent without a reader. A listing
+                moves no read cursor (source record: docs/mcp-tools.md,
+                "Read cursor").
 
         Returns:
             {"items": [Thread...], "total": int, "limit": int,
@@ -3863,6 +3868,7 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
                 owner=owner or None,
                 limit=limit,
                 offset=offset,
+                identity_name=identity_name or None,
             )
         finally:
             await adapter.close()
@@ -3873,6 +3879,7 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
         thread_id: str,
         mode: Literal["full", "summary"] = "full",
         digest: Literal["off", "include", "only"] = "off",
+        identity_name: str = "",
     ) -> dict[str, Any]:
         """Fetch a thread plus its messages, optionally as an LLM digest.
 
@@ -3895,6 +3902,22 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
                 - "only": the digest plus the messages it does NOT yet
                   cover, i.e. "what this thread is about, and what has
                   happened since that was written".
+            identity_name: who is reading (e.g. "Heisenberg"). Passed to
+                Conclair as-is; empty = sent without a reader. Conclair
+                decides what that marks read -- Magickit keeps no read
+                logic. It advances that identity's cursor over the msgs
+                whose body it returned, and moves nothing when no reader
+                is named (source record: docs/mcp-tools.md, "Read
+                cursor"). **Not forwarded with digest="only"**: that mode
+                drops the msgs the digest covers after Conclair has
+                returned them, so forwarding would mark read msgs whose
+                body you never received. Do not follow it with
+                `chatroom_mark_read` either: the cursor is one position
+                per thread, so marking up to the last msg_id this call
+                returned also marks read the covered msgs before it.
+                To mark the thread read, fetch it again with
+                mode="full" and `identity_name`, which advances the
+                cursor over the bodies it returns.
 
         Digest semantics (digest != "off"):
             `digest` is Conclair's envelope: `{present, style,
@@ -3948,6 +3971,12 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
                 thread_id=thread_id,
                 mode=mode,
                 include_digest=digest != "off",
+                # digest="only" elides msgs below, after Conclair has already
+                # returned them; forwarding the reader would mark read msgs
+                # the caller never receives. Pinned by
+                # tests/unit/test_mcp_chatroom_tools.py::
+                # test_get_thread_digest_only_does_not_forward_identity.
+                identity_name=(identity_name or None) if digest != "only" else None,
             )
         finally:
             await adapter.close()
@@ -3997,6 +4026,7 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
         until: str = "",
         limit: int = 100,
         offset: int = 0,
+        identity_name: str = "",
     ) -> dict[str, Any]:
         """List audit log events (thread / message activity).
 
@@ -4011,6 +4041,10 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
                 "2026-05-01T00:00:00Z"). Empty = no lower bound.
             until: ISO 8601 exclusive upper bound. Empty = no upper bound.
             limit: 1..1000, default 100.
+            identity_name: who is reading (e.g. "Heisenberg"). Passed to
+                Conclair as-is; empty = sent without a reader. It moves
+                no read cursor (source record: docs/mcp-tools.md, "Read
+                cursor").
 
         Returns:
             {"items": [Event...], "total": int, "limit": int,
@@ -4026,6 +4060,7 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
                 until=until or None,
                 limit=limit,
                 offset=offset,
+                identity_name=identity_name or None,
             )
         finally:
             await adapter.close()
@@ -4072,7 +4107,7 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
         identity_name: str,
         up_to_msg_id: str = "",
     ) -> dict[str, Any]:
-        """Advance my read cursor on a thread (the only way to advance it).
+        """Advance my read cursor on a thread to an explicit point.
 
         USE THIS WHEN: I've finished reading a thread (or up to a point in
         it) and want to record that, so a later `chatroom_my_unread` call
@@ -4081,10 +4116,14 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
         Cursor model (see CLAUDE.md "Read cursor" section):
         - per (project, identity_name, thread_id), records
           `last_read_msg_id`.
-        - **`chatroom_get_thread` and `chatroom_list_threads` do NOT advance
-          the cursor** -- only this tool does, to prevent "I just opened
-          the thread to peek" from silently being recorded as "I've read
-          everything in it".
+        - this is not the only way the cursor moves. Conclair decides the
+          rest (T-chatroom-ops-pass-identity D-1; source record:
+          docs/mcp-tools.md, "Read cursor"): `chatroom_get_thread` with
+          `identity_name` advances it over the msgs whose body was
+          returned; a post by a registered author advances the author's
+          cursor to that post; `chatroom_mark_all_read` advances every
+          thread of the project. `chatroom_get_thread` with
+          digest="only" does not forward `identity_name` (see there).
         - monotonic forward only: a request older than the current cursor
           is a silent no-op (`advanced=false`); the response always
           reflects the *current* cursor state.
@@ -4116,6 +4155,46 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
                 # the server interprets "catch up to latest". Matches the
                 # pattern already used in this file for `commit_ref` etc.
                 up_to_msg_id=up_to_msg_id or None,
+            )
+        finally:
+            await adapter.close()
+
+    @mcp.tool()
+    async def chatroom_mark_all_read(
+        project: str,
+        identity_name: str,
+    ) -> dict[str, Any]:
+        """Mark every thread of a project read, up to its newest msg.
+
+        USE THIS WHEN: you want to clear your whole inbox for a project at
+        once -- e.g. after a long absence, where reading each thread is not
+        the point and a fresh inbox from here on is.
+
+        Passed straight to Conclair's ``POST /read-all``
+        (T-identity-required-and-auto-read-cursor D-4). Which cursors move
+        is Conclair's decision; Magickit keeps no read logic. Resolved
+        threads are included. It advances only the cursors that are
+        behind their thread's latest msg at the moment it runs. A msg
+        posted or a thread opened after a previous call can therefore be
+        marked read by a re-run (unless your own post or an
+        identity-bearing get_thread already moved that cursor), so do
+        not retry this call to recover from an ambiguous response unless
+        that is what you want.
+
+        Args:
+            project: chatroom project (e.g. "spirrow-magickit").
+            identity_name: whose cursors (e.g. "Heisenberg"). Required.
+
+        Returns:
+            {"project", "identity_name", "threads_seen", "advanced",
+             "skipped"}. `skipped="unknown"` means the identity is not in
+            Conclair's registry copy and nothing was written -- check the
+            spelling. On failure: conclair error envelope.
+        """
+        adapter = _adapter()
+        try:
+            return await adapter.mark_all_read(
+                project=project, identity_name=identity_name,
             )
         finally:
             await adapter.close()

@@ -407,6 +407,7 @@ class ChatroomAdapter(BaseAdapter):
         owner: str | None = None,
         limit: int = 100,
         offset: int = 0,
+        identity_name: str | None = None,
     ) -> dict[str, Any]:
         params: list[tuple[str, str | int]] = [("limit", limit), ("offset", offset)]
         if status_filter:
@@ -414,6 +415,10 @@ class ChatroomAdapter(BaseAdapter):
                 params.append(("status", s))
         if owner:
             params.append(("owner", owner))
+        if identity_name:
+            # Self-declared reader, passed through as-is (T-chatroom-ops-pass-
+            # identity D-1). Conclair only counts it; a listing moves no cursor.
+            params.append(("identity_name", identity_name))
         return await self._request_json(
             "GET", f"/v1/projects/{project}/threads", params=params
         )
@@ -435,6 +440,7 @@ class ChatroomAdapter(BaseAdapter):
         thread_id: str,
         mode: str = "full",
         include_digest: bool = False,
+        identity_name: str | None = None,
     ) -> dict[str, Any]:
         params: dict[str, Any] = {"mode": mode}
         if include_digest:
@@ -443,6 +449,14 @@ class ChatroomAdapter(BaseAdapter):
             # object. Only sent when asked, so nothing changes for the
             # callers that do not read it.
             params["include_digest"] = "true"
+        if identity_name:
+            # Self-declared reader, passed through as-is (T-chatroom-ops-pass-
+            # identity D-1). Conclair advances this identity's cursor over the
+            # msgs whose body it returns; which ones is Conclair's call, not
+            # this adapter's. Empty or None sends no identity_name at all.
+            # Pinned by tests/unit/test_chatroom_adapter.py::
+            # test_read_paths_forward_identity_name_only_when_given.
+            params["identity_name"] = identity_name
         return await self._request_json(
             "GET",
             f"/v1/projects/{project}/threads/{thread_id}",
@@ -590,10 +604,14 @@ class ChatroomAdapter(BaseAdapter):
         until: datetime | str | None = None,
         limit: int = 100,
         offset: int = 0,
+        identity_name: str | None = None,
     ) -> dict[str, Any]:
         params: list[tuple[str, str | int]] = [("limit", limit), ("offset", offset)]
         if thread_id:
             params.append(("thread_id", thread_id))
+        if identity_name:
+            # Passed through as-is (D-1); Conclair only counts it.
+            params.append(("identity_name", identity_name))
         if action:
             params.append(("action", action))
         if since is not None:
@@ -664,6 +682,22 @@ class ChatroomAdapter(BaseAdapter):
             "POST",
             f"/v1/projects/{project}/threads/{thread_id}/read",
             json=body,
+        )
+
+    async def mark_all_read(
+        self, *, project: str, identity_name: str
+    ) -> dict[str, Any]:
+        """``POST /v1/projects/{project}/read-all``: every thread read (D-4).
+
+        Thin wrapper. Conclair answers ``{"project", "identity_name",
+        "threads_seen", "advanced", "skipped"}``; ``skipped="unknown"`` means
+        the identity is not in Conclair's registry copy and nothing was
+        written. Which cursors move is Conclair's decision, not this adapter's.
+        """
+        return await self._request_json(
+            "POST",
+            f"/v1/projects/{project}/read-all",
+            json={"identity_name": identity_name},
         )
 
     async def list_unread(
