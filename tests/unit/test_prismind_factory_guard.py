@@ -107,7 +107,7 @@ def violations(source: str, rel: str) -> list[str]:
                 if id(node) not in tc:
                     found.append(f"{rel}:{line}: runtime import of {CLASS}")
             elif CLASS in (getattr(node, "id", 0), getattr(node, "attr", 0), getattr(node, "value", 0)):
-                if id(node) not in typed:  # name, attribute or string
+                if id(node) not in typed:
                     found.append(f"{rel}:{line}: reference to {CLASS}")
     if rel not in URL_ALLOWED:
         for node in ast.walk(tree):
@@ -152,7 +152,7 @@ def _settings_violations(tree: ast.AST, rel: str, typing_only: set[int]) -> list
     sites = any(
         isinstance(n, ast.Call) and getattr(n.func, "id", None) == FACTORY for n in ast.walk(tree)
     )
-    ok_targets = {  # single-target bindings to an allowed value
+    ok_targets = {
         id(getattr(n, "target", None) or n.targets[0]) for n in ast.walk(tree)
         if isinstance(n, (ast.Assign, ast.AnnAssign)) and len(getattr(n, "targets", "1")) == 1
         and (n.value and ast.unparse(n.value) or "None") in ("None", "settings", "get_settings()")
@@ -167,7 +167,7 @@ def _settings_violations(tree: ast.AST, rel: str, typing_only: set[int]) -> list
                 isinstance(up, ast.Attribute) and not up.attr.startswith("prismind")
             ):
                 found.append(f"{rel}:{line}: Settings built")
-            elif name == "model_construct":  # fresh defaults, not the process env
+            elif name == "model_construct":
                 found.append(f"{rel}:{line}: model_construct()")
             elif name == "model_copy" and (node.args or any(
                 k.arg is None or k.arg == "update" and not (isinstance(k.value, ast.Dict) and all(
@@ -176,11 +176,11 @@ def _settings_violations(tree: ast.AST, rel: str, typing_only: set[int]) -> list
             )):
                 found.append(f"{rel}:{line}: model_copy() with an opaque update")
             log = isinstance(f, ast.Attribute) and getattr(f.value, "id", 0) == "logger" and name in _LOG_CALLS
-            for k in node.keywords:  # bar ``logger.info(prismind_endpoint=...)`` in ``mcp_server.py``
+            for k in node.keywords:
                 if k.arg in PRISMIND_FIELDS and not log:
                     found.append(f"{rel}:{line}: {k.arg}= passed")
         elif isinstance(node, ast.Constant) and node.value in PRISMIND_FIELDS:
-            found.append(f"{rel}:{line}: {node.value!r} named")  # an update key, setattr, ...
+            found.append(f"{rel}:{line}: {node.value!r} named")
         elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store):
             if node.attr.startswith("prismind"):
                 found.append(f"{rel}:{line}: {node.attr} set")
@@ -212,7 +212,7 @@ def test_src_builds_prismind_adapters_only_through_the_factory():
     assert [v for rel, text in _src_files().items() for v in violations(text, rel)] == []
 
 
-# --- an explicit endpoint reaches every migrated site -----------------------
+# --- every migrated site ---
 
 #: ``(module, def)`` passing ``auth=None`` on purpose.
 PRINCIPAL_FREE = {
@@ -263,7 +263,7 @@ def test_explicit_tcp_endpoint_reaches_every_migrated_site(monkeypatch):
     url = "http://prismind-explicit:9123"
     explicit = Settings(prismind_endpoint=f"tcp:{url}")
     assert Settings().prismind_endpoint_resolved().target != url
-    check_startup_settings(explicit)  # accepted at startup
+    check_startup_settings(explicit)
     from magickit.mcp.tools import chatroom, knowledge
 
     monkeypatch.setattr(chatroom, "_settings", explicit)
@@ -309,7 +309,7 @@ async def test_authenticated_tool_binds_the_mapped_principal(monkeypatch):
     assert seen[0].user == "alice"
 
 
-# --- the guard catches what it exists to catch -----------------------------
+# --- guard fixtures ---
 
 IMP = "from magickit.adapters.prismind import PrismindAdapter\n"
 TC = "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    " + IMP
@@ -325,9 +325,9 @@ def _bad(src, rel="x.py"):
     [
         IMP + "PrismindAdapter('u')\n",
         "import magickit.adapters.prismind as p\ngetattr(p, 'PrismindAdapter')('u')\n",
-        TC + "x: PrismindAdapter('u') = 1\n",  # a call inside an annotation
+        TC + "x: PrismindAdapter('u') = 1\n",
         "if flags.TYPE_CHECKING:\n    " + IMP + "    PrismindAdapter('u')\n",
-        "from magickit.adapters import PrismindAdapter\n",  # the package export, elsewhere
+        "from magickit.adapters import PrismindAdapter\n",
         "def f(s):\n    return s.prismind_url\n",
         "def f(s):\n    return getattr(s, 'prismind_url')\n",
         "log(prismind_url=1)\n",
