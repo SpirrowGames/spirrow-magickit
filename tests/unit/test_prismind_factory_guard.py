@@ -64,18 +64,10 @@ def _annotation_nodes(tree: ast.AST) -> set[int]:
 def _type_checking_nodes(tree: ast.AST) -> set[int]:
     ids: set[int] = set()
     for node in ast.walk(tree):
-        if isinstance(node, ast.If):
-            t = node.test
-            # Not ``flags.TYPE_CHECKING``: that may be true at runtime.
-            static = (isinstance(t, ast.Name) and t.id == "TYPE_CHECKING") or (
-                isinstance(t, ast.Attribute)
-                and t.attr == "TYPE_CHECKING"
-                and isinstance(t.value, ast.Name)
-                and t.value.id == "typing"
-            )
-            if static:
-                for stmt in node.body:
-                    ids.update(id(n) for n in ast.walk(stmt))
+        # Not ``flags.TYPE_CHECKING``: that may be true at runtime.
+        if isinstance(node, ast.If) and ast.unparse(node.test) in ("TYPE_CHECKING", "typing.TYPE_CHECKING"):
+            for stmt in node.body:
+                ids.update(id(n) for n in ast.walk(stmt))
     return ids
 
 
@@ -103,18 +95,13 @@ def _package_export_nodes(tree: ast.AST) -> set[int]:
 
 
 def _mentions_class(node: ast.AST) -> bool:
-    return any(
-        (isinstance(n, ast.Name) and n.id == CLASS)
-        or (isinstance(n, ast.Attribute) and n.attr == CLASS)
-        or (isinstance(n, ast.Constant) and n.value == CLASS)
-        for n in ast.walk(node)
-    )
+    return any(CLASS in (getattr(n, "id", 0), getattr(n, "attr", 0), getattr(n, "value", 0)) for n in ast.walk(node))
 
 
 def violations(source: str, rel: str) -> list[str]:
     tree = ast.parse(source)
     found: list[str] = []
-    ann = _annotation_nodes(tree)
+    typed = _annotation_nodes(tree) | _type_checking_nodes(tree)
     tc = _type_checking_nodes(tree)
     if rel not in CLASS_ALLOWED:
         export = _package_export_nodes(tree) if rel == PACKAGE_INIT else set()
@@ -129,28 +116,17 @@ def violations(source: str, rel: str) -> list[str]:
             ):
                 if id(node) not in tc:
                     found.append(f"{rel}:{line}: runtime import of {CLASS}")
-            elif isinstance(node, ast.Name) and node.id == CLASS:
-                if id(node) not in ann and id(node) not in tc:
+            elif CLASS in (getattr(node, "id", 0), getattr(node, "attr", 0), getattr(node, "value", 0)):
+                if id(node) not in typed:  # name, attribute or string
                     found.append(f"{rel}:{line}: reference to {CLASS}")
-            elif isinstance(node, ast.Attribute) and node.attr == CLASS:
-                if id(node) not in ann and id(node) not in tc:
-                    found.append(f"{rel}:{line}: reference to .{CLASS}")
-            elif isinstance(node, ast.Constant) and node.value == CLASS:
-                if id(node) not in ann:  # a quoted forward annotation is fine
-                    found.append(f"{rel}:{line}: string reference to {CLASS}")
     if rel not in URL_ALLOWED:
         for node in ast.walk(tree):
-            line = getattr(node, "lineno", 0)
-            if isinstance(node, ast.Attribute) and node.attr == "prismind_url":
-                found.append(f"{rel}:{line}: read of prismind_url")
-            elif isinstance(node, ast.Constant) and node.value == "prismind_url":
-                found.append(f"{rel}:{line}: string reference to prismind_url")
-            elif isinstance(node, ast.keyword) and node.arg == "prismind_url":
-                found.append(f"{rel}:{line}: prismind_url= keyword")
+            if "prismind_url" in (getattr(node, "attr", 0), getattr(node, "value", 0), getattr(node, "arg", 0)):
+                found.append(f"{rel}:{getattr(node, 'lineno', 0)}: prismind_url used")
     if rel != "adapters/prismind_factory.py":
         found += _factory_violations(tree, rel)
     if rel != "config.py":
-        found += _settings_violations(tree, rel, ann | tc)
+        found += _settings_violations(tree, rel, typed)
     return found
 
 
@@ -179,24 +155,21 @@ def _factory_violations(tree: ast.AST, rel: str) -> list[str]:
 
 
 def _settings_violations(tree: ast.AST, rel: str, typing_only: set[int]) -> list[str]:
-    """No ``Settings`` built (but one read at once for a non-Prismind field),
-    aliased, passed around or copied, no ``prismind*`` field set; with sites,
-    ``settings`` / ``_settings`` bound only as a parameter defaulting to
-    ``None`` (or none), to ``get_settings()``, ``None`` or (a setter's)
-    ``settings``."""
+    """No ``Settings`` built (bar one read at once for a non-Prismind field),
+    aliased, passed or copied, no ``prismind*`` field set; with sites,
+    ``settings``/``_settings`` only a parameter (default ``None``) or bound
+    to ``get_settings()``, ``None`` or ``settings``."""
     found: list[str] = []
     parent = {id(c): n for n in ast.walk(tree) for c in ast.iter_child_nodes(n)}
     funcs = {id(n.func) for n in ast.walk(tree) if isinstance(n, ast.Call)}
-    ok_targets: set[int] = set()
     sites = any(
         isinstance(n, ast.Call) and getattr(n.func, "id", None) == FACTORY for n in ast.walk(tree)
     )
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.Assign, ast.AnnAssign)):
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            value = "None" if node.value is None else ast.unparse(node.value)
-            if len(targets) == 1 and value in ("None", "settings", "get_settings()"):
-                ok_targets.add(id(targets[0]))
+    ok_targets = {  # single-target bindings to an allowed value
+        id(getattr(n, "target", None) or n.targets[0]) for n in ast.walk(tree)
+        if isinstance(n, (ast.Assign, ast.AnnAssign)) and len(getattr(n, "targets", "1")) == 1
+        and (n.value and ast.unparse(n.value) or "None") in ("None", "settings", "get_settings()")
+    }
     for node in ast.walk(tree):
         line = getattr(node, "lineno", 0)
         if isinstance(node, ast.Call):
@@ -214,25 +187,18 @@ def _settings_violations(tree: ast.AST, rel: str, typing_only: set[int]) -> list
         elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store):
             if node.attr.startswith("prismind"):
                 found.append(f"{rel}:{line}: {node.attr} set")
-        if (
-            (isinstance(node, ast.alias) and node.name == "Settings" and node.asname)
-            or (isinstance(node, ast.Constant) and node.value == "Settings" and id(node) not in typing_only)
-            or (
-                "Settings" in (getattr(node, "id", 0), getattr(node, "attr", 0))
-                and id(node) not in funcs | typing_only
-            )
+        if (isinstance(node, ast.alias) and node.name == "Settings" and node.asname) or (
+            "Settings" in (getattr(node, "id", 0), getattr(node, "attr", 0), getattr(node, "value", 0))
+            and id(node) not in funcs and id(node) not in typing_only
         ):
             found.append(f"{rel}:{line}: Settings aliased or passed around")
         if not sites:
             continue
         if isinstance(node, ast.arguments):
-            line = parent[id(node)].lineno
-            pos = [*node.posonlyargs, *node.args]
-            pairs = [*zip(pos[len(pos) - len(node.defaults):], node.defaults),
-                     *zip(node.kwonlyargs, node.kw_defaults)]
-            for arg, default in pairs:
-                if arg.arg in _SETTINGS_NAMES and default is not None and ast.unparse(default) != "None":
-                    found.append(f"{rel}:{line}: {arg.arg} defaults to other settings")
+            pos = [*node.posonlyargs, *node.args][::-1]
+            for arg, d in [*zip(pos, node.defaults[::-1]), *zip(node.kwonlyargs, node.kw_defaults)]:
+                if arg.arg in _SETTINGS_NAMES and d and ast.unparse(d) != "None":
+                    found.append(f"{rel}:{parent[id(node)].lineno}: {arg.arg} default")
         elif isinstance(node, ast.Name) and node.id in _SETTINGS_NAMES:
             if isinstance(node.ctx, ast.Store) and id(node) not in ok_targets:
                 found.append(f"{rel}:{line}: {node.id} rebound")
@@ -241,12 +207,12 @@ def _settings_violations(tree: ast.AST, rel: str, typing_only: set[int]) -> list
     return found
 
 
+def _src_files() -> dict[str, str]:
+    return {p.relative_to(SRC).as_posix(): p.read_text(encoding="utf-8") for p in sorted(SRC.rglob("*.py"))}
+
+
 def test_src_builds_prismind_adapters_only_through_the_factory():
-    found: list[str] = []
-    for path in sorted(SRC.rglob("*.py")):
-        rel = path.relative_to(SRC).as_posix()
-        found += violations(path.read_text(encoding="utf-8"), rel)
-    assert found == []
+    assert [v for rel, text in _src_files().items() for v in violations(text, rel)] == []
 
 
 # --- an explicit endpoint reaches every migrated site -----------------------
@@ -281,9 +247,7 @@ def factory_call_sites(files: dict[str, str] | None = None) -> list[tuple[str, a
         for child in ast.iter_child_nodes(node):
             visit(child, rel, func)
 
-    if files is None:
-        files = {p.relative_to(SRC).as_posix(): p.read_text(encoding="utf-8") for p in sorted(SRC.rglob("*.py"))}
-    for rel, text in files.items():
+    for rel, text in (files or _src_files()).items():
         if rel != "adapters/prismind_factory.py":
             visit(ast.parse(text), rel, "<module>")
     return out
