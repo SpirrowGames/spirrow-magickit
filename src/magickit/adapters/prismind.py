@@ -94,7 +94,11 @@ def uds_call_refusal(
             "identity writes are refused on Prismind's principal socket",
         )
     for key in arguments:
-        if not isinstance(key, str) or key == "_meta" or key.startswith(RESERVED_PREFIX):
+        if not isinstance(key, str):
+            return PrismindPrincipalRefused(
+                "reserved_argument", f"argument name {key!r} is not a string"
+            )
+        if key == "_meta" or key.startswith(RESERVED_PREFIX):
             return PrismindPrincipalRefused(
                 "reserved_argument", f"argument {key!r} is in the reserved namespace"
             )
@@ -149,6 +153,33 @@ def _log_call(
     if reason is not None:
         fields["reason"] = reason
     logger.info("prismind.call", **fields)
+
+
+class _ToolsCallWriteHook:
+    """A session write stream that reports each ``tools/call`` it wrote.
+
+    ``callback`` runs after the inner ``send`` returned, so a request the SDK
+    failed to serialize never reaches it.
+    """
+
+    def __init__(self, inner: Any, callback: Callable[[], None]) -> None:
+        self._inner = inner
+        self._callback = callback
+
+    async def send(self, item: Any) -> None:
+        await self._inner.send(item)
+        if getattr(item.message.root, "method", None) == "tools/call":
+            self._callback()
+
+    async def __aenter__(self) -> "_ToolsCallWriteHook":
+        await self._inner.__aenter__()
+        return self
+
+    async def __aexit__(self, *exc: Any) -> Any:
+        return await self._inner.__aexit__(*exc)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
 
 
 def _is_peer_mismatch(exc: BaseException) -> bool:
@@ -564,8 +595,14 @@ class PrismindAdapter(MCPBaseAdapter):
         return self._auth
 
     @asynccontextmanager
-    async def _get_session(self) -> AsyncGenerator[ClientSession, None]:
+    async def _get_session(
+        self, on_tools_call_written: Callable[[], None] | None = None
+    ) -> AsyncGenerator[ClientSession, None]:
         """A new MCP session; over the peer-checked UDS client in UDS mode.
+
+        In UDS mode ``on_tools_call_written`` runs once a ``tools/call`` has
+        been accepted by the transport's write stream, that is after the SDK
+        serialized it (tests/unit/test_prismind_principal.py::test_sent_not_logged_when_serialization_fails).
 
         A refused socket ends the session at once with ``PrismindPeerMismatch``.
         The pinned SDK's POST writer swallows a POST's error and leaves the
@@ -587,6 +624,8 @@ class PrismindAdapter(MCPBaseAdapter):
                     scope.cancel()
 
                 async with self._uds_streams(on_peer_mismatch) as (read, write):
+                    if on_tools_call_written is not None:
+                        write = _ToolsCallWriteHook(write, on_tools_call_written)
                     async with ClientSession(read, write) as session:
                         await session.initialize()
                         yield session
@@ -630,6 +669,10 @@ class PrismindAdapter(MCPBaseAdapter):
             _log_call(None, tool=name, endpoint=self._endpoint, auth=None)
             return await super().call_tool(name, arguments)
 
+        # One snapshot is both checked and sent: a caller mutating its dict
+        # while the session opens changes neither (r1 Obj-1-1 on #202;
+        # ::test_arguments_mutated_during_session_open_are_not_sent).
+        arguments = dict(arguments)
         request_id = str(uuid.uuid4())
         auth = self._auth
         log = {"tool": name, "endpoint": self._endpoint, "auth": auth, "request_id": request_id}
@@ -641,9 +684,8 @@ class PrismindAdapter(MCPBaseAdapter):
         assert auth is not None
         meta = {PRINCIPAL_META_KEY: auth.user, REQUEST_ID_META_KEY: request_id}
         try:
-            async with self._get_session() as session:
-                _log_call("sent", **log)
-                result = await session.call_tool(name, dict(arguments), meta=meta)
+            async with self._get_session(lambda: _log_call("sent", **log)) as session:
+                result = await session.call_tool(name, arguments, meta=meta)
                 return self._tool_result_content(name, result)
         except Exception as e:
             if _is_peer_mismatch(e):
@@ -1986,10 +2028,16 @@ class PrismindAdapter(MCPBaseAdapter):
         # r1 §3-8: refused on Prismind's principal socket, before anything
         # else (tests/unit/test_prismind_principal.py::test_uds_upsert_identity_refused).
         if self._endpoint.is_uds:
-            raise PrismindPrincipalRefused(
-                "identity_write_refused",
-                "identity writes are refused on Prismind's principal socket",
+            refusal = uds_call_refusal("upsert_identity", {}, self._auth)
+            assert refusal is not None
+            _log_call(
+                "refused_locally",
+                tool="upsert_identity",
+                endpoint=self._endpoint,
+                auth=self._auth,
+                reason=refusal.reason,
             )
+            raise refusal
         # Early raises for the required fields identity_name and
         # independence_class.
         if not identity_name:

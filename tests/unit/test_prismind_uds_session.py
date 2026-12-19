@@ -39,8 +39,6 @@ from magickit.config import Settings
 
 SOCK_PATH = "/run/prismind/principal.sock"
 PEER_UID = 4242
-#: The ``_meta`` of every ``tools/call`` the fixture server received.
-metas: list[dict] = []
 
 
 def _app(posts: list[bytes], metas: list[dict]) -> Starlette:
@@ -101,7 +99,8 @@ class _LoopbackInner(httpcore.AsyncNetworkBackend):
 @pytest.fixture
 async def fixture_server():
     posts: list[bytes] = []
-    metas.clear()
+    #: The ``_meta`` of every ``tools/call`` the fixture server received.
+    metas: list[dict] = []
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.bind(("127.0.0.1", 0))
     port = sock.getsockname()[1]
@@ -116,7 +115,7 @@ async def fixture_server():
         await asyncio.sleep(0.01)
     assert srv.started
     try:
-        yield port, posts
+        yield port, posts, metas
     finally:
         srv.should_exit = True
         await asyncio.wait_for(task, 10)
@@ -148,7 +147,7 @@ def _uds_adapter(monkeypatch, port: int, uids: list[int]):
 async def test_factory_built_uds_adapter_runs_a_session_over_checked_sockets(
     monkeypatch, fixture_server
 ):
-    port, posts = fixture_server
+    port, posts, metas = fixture_server
     adapter, inner, seen = _uds_adapter(monkeypatch, port, [PEER_UID])
 
     result = await asyncio.wait_for(adapter.call_tool("echo", {}), 15)
@@ -203,7 +202,7 @@ async def test_mismatched_post_peer_sends_no_post(monkeypatch, fixture_server):
     ``sse_read_timeout`` (the SDK's POST writer swallows the error; the
     adapter's mismatch hook is what ends the session).
     """
-    port, posts = fixture_server
+    port, posts, _ = fixture_server
     adapter, inner, seen = _uds_adapter(monkeypatch, port, [PEER_UID, 1234])
 
     loop = asyncio.get_running_loop()
@@ -224,7 +223,7 @@ async def test_mismatched_post_peer_sends_no_post(monkeypatch, fixture_server):
 
 
 async def test_mismatch_is_raised_as_peer_mismatch_on_the_get(monkeypatch, fixture_server):
-    port, posts = fixture_server
+    port, posts, _ = fixture_server
     adapter, inner, _seen = _uds_adapter(monkeypatch, port, [1234])
 
     with pytest.raises(PrismindPeerMismatch) as excinfo:
@@ -240,7 +239,7 @@ async def test_unreadable_peer_on_the_get_keeps_its_cause(monkeypatch, fixture_s
     """A credential read that fails on the GET ends the session with
     PrismindPeerMismatch whose chain still reaches the original OSError,
     and the chain is acyclic (PR-gate round 2 objection 2)."""
-    port, posts = fixture_server
+    port, posts, _ = fixture_server
     adapter, inner, _seen = _uds_adapter(monkeypatch, port, [PEER_UID])
 
     def reader(sock) -> int:

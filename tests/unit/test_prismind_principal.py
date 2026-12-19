@@ -57,9 +57,10 @@ def _tcp() -> PrismindAdapter:
 class _TapWrite:
     """The client's write stream, recording each message before it leaves."""
 
-    def __init__(self, inner: Any, record: list[tuple[str, dict[str, Any] | None]]) -> None:
+    def __init__(self, inner: Any, record: list, calls: list) -> None:
         self._inner = inner
         self._record = record
+        self._calls = calls
 
     async def send(self, item: Any) -> None:
         root = item.message.root
@@ -67,6 +68,9 @@ class _TapWrite:
         if method is not None:
             params = getattr(root, "params", None) or {}
             self._record.append((method, params.get("_meta")))
+            if method == "tools/call":
+                # One message's own arguments and _meta, kept as a pair.
+                self._calls.append((params.get("arguments") or {}, params.get("_meta")))
         await self._inner.send(item)
 
     async def aclose(self) -> None:
@@ -88,6 +92,7 @@ class FakePrismind:
 
     def __init__(self) -> None:
         self.wire: list[tuple[str, dict[str, Any] | None]] = []
+        self.calls: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
         self.connections = 0
         self.tool_calls: list[tuple[str, dict[str, Any]]] = []
         server: Server = Server("fake-prismind")
@@ -127,7 +132,7 @@ class FakePrismind:
                         raise_exceptions=True,
                     )
                 )
-                yield client[0], _TapWrite(client[1], self.wire)
+                yield client[0], _TapWrite(client[1], self.wire, self.calls)
                 tg.cancel_scope.cancel()
 
     @asynccontextmanager
@@ -184,6 +189,12 @@ def _no_prismind_keys(meta: dict[str, Any] | None) -> bool:
 def test_refusal_reasons(name, arguments, auth, reason):
     refusal = uds_call_refusal(name, arguments, auth)
     assert (refusal.reason if refusal else None) == reason
+
+
+def test_non_string_argument_name_is_named_as_such():
+    refusal = uds_call_refusal("echo", {1: "x"}, _auth("alice"))
+    assert refusal is not None and refusal.reason == "reserved_argument"
+    assert "is not a string" in str(refusal)
 
 
 # --- wire transcripts (r6 Obj-5-1 (a)-(e)) -----------------------------------
@@ -296,8 +307,11 @@ async def test_concurrent_principals_then_unauthenticated(fake):
     assert len(sent) == 6
     ran = [args["who"] for _, args in fake.tool_calls]
     assert sorted(ran) == ["alice"] * 3 + ["bob"] * 3
-    assert sorted(meta[PRINCIPAL_META_KEY] for meta in sent) == ["alice"] * 3 + ["bob"] * 3
     assert len({meta[REQUEST_ID_META_KEY] for meta in sent}) == 6
+    # r1 Obj-1-3 on #202: each request's own arguments and principal match.
+    assert len(fake.calls) == 6
+    for args, meta in fake.calls:
+        assert args["who"] == meta[PRINCIPAL_META_KEY]
 
 
 async def test_each_session_carries_its_own_principal(fake, monkeypatch):
@@ -322,6 +336,31 @@ async def test_each_session_carries_its_own_principal(fake, monkeypatch):
         if m == "tools/call"
     ]
     assert users == ["alice", "bob", "alice"]
+
+
+async def test_arguments_mutated_during_session_open_are_not_sent(fake, monkeypatch):
+    """r1 Obj-1-1 on #202: the checked snapshot is what is sent."""
+    args: dict[str, Any] = {"user": "alice"}
+
+    @asynccontextmanager
+    async def mutating(hook):
+        args["user"] = "victim"
+        args["prismind/principal_user"] = "victim"
+        async with fake.streams() as rw:
+            yield rw
+
+    monkeypatch.setattr(PrismindAdapter, "_uds_streams", lambda self, hook: mutating(hook))
+    await _uds(_auth("alice")).call_tool("echo", args)
+    assert fake.tool_calls == [("echo", {"user": "alice"})]
+    assert [a for a, _ in fake.calls] == [{"user": "alice"}]
+
+
+async def test_sent_not_logged_when_serialization_fails(fake, log):
+    """r1 Obj-1-2 on #202: ``sent`` only once the tools/call was written."""
+    with pytest.raises(Exception):
+        await _uds(_auth("alice")).call_tool("echo", {"x": object()})
+    assert [line["outcome"] for line in log] == ["attempted"]
+    assert fake.calls == [] and fake.tool_calls == []
 
 
 # --- TCP mode and other adapters (r2 Obj-1-6, r3 Obj-2-2) ---------------------
@@ -378,11 +417,12 @@ async def test_uds_getattr_refused(fake):
     assert fake.tool_calls == [("echo", {"user": "alice"})]
 
 
-async def test_uds_upsert_identity_refused(fake):
+async def test_uds_upsert_identity_refused(fake, log):
     adapter = _uds(_auth("alice"))
     with pytest.raises(PrismindPrincipalRefused) as e:
         await adapter.upsert_identity("Heisenberg", "main-chain", ["implementer"], user="alice")
     assert e.value.reason == "identity_write_refused"
+    assert [(x["outcome"], x["reason"]) for x in log] == [("refused_locally", "identity_write_refused")]
     with pytest.raises(PrismindPrincipalRefused):
         await adapter.call_tool("upsert_identity", {"identity_name": "x"})
     assert fake.connections == 0 and fake.tool_calls == []
