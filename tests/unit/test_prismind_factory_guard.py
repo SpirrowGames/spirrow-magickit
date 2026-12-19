@@ -10,6 +10,17 @@ T-magickit-asserts-prismind-principal r1 §3-2, r2 Obj-1-11. Outside
   covers the generic-tuple construction F1 found at ``api/routes.py:460``.
 - ``prismind_url`` may be read only in ``config.py`` (and resolved only in
   ``adapters/prismind_transport.py``, where it is a plain parameter).
+- A call whose callee mentions ``PrismindAdapter`` is a violation wherever it
+  stands, annotations and ``TYPE_CHECKING`` blocks included.
+- ``adapters/__init__.py`` keeps the public, deprecated package export: it may
+  hold exactly ``from magickit.adapters.prismind import PrismindAdapter`` and
+  the name in ``__all__``. Importing it from the package elsewhere in ``src/``
+  is still a violation.
+
+What this guard is: a syntactic check that catches ordinary imports, aliases,
+references and calls. It does not resolve names, so it is not a proof that no
+runtime construction is possible (code built from strings, for example, is out
+of its reach).
 """
 
 from __future__ import annotations
@@ -21,6 +32,7 @@ SRC = Path(__file__).resolve().parents[2] / "src" / "magickit"
 CLASS = "PrismindAdapter"
 CLASS_ALLOWED = {"adapters/prismind.py", "adapters/prismind_factory.py"}
 URL_ALLOWED = {"config.py", "adapters/prismind_transport.py"}
+PACKAGE_INIT = "adapters/__init__.py"
 
 
 def _annotation_nodes(tree: ast.AST) -> set[int]:
@@ -47,11 +59,50 @@ def _type_checking_nodes(tree: ast.AST) -> set[int]:
     for node in ast.walk(tree):
         if isinstance(node, ast.If):
             t = node.test
-            name = t.id if isinstance(t, ast.Name) else getattr(t, "attr", None)
-            if name == "TYPE_CHECKING":
+            # Only ``TYPE_CHECKING`` and ``typing.TYPE_CHECKING``; any other
+            # attribute of that name may be true at runtime.
+            static = (isinstance(t, ast.Name) and t.id == "TYPE_CHECKING") or (
+                isinstance(t, ast.Attribute)
+                and t.attr == "TYPE_CHECKING"
+                and isinstance(t.value, ast.Name)
+                and t.value.id == "typing"
+            )
+            if static:
                 for stmt in node.body:
                     ids.update(id(n) for n in ast.walk(stmt))
     return ids
+
+
+def _package_export_nodes(tree: ast.AST) -> set[int]:
+    """The two nodes ``adapters/__init__.py`` may hold for the re-export."""
+    ids: set[int] = set()
+    for node in getattr(tree, "body", []):
+        if (
+            isinstance(node, ast.ImportFrom)
+            and node.module == "magickit.adapters.prismind"
+            and [(a.name, a.asname) for a in node.names] == [(CLASS, None)]
+        ):
+            ids.add(id(node))
+        elif (
+            isinstance(node, ast.Assign)
+            and [getattr(t, "id", None) for t in node.targets] == ["__all__"]
+            and isinstance(node.value, (ast.List, ast.Tuple))
+        ):
+            ids.update(
+                id(e)
+                for e in node.value.elts
+                if isinstance(e, ast.Constant) and e.value == CLASS
+            )
+    return ids
+
+
+def _mentions_class(node: ast.AST) -> bool:
+    return any(
+        (isinstance(n, ast.Name) and n.id == CLASS)
+        or (isinstance(n, ast.Attribute) and n.attr == CLASS)
+        or (isinstance(n, ast.Constant) and n.value == CLASS)
+        for n in ast.walk(node)
+    )
 
 
 def violations(source: str, rel: str) -> list[str]:
@@ -60,8 +111,13 @@ def violations(source: str, rel: str) -> list[str]:
     if rel not in CLASS_ALLOWED:
         ann = _annotation_nodes(tree)
         tc = _type_checking_nodes(tree)
+        export = _package_export_nodes(tree) if rel == PACKAGE_INIT else set()
         for node in ast.walk(tree):
             line = getattr(node, "lineno", 0)
+            if id(node) in export:
+                continue
+            if isinstance(node, ast.Call) and _mentions_class(node.func):
+                found.append(f"{rel}:{line}: call naming {CLASS}")
             if isinstance(node, ast.ImportFrom) and any(
                 a.name == CLASS for a in node.names
             ):
@@ -137,3 +193,30 @@ def test_guard_catches_prismind_url_reads():
     assert _bad("def f(s):\n    return getattr(s, 'prismind_url')\n")
     assert _bad("log(prismind_url=1)\n")
     assert _bad("def f(s):\n    return s.prismind_url\n", rel="config.py") == []
+
+
+def test_guard_catches_construction_inside_annotation_or_fake_type_checking():
+    assert _bad(
+        "from typing import TYPE_CHECKING\n"
+        "if TYPE_CHECKING:\n    from magickit.adapters.prismind import PrismindAdapter\n"
+        "x: PrismindAdapter('u') = 1\n"
+    )
+    assert _bad(
+        "if flags.TYPE_CHECKING:\n"
+        "    from magickit.adapters.prismind import PrismindAdapter\n"
+        "    PrismindAdapter('u')\n"
+    )
+
+
+def test_guard_package_init_keeps_only_the_deprecated_export():
+    ok = (
+        "from magickit.adapters.prismind import PrismindAdapter\n"
+        "__all__ = ['PrismindAdapter']\n"
+    )
+    assert _bad(ok, rel=PACKAGE_INIT) == []
+    assert _bad(ok + "PrismindAdapter('u')\n", rel=PACKAGE_INIT)
+    assert _bad(
+        "from magickit.adapters.prismind import PrismindAdapter as P\n", rel=PACKAGE_INIT
+    )
+    # Elsewhere, importing it from the package is still a violation.
+    assert _bad("from magickit.adapters import PrismindAdapter\n")

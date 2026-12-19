@@ -78,7 +78,43 @@ def test_resolve_uds_peer_uid_missing_root_or_self_refused(uid):
         _resolve(prismind_endpoint="uds:/run/p.sock", prismind_peer_uid=uid)
 
 
-@pytest.mark.parametrize("raw", ["uds:", "uds:relative.sock", "http://x", "unix:/a"])
+@pytest.mark.parametrize("uid", [-1, -2, 2**32 - 1, 2**32, True])
+def test_resolve_uds_peer_uid_outside_unsigned_range_refused(uid):
+    """uid_t is unsigned; negative values and (uid_t)-1 are not uids."""
+    with pytest.raises(PrismindConfigError):
+        _resolve(prismind_endpoint="uds:/run/p.sock", prismind_peer_uid=uid)
+
+
+@pytest.mark.parametrize("uid", [2**31 - 1, 2**31, 2**32 - 2])
+def test_resolve_uds_peer_uid_high_unsigned_ok(uid):
+    ep = _resolve(prismind_endpoint="uds:/run/p.sock", prismind_peer_uid=uid)
+    assert ep.peer_uid == uid
+
+
+def test_resolve_uds_own_high_uid_refused():
+    """The own-uid exclusion holds above the signed boundary too."""
+    with pytest.raises(PrismindConfigError):
+        _resolve(
+            prismind_endpoint="uds:/run/p.sock",
+            prismind_peer_uid=2**32 - 2,
+            own_uid=2**32 - 2,
+        )
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "uds:",
+        "uds:relative.sock",
+        "http://x",
+        "unix:/a",
+        "tcp:not-a-url",
+        "tcp:ftp://example.com",
+        "tcp:http://",
+        "tcp:http://host:notaport",
+        "tcp:http://host:70000",
+    ],
+)
 def test_resolve_malformed_refused(raw):
     with pytest.raises(PrismindConfigError):
         _resolve(prismind_endpoint=raw, prismind_peer_uid=999)
@@ -167,6 +203,25 @@ async def test_backend_match_returns_open_stream():
     assert stream is inner.streams[0] and not stream.closed
 
 
+class _CredSock:
+    def __init__(self, raw: bytes) -> None:
+        self.raw = raw
+
+    def getsockopt(self, level, opt, size):
+        assert size == len(self.raw)
+        return self.raw
+
+
+@pytest.mark.parametrize("uid", [999, 2**31 - 1, 2**31, 2**32 - 2])
+def test_read_peer_uid_decodes_uid_unsigned(monkeypatch, uid):
+    """A uid above 2**31 is read as itself, never as a negative number."""
+    import struct
+
+    monkeypatch.setattr(socket, "SO_PEERCRED", 17, raising=False)
+    sock = _CredSock(struct.pack("iII", 4242, uid, 7))
+    assert pt.read_peer_uid(sock) == uid  # type: ignore[arg-type]
+
+
 def test_read_peer_uid_without_so_peercred_fails_closed(monkeypatch):
     monkeypatch.delattr(socket, "SO_PEERCRED", raising=False)
     with pytest.raises(PrismindPeerMismatch):
@@ -176,14 +231,24 @@ def test_read_peer_uid_without_so_peercred_fails_closed(monkeypatch):
 # --- the transport and client factory ---------------------------------------
 
 
-def _client(uid_seen: int, inner: _FakeInner) -> httpx.AsyncClient:
+def _client(monkeypatch, uid_seen: int, inner: _FakeInner) -> httpx.AsyncClient:
     ep = PrismindEndpoint(kind="uds", target="/run/p.sock", peer_uid=999)
-    backend = PeerCheckedBackend(999, inner=inner, uid_reader=lambda s: uid_seen)
-    return uds_client_factory(ep, backend=backend)()
+    monkeypatch.setattr(pt, "read_peer_uid", lambda s: uid_seen)
+    return uds_client_factory(ep, inner=inner)()
 
 
-def test_factory_client_does_not_follow_redirects_or_read_env():
-    client = _client(999, _FakeInner())
+async def test_transport_always_wraps_inner_in_peer_check(monkeypatch):
+    """An unchecked inner backend cannot replace the check (gate obj 3)."""
+    inner = _FakeInner()
+    async with _client(monkeypatch, 1234, inner) as client:
+        with pytest.raises(PrismindPeerMismatch):
+            await client.get("http://prismind/sse")
+    assert len(inner.streams) == 1 and inner.streams[0].closed
+    assert inner.streams[0].written == b""
+
+
+def test_factory_client_does_not_follow_redirects_or_read_env(monkeypatch):
+    client = _client(monkeypatch, 999, _FakeInner())
     assert client.follow_redirects is False
     assert client._trust_env is False  # noqa: SLF001 - pinning the flag
 
@@ -193,15 +258,15 @@ def test_factory_refuses_tcp_endpoint():
         uds_client_factory(PrismindEndpoint(kind="tcp", target="http://x"))
 
 
-async def test_transport_mismatch_sends_nothing():
+async def test_transport_mismatch_sends_nothing(monkeypatch):
     inner = _FakeInner()
-    async with _client(1234, inner) as client:
+    async with _client(monkeypatch, 1234, inner) as client:
         with pytest.raises(PrismindPeerMismatch):
             await client.get("http://prismind/sse")
     assert all(s.written == b"" for s in inner.streams)
 
 
-async def test_transport_checks_every_new_socket():
+async def test_transport_checks_every_new_socket(monkeypatch):
     """A GET held open and a POST alongside it open two sockets; both checked."""
     inner = _FakeInner()
     checked: list[object] = []
@@ -210,9 +275,9 @@ async def test_transport_checks_every_new_socket():
         checked.append(sock)
         return 999
 
+    monkeypatch.setattr(pt, "read_peer_uid", reader)
     ep = PrismindEndpoint(kind="uds", target="/run/p.sock", peer_uid=999)
-    backend = PeerCheckedBackend(999, inner=inner, uid_reader=reader)
-    async with uds_client_factory(ep, backend=backend)() as client:
+    async with uds_client_factory(ep, inner=inner)() as client:
         async with client.stream("GET", "http://prismind/sse") as held:
             assert held.status_code == 200
             resp = await client.post("http://prismind/messages/", content=b"{}")

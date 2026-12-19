@@ -395,7 +395,10 @@ class PrismindAdapter(MCPBaseAdapter):
 
     @property
     def auth(self) -> "PrismindCallAuth | None":
-        """The immutable auth bound by the factory (None: no principal)."""
+        """The immutable auth bound by the factory (None: no principal).
+
+        Bound only: the session this adapter opens does not send it yet.
+        """
         return self._auth
 
     @asynccontextmanager

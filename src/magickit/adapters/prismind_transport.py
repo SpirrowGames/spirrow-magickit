@@ -28,6 +28,7 @@ import typing
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 import httpcore
 import httpx
@@ -40,6 +41,11 @@ logger = get_logger(__name__)
 #: where the bytes go; the host only has to be the same on the GET and on the
 #: endpoint the server announces, which the SDK already enforces.
 UDS_BASE_URL = "http://prismind"
+
+#: The largest uid a peer can have. Linux ``uid_t`` is an unsigned 32-bit
+#: integer and ``(uid_t)-1`` (4294967295) is the "no uid" sentinel, so a
+#: configured peer uid must lie in ``1..UID_MAX`` (0 is refused separately).
+UID_MAX = 2**32 - 2
 
 
 class PrismindConfigError(ValueError):
@@ -111,6 +117,7 @@ def resolve_prismind_endpoint(
         )
 
     if kind == "tcp":
+        _check_tcp_target(target)
         if prismind_url_explicit and prismind_url != target:
             raise PrismindConfigError(
                 "prismind_endpoint and prismind_url are both set and differ; "
@@ -130,6 +137,15 @@ def resolve_prismind_endpoint(
     if own_uid is None:
         getuid = getattr(os, "getuid", None)
         own_uid = getuid() if getuid is not None else None
+    if (
+        isinstance(prismind_peer_uid, bool)
+        or not isinstance(prismind_peer_uid, int)
+        or not 0 <= prismind_peer_uid <= UID_MAX
+    ):
+        raise PrismindConfigError(
+            f"prismind_peer_uid must be an integer uid in 1..{UID_MAX}, "
+            f"got {prismind_peer_uid!r}"
+        )
     if prismind_peer_uid == 0:
         raise PrismindConfigError("prismind_peer_uid must not be 0")
     if own_uid is not None and prismind_peer_uid == own_uid:
@@ -139,9 +155,33 @@ def resolve_prismind_endpoint(
     return PrismindEndpoint(kind="uds", target=target, peer_uid=prismind_peer_uid)
 
 
+def _check_tcp_target(target: str) -> None:
+    """An explicit ``tcp:`` target must be an absolute http(s) URL.
+
+    It needs a host and, if a port is given, a valid one. Pinned by
+    tests/unit/test_prismind_transport.py::test_resolve_malformed_refused.
+    """
+    try:
+        parts = urlsplit(target)
+        parts.port  # noqa: B018 - raises ValueError on an invalid port
+    except ValueError as exc:
+        raise PrismindConfigError(f"tcp target is not a valid URL: {target!r}") from exc
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise PrismindConfigError(
+            f"tcp target must be an absolute http(s) URL with a host, got {target!r}"
+        )
+
+
+#: Linux ``struct ucred``: ``pid_t`` is signed, ``uid_t`` and ``gid_t`` are
+#: unsigned 32-bit integers.
+_UCRED = struct.Struct("iII")
+
+
 def read_peer_uid(sock: socket.socket) -> int:
     """Return the uid of the process at the other end of a Unix socket.
 
+    The uid is decoded unsigned, as ``uid_t`` is (pinned by
+    tests/unit/test_prismind_transport.py::test_read_peer_uid_decodes_uid_unsigned).
     Fails closed: a platform without ``SO_PEERCRED`` raises
     ``PrismindPeerMismatch`` instead of skipping the check.
     Pinned by tests/unit/test_prismind_transport.py::test_read_peer_uid_without_so_peercred_fails_closed.
@@ -149,9 +189,16 @@ def read_peer_uid(sock: socket.socket) -> int:
     opt = getattr(socket, "SO_PEERCRED", None)
     if opt is None:
         raise PrismindPeerMismatch("SO_PEERCRED is not available on this platform")
-    creds = sock.getsockopt(socket.SOL_SOCKET, opt, struct.calcsize("3i"))
-    _pid, uid, _gid = struct.unpack("3i", creds)
+    creds = sock.getsockopt(socket.SOL_SOCKET, opt, _UCRED.size)
+    _pid, uid, _gid = _UCRED.unpack(creds)
     return uid
+
+
+def _default_inner_backend() -> httpcore.AsyncNetworkBackend:
+    """The backend that opens the raw sockets ``PeerCheckedBackend`` checks."""
+    from httpcore._backends.auto import AutoBackend
+
+    return AutoBackend()
 
 
 class PeerCheckedBackend(httpcore.AsyncNetworkBackend):
@@ -173,12 +220,12 @@ class PeerCheckedBackend(httpcore.AsyncNetworkBackend):
         expected_uid: int,
         *,
         inner: httpcore.AsyncNetworkBackend | None = None,
-        uid_reader: Callable[[socket.socket], int] = read_peer_uid,
+        uid_reader: Callable[[socket.socket], int] | None = None,
     ) -> None:
-        from httpcore._backends.auto import AutoBackend
-
         self._expected_uid = expected_uid
-        self._inner = inner if inner is not None else AutoBackend()
+        self._inner = inner if inner is not None else _default_inner_backend()
+        # ``uid_reader`` is for this class's own unit tests; None reads the
+        # real SO_PEERCRED through the module-level ``read_peer_uid``.
         self._uid_reader = uid_reader
 
     async def connect_tcp(
@@ -204,7 +251,8 @@ class PeerCheckedBackend(httpcore.AsyncNetworkBackend):
             sock = stream.get_extra_info("socket")
             if sock is None:
                 raise PrismindPeerMismatch("cannot read the peer of the Prismind socket")
-            uid = self._uid_reader(sock)
+            reader = self._uid_reader if self._uid_reader is not None else read_peer_uid
+            uid = reader(sock)
             if uid != self._expected_uid:
                 raise PrismindPeerMismatch(
                     f"Prismind socket peer uid {uid} != expected {self._expected_uid}"
@@ -266,6 +314,11 @@ class PeerCheckedUDSTransport(httpx.AsyncBaseTransport):
 
     Built directly over ``httpcore.AsyncConnectionPool`` so no private httpx
     attribute is replaced (r4 §2.1). No proxy, no TLS, no TCP.
+
+    The pool's backend is always a ``PeerCheckedBackend`` for
+    ``expected_uid``: ``inner`` only replaces the backend that opens the raw
+    sockets, and it is wrapped, never used in place of the check (pinned by
+    tests/unit/test_prismind_transport.py::test_transport_always_wraps_inner_in_peer_check).
     """
 
     def __init__(
@@ -273,11 +326,11 @@ class PeerCheckedUDSTransport(httpx.AsyncBaseTransport):
         path: str,
         expected_uid: int,
         *,
-        backend: httpcore.AsyncNetworkBackend | None = None,
+        inner: httpcore.AsyncNetworkBackend | None = None,
     ) -> None:
         self._pool = httpcore.AsyncConnectionPool(
             uds=path,
-            network_backend=backend or PeerCheckedBackend(expected_uid),
+            network_backend=PeerCheckedBackend(expected_uid, inner=inner),
             retries=0,
         )
 
@@ -319,13 +372,14 @@ class PeerCheckedUDSTransport(httpx.AsyncBaseTransport):
 def uds_client_factory(
     endpoint: PrismindEndpoint,
     *,
-    backend: httpcore.AsyncNetworkBackend | None = None,
+    inner: httpcore.AsyncNetworkBackend | None = None,
 ) -> Callable[..., httpx.AsyncClient]:
     """An ``McpHttpClientFactory`` for ``sse_client`` in UDS mode.
 
     Every client it builds uses the peer-checked transport, does not follow
     redirects, and ignores proxy settings from the environment
-    (r2 Obj-1-5). ``backend`` is a test seam.
+    (r2 Obj-1-5). ``inner`` is passed to the transport, which wraps it in
+    the peer check.
     Pinned by tests/unit/test_prismind_transport.py::test_factory_client_does_not_follow_redirects_or_read_env.
     """
     if not endpoint.is_uds or endpoint.peer_uid is None:
@@ -339,7 +393,7 @@ def uds_client_factory(
         assert endpoint.peer_uid is not None
         return httpx.AsyncClient(
             transport=PeerCheckedUDSTransport(
-                endpoint.target, endpoint.peer_uid, backend=backend
+                endpoint.target, endpoint.peer_uid, inner=inner
             ),
             headers=headers,
             timeout=timeout if timeout is not None else httpx.Timeout(30.0),

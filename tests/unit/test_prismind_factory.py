@@ -84,3 +84,13 @@ def test_gate_adapter_carries_no_principal(monkeypatch):
 
 def test_factory_module_exports():
     assert pf.prismind_adapter is prismind_adapter
+
+
+async def test_health_reports_unresolved_endpoint():
+    """A resolution failure is reported once, not re-raised by the handler."""
+    from magickit.mcp.tools.health import _check_prismind
+
+    s = Settings(prismind_endpoint="uds:/run/p.sock")  # no peer uid
+    out = await _check_prismind(s)
+    assert out["status"] == "error" and out["url"] == "<unresolved>"
+    assert "prismind_peer_uid" in out["error"]

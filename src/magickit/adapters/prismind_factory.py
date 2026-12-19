@@ -20,6 +20,12 @@ The principal:
   Measured by reading the call sites on 2026-12-19 when this module was
   added: every site calls the factory inside a tool function or request
   handler, and none keeps an adapter at module level.
+- Binding is all this module does. Nothing here puts the principal on the
+  wire: the session ``PrismindAdapter._get_session`` opens does not read
+  ``auth``, and tool calls keep their own ``user`` arguments. Asserting the
+  principal downstream (``_meta`` on each ``tools/call``) is the next Q-1
+  increment, in ``PrismindAdapter.call_tool``; until it lands, a ``uds:``
+  endpoint must not be deployed.
 - Callers that have no authenticated principal of their own pass
   ``auth=None`` on purpose: the identity gates (``GateRead`` was cut, r2
   Obj-1-1; pinned by ::test_gate_adapter_carries_no_principal), the web

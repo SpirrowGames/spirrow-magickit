@@ -1,0 +1,187 @@
+"""A factory-built UDS adapter driven through a real MCP SSE session.
+
+T-magickit-asserts-prismind-principal Q-1, PR gate round 1 objection 4: the
+adapter's UDS ``_get_session`` branch is exercised end to end -- the real SDK
+``sse_client`` (endpoint announcement, initialize POST, tool call) and the
+real low-level MCP server over ``SseServerTransport`` -- through the
+peer-checked transport.
+
+What is substituted, and only this: the raw sockets. This suite must also
+run on hosts without ``AF_UNIX``, so the backend that opens the raw socket
+(``prismind_transport._default_inner_backend``) dials a loopback TCP server
+instead of the Unix socket path, and the peer uid is read through a stub of
+``prismind_transport.read_peer_uid``. ``PeerCheckedBackend`` itself, the
+transport, the client factory and the adapter are the shipped ones; the
+real ``SO_PEERCRED`` read is covered by
+tests/unit/test_prismind_transport.py::test_real_socket_peer_check.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import socket
+
+import httpcore
+import mcp.types as types
+import pytest
+import uvicorn
+from mcp.server.lowlevel import Server
+from mcp.server.sse import SseServerTransport
+from starlette.applications import Starlette
+from starlette.responses import Response
+from starlette.routing import Mount, Route
+
+from magickit.adapters import prismind_transport as pt
+from magickit.adapters.prismind_factory import prismind_adapter
+from magickit.adapters.prismind_transport import PrismindPeerMismatch
+from magickit.config import Settings
+
+SOCK_PATH = "/run/prismind/principal.sock"
+PEER_UID = 4242
+
+
+def _app(posts: list[bytes]) -> Starlette:
+    server: Server = Server("fake-prismind")
+
+    @server.list_tools()
+    async def _list_tools() -> list[types.Tool]:
+        return [types.Tool(name="echo", description="", inputSchema={"type": "object"})]
+
+    @server.call_tool()
+    async def _call_tool(name: str, arguments: dict) -> list[types.TextContent]:
+        return [types.TextContent(type="text", text="pong")]
+
+    sse = SseServerTransport("/messages/")
+
+    async def handle_sse(request):
+        async with sse.connect_sse(request.scope, request.receive, request._send) as (r, w):
+            await server.run(r, w, server.create_initialization_options())
+        return Response()
+
+    async def handle_post(scope, receive, send):
+        posts.append(b"post")
+        await sse.handle_post_message(scope, receive, send)
+
+    return Starlette(
+        routes=[
+            Route("/sse", endpoint=handle_sse, methods=["GET"]),
+            Mount("/messages/", app=handle_post),
+        ]
+    )
+
+
+class _LoopbackInner(httpcore.AsyncNetworkBackend):
+    """Opens each "Unix socket" as a loopback TCP connection to the fixture."""
+
+    def __init__(self, port: int) -> None:
+        from httpcore._backends.auto import AutoBackend
+
+        self._real = AutoBackend()
+        self._port = port
+        self.unix_paths: list[str] = []
+        self.tcp_requests = 0
+
+    async def connect_unix_socket(self, path, timeout=None, socket_options=None):
+        self.unix_paths.append(path)
+        return await self._real.connect_tcp("127.0.0.1", self._port, timeout=timeout)
+
+    async def connect_tcp(self, *a, **kw):  # pragma: no cover - must not be reached
+        self.tcp_requests += 1
+        raise AssertionError("the adapter asked for a TCP connection")
+
+    async def sleep(self, seconds):
+        await self._real.sleep(seconds)
+
+
+@pytest.fixture
+async def fixture_server():
+    posts: list[bytes] = []
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    config = uvicorn.Config(
+        _app(posts), log_level="warning", lifespan="off", timeout_graceful_shutdown=1
+    )
+    srv = uvicorn.Server(config)
+    task = asyncio.create_task(srv.serve(sockets=[sock]))
+    for _ in range(500):
+        if srv.started:
+            break
+        await asyncio.sleep(0.01)
+    assert srv.started
+    try:
+        yield port, posts
+    finally:
+        srv.should_exit = True
+        await asyncio.wait_for(task, 10)
+        sock.close()
+
+
+def _uds_adapter(monkeypatch, port: int, uids: list[int]):
+    inner = _LoopbackInner(port)
+    monkeypatch.setattr(pt, "_default_inner_backend", lambda: inner)
+    seen: list[int] = []
+
+    def reader(sock) -> int:
+        uid = uids[min(len(seen), len(uids) - 1)]
+        seen.append(uid)
+        return uid
+
+    monkeypatch.setattr(pt, "read_peer_uid", reader)
+    settings = Settings(
+        prismind_endpoint=f"uds:{SOCK_PATH}", prismind_peer_uid=PEER_UID, prismind_timeout=3
+    )
+    adapter = prismind_adapter(settings, None)
+    assert adapter.endpoint.is_uds
+    return adapter, inner, seen
+
+
+async def test_factory_built_uds_adapter_runs_a_session_over_checked_sockets(
+    monkeypatch, fixture_server
+):
+    port, posts = fixture_server
+    adapter, inner, seen = _uds_adapter(monkeypatch, port, [PEER_UID])
+
+    result = await asyncio.wait_for(adapter.call_tool("echo", {}), 15)
+
+    assert result == "pong"
+    # The SSE GET and at least one POST, each on its own socket, all opened
+    # through the Unix-socket path and all peer-checked; never TCP.
+    assert len(inner.unix_paths) >= 2
+    assert set(inner.unix_paths) == {SOCK_PATH}
+    assert len(seen) == len(inner.unix_paths)
+    assert inner.tcp_requests == 0
+    assert posts  # initialize, initialized and tools/call arrived as POSTs
+
+
+async def test_mismatched_post_peer_sends_no_post(monkeypatch, fixture_server):
+    """The GET's socket passes; the POST's socket has the wrong peer."""
+    port, posts = fixture_server
+    adapter, inner, seen = _uds_adapter(monkeypatch, port, [PEER_UID, 1234])
+
+    with pytest.raises(BaseException) as excinfo:  # noqa: PT011 - SDK wraps it
+        await asyncio.wait_for(adapter.call_tool("echo", {}), 15)
+
+    assert not isinstance(excinfo.value, AssertionError)
+    assert seen[:2] == [PEER_UID, 1234]  # the POST socket was checked and refused
+    assert posts == []  # not one POST reached the server
+    assert inner.tcp_requests == 0
+
+
+async def test_mismatch_is_raised_as_peer_mismatch_on_the_get(monkeypatch, fixture_server):
+    port, posts = fixture_server
+    adapter, inner, _seen = _uds_adapter(monkeypatch, port, [1234])
+
+    with pytest.raises(BaseException) as excinfo:  # noqa: PT011 - SDK wraps it
+        await asyncio.wait_for(adapter.call_tool("echo", {}), 15)
+
+    def chain(exc: BaseException):
+        yield exc
+        for sub in getattr(exc, "exceptions", ()):
+            yield from chain(sub)
+        if exc.__cause__ is not None:
+            yield from chain(exc.__cause__)
+
+    assert any(isinstance(e, PrismindPeerMismatch) for e in chain(excinfo.value))
+    assert posts == []
+    assert inner.tcp_requests == 0
