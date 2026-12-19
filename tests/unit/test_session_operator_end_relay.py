@@ -19,7 +19,8 @@ import httpx
 import pytest
 from structlog.testing import capture_logs
 
-from magickit.adapters.chatroom import ChatroomAdapter
+from magickit.adapters.chatroom import ChatroomAdapter, is_session_uuid
+from magickit.core import session_operator_end as relay_mod
 from magickit.core.session_operator_end import PRINCIPAL_KEYS, relay_operator_end
 
 UUID = "11111111-2222-3333-4444-555555555555"
@@ -29,6 +30,10 @@ EVIDENCE = {"row": {"host": "h1", "pid": 42}, "probe": {"alive": False, "at": 1.
 RULING = {"project": "spirrow-conclair", "thread": "T-x", "msg_id": "msg-170"}
 OS_USER = "sgadmin"
 MARKER = "SECRET-MARKER-7f3a"
+
+#: Names no instance may register in stage 1. Shared with
+#: tests/unit/test_session_operator_end_relay_auth_integration.py.
+FORBIDDEN_TOOL_NAMES = frozenset({"session_operator_end", "relay_operator_end", "operator_end"})
 
 
 class _Recorder:
@@ -57,13 +62,19 @@ class _Recorder:
 
 
 async def _call(rec: _Recorder, *, principal: str | None = HUMAN, socket: bool = True,
-                evidence: Any = EVIDENCE, ruling: Any = RULING) -> dict[str, Any]:
-    return await relay_operator_end(
-        UUID, evidence, ruling, OS_USER,
-        adapter=rec.adapter(socket=socket),
-        relay_principal=RELAY,
-        principal_source=lambda: principal,
-    )
+                evidence: Any = EVIDENCE, ruling: Any = RULING,
+                uuid: Any = UUID) -> dict[str, Any]:
+    """Call the relay with the module's own principal/settings reads patched.
+
+    The function has no parameter for either; patching the module-level
+    indirections is the only way a test supplies them.
+    """
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(relay_mod, "_current_principal", lambda: principal)
+        mp.setattr(relay_mod, "_configured_relay_principal", lambda: RELAY)
+        return await relay_operator_end(
+            uuid, evidence, ruling, OS_USER, adapter=rec.adapter(socket=socket),
+        )
 
 
 def _canon(v: Any) -> str:
@@ -128,16 +139,54 @@ async def test_string_ruling_not_inspected() -> None:
     assert json.loads(rec.uds[0].content)["ruling"] == "authenticated_principal"
 
 
-async def test_extra_keyword_is_type_error() -> None:
-    """The fixed signature has no principal parameter (v3.1 Obj-3-1 cut)."""
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"authenticated_principal": "google:forged@example.com"},
+        {"principal_source": lambda: "google:forged@example.com"},
+        {"relay_principal": ""},
+    ],
+    ids=["authenticated_principal", "principal_source", "relay_principal"],
+)
+async def test_removed_dependency_keywords_are_type_error(extra: dict[str, Any]) -> None:
+    """No keyword selects the principal or the relay credential (PR #206 gate r1)."""
     rec = _Recorder()
-    with pytest.raises(TypeError):
-        await relay_operator_end(  # type: ignore[call-arg]
-            UUID, EVIDENCE, RULING, OS_USER,
-            adapter=rec.adapter(), relay_principal=RELAY,
-            principal_source=lambda: HUMAN,
-            authenticated_principal="google:forged@example.com",
-        )
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(relay_mod, "_current_principal", lambda: HUMAN)
+        with pytest.raises(TypeError):
+            await relay_operator_end(  # type: ignore[call-arg]
+                UUID, EVIDENCE, RULING, OS_USER, adapter=rec.adapter(), **extra,
+            )
+    assert rec.uds == [] and rec.tcp == []
+
+
+_BAD_IDS = [".", "..", "", "../operator_end", f"{UUID}/..", f"{UUID}x",
+            UUID.replace("-", ""), f"{{{UUID}}}", f"urn:uuid:{UUID}", 123, None]
+
+
+@pytest.mark.parametrize("bad", _BAD_IDS, ids=repr)
+async def test_non_uuid_session_id_sends_nothing(bad: Any) -> None:
+    rec = _Recorder()
+    out = await _call(rec, uuid=bad)
+    assert out["outcome"] == "not_sent"
+    assert out["error_type"] == "InvalidArgument"
+    assert rec.uds == [] and rec.tcp == []
+
+
+async def test_uppercase_uuid_is_accepted_and_sent_unchanged() -> None:
+    rec = _Recorder()
+    out = await _call(rec, uuid=UUID.upper())
+    assert out["outcome"] == "upstream_response"
+    assert rec.uds[0].url.path == f"/v1/agent_sessions/{UUID.upper()}/operator_end"
+
+
+@pytest.mark.parametrize("bad", [".", "..", "../x"])
+async def test_adapter_refuses_non_uuid(bad: str) -> None:
+    """The adapter checks too, so a direct caller cannot reach another path."""
+    rec = _Recorder()
+    assert not is_session_uuid(bad)
+    with pytest.raises(ValueError):
+        await rec.adapter().operator_end(bad, b"{}")
     assert rec.uds == [] and rec.tcp == []
 
 
@@ -221,12 +270,20 @@ async def test_transport_failure_is_result_unknown() -> None:
 
 
 class _Conclair:
-    """A per-row idempotent operator_end, as Conclair answers it."""
+    """A per-row idempotent operator_end, as Conclair answers it.
+
+    Three ways a call can end in ``result_unknown``: the request never
+    arrives (``drop_next_request``), it arrives and fails before the row
+    transition commits (``fail_next_before_commit``), or it commits and the
+    response is lost (``drop_next_response``).
+    """
 
     def __init__(self) -> None:
         self.ended = False
         self.audit_id: str | None = None
+        self.received = 0
         self.drop_next_request = False
+        self.fail_next_before_commit = False
         self.drop_next_response = False
 
     def end_by_other(self) -> None:
@@ -236,6 +293,10 @@ class _Conclair:
         if self.drop_next_request:
             self.drop_next_request = False
             raise httpx.ConnectError("refused", request=req)
+        self.received += 1
+        if self.fail_next_before_commit:
+            self.fail_next_before_commit = False
+            raise httpx.ReadError("connection reset before commit", request=req)
         if self.ended:
             resp = httpx.Response(200, json={"result": "already_ended", "audit_id": self.audit_id})
         else:
@@ -248,7 +309,7 @@ class _Conclair:
 
 
 async def test_second_call_after_unreached_first_ends_the_row() -> None:
-    """Calling again is a re-execution: the first call never reached Conclair."""
+    """Calling again is a re-execution: here the first call never reached Conclair."""
     conclair = _Conclair()
     conclair.drop_next_request = True
     rec = _Recorder(conclair)
@@ -258,8 +319,22 @@ async def test_second_call_after_unreached_first_ends_the_row() -> None:
     assert second["body"] == {"result": "ended", "audit_id": "a-1"}
 
 
+async def test_ended_after_received_uncommitted_first_call() -> None:
+    """The first call reached Conclair yet ``ended`` still comes back second.
+
+    So ``ended`` says only that the second call performed the transition.
+    """
+    conclair = _Conclair()
+    conclair.fail_next_before_commit = True
+    rec = _Recorder(conclair)
+    assert (await _call(rec))["outcome"] == "result_unknown"
+    second = await _call(rec)
+    assert second["body"] == {"result": "ended", "audit_id": "a-1"}
+    assert conclair.received == 2  # the first call did reach Conclair
+
+
 async def test_already_ended_does_not_prove_first_call_ran() -> None:
-    """Response lost, then another operator ended the row: still already_ended."""
+    """Request lost before Conclair, then another operator ended the row."""
     conclair = _Conclair()
     conclair.drop_next_request = True
     rec = _Recorder(conclair)
@@ -270,6 +345,7 @@ async def test_already_ended_does_not_prove_first_call_ran() -> None:
 
 
 async def test_lost_response_then_second_call_returns_same_audit_id() -> None:
+    """The first call committed and only its response was lost."""
     conclair = _Conclair()
     conclair.drop_next_response = True
     rec = _Recorder(conclair)
@@ -296,9 +372,6 @@ async def test_log_carries_uuid_outcome_status_only(principal: str | None) -> No
 
 # --- not registered anywhere -----------------------------------------------------
 
-_FORBIDDEN_NAMES = {"session_operator_end", "relay_operator_end", "operator_end"}
-
-
 async def test_no_instance_registers_the_function(monkeypatch: pytest.MonkeyPatch) -> None:
     from fastmcp import Client
 
@@ -313,7 +386,7 @@ async def test_no_instance_registers_the_function(monkeypatch: pytest.MonkeyPatc
         async with Client(mcp) as c:
             names = {t.name for t in await c.list_tools()}
         assert "chatroom_post_message" in names  # the server did build
-        assert not names & _FORBIDDEN_NAMES
+        assert not names & FORBIDDEN_TOOL_NAMES
     finally:
         sys.modules.pop("magickit.mcp_server", None)
         config.get_settings.cache_clear()

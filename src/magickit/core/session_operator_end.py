@@ -12,8 +12,9 @@ is stage 2, gated on the four conditions of msg-3268.
 
 Contract:
 
-- The principal comes only from ``current_principal()``. There is no
-  principal parameter, so ``authenticated_principal=`` (or any other unknown
+- The principal comes only from ``current_principal()``, read inside the
+  function; no parameter selects it or the relay credential it is compared
+  with. There is no principal parameter, so ``authenticated_principal=`` (or any other unknown
   keyword) is a ``TypeError`` raised before the body runs. The top-level keys
   ``authenticated_principal`` / ``principal`` / ``principal_id`` of
   ``evidence`` and of a dict ``ruling`` are refused as
@@ -22,7 +23,10 @@ Contract:
   ``authenticated_principal`` is set directly from ``current_principal()``),
   but accepting them would tell a caller that a principal can be chosen.
   Nested values are not inspected and are sent unchanged.
-- Order: principal checks, then the socket check, then one UDS send. Nothing
+- ``cc_session_uuid`` must be a hyphenated hex UUID (``8-4-4-4-12``, either
+  case), so no value can carry a path segment such as ``.`` or ``..``
+  (``InvalidArgument``, nothing sent).
+- Order: argument checks, principal checks, then the socket check, then one UDS send. Nothing
   is ever sent over TCP.
 - Every return value has an ``outcome`` of ``not_sent`` (refused here,
   nothing sent), ``result_unknown`` (the send failed in transport; whether
@@ -34,10 +38,12 @@ Contract:
 
 ``result_unknown`` and calling again: Conclair is idempotent per row, but a
 second call is NOT a reconciliation of the first. It is a re-execution that
-ends the row if it is still open. ``already_ended`` on the second call does
-not prove the first call ran (another operator may have ended the row in
-between), and ``ended`` means the first call never reached Conclair. Before
-calling again the caller must confirm the ruling is still in force.
+ends the row if it is still open. Its answer is about the second call only:
+``ended`` means the second call performed the transition (the first may
+still have reached Conclair and failed before committing), and
+``already_ended`` means the row was already ended, by the first call or by
+another operator. Neither says whether the first call reached Conclair.
+Before calling again the caller must confirm the ruling is still in force.
 
 Not covered: this ends a Conclair session row only. It does not release or
 recover a Magickit identity claim (ADR-2026-12-08-27 is a separate concern).
@@ -53,12 +59,15 @@ returned directly.
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
 from typing import Any
 
 import httpx
 
-from magickit.adapters.chatroom import ChatroomAdapter, PrincipalSurfaceUnavailable
+from magickit.adapters.chatroom import (
+    ChatroomAdapter,
+    PrincipalSurfaceUnavailable,
+    is_session_uuid,
+)
 from magickit.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -73,6 +82,13 @@ def _current_principal() -> str | None:
     from magickit.mcp.tools.chatroom_relay import current_principal
 
     return current_principal()
+
+
+def _configured_relay_principal() -> str:
+    """The configured ``chatroom_relay_principal`` (indirection for tests)."""
+    from magickit.config import get_settings
+
+    return get_settings().chatroom_relay_principal
 
 
 def _not_sent(error_type: str, error: str) -> dict[str, Any]:
@@ -103,27 +119,27 @@ async def relay_operator_end(
     claimed_os_user: str,
     *,
     adapter: ChatroomAdapter,
-    relay_principal: str,
-    principal_source: Callable[[], str | None] = _current_principal,
 ) -> dict[str, Any]:
     """Relay one operator_end to Conclair's principal surface.
 
-    The keyword-only parameters are dependencies, not request data:
-    ``adapter`` (the Conclair adapter carrying the socket), ``relay_principal``
-    (the configured ``chatroom_relay_principal``, refused here because the M-4
-    middleware does not run for an internal call) and ``principal_source``
-    (where the principal is read from; ``current_principal()`` in production).
-    None of them carries a principal value supplied by the caller.
+    ``adapter`` (the Conclair adapter carrying the socket) is the only
+    keyword-only dependency. The principal is read from ``current_principal()``
+    and the relay credential from settings, both inside this function; the
+    relay credential is refused here because the M-4 middleware does not run
+    for an internal call. Passing ``principal_source=`` or
+    ``relay_principal=`` is a ``TypeError``
+    (tests/unit/test_session_operator_end_relay.py::test_removed_dependency_keywords_are_type_error).
 
     See the module docstring for the contract. Pinned by
     tests/unit/test_session_operator_end_relay.py.
     """
     refusal = _principal_field_refusal(evidence, ruling)
-    if refusal is None and (not isinstance(cc_session_uuid, str) or not cc_session_uuid):
-        refusal = _not_sent("InvalidArgument", "cc_session_uuid must be a non-empty string")
-    principal = principal_source() if refusal is None else None
+    if refusal is None and not is_session_uuid(cc_session_uuid):
+        refusal = _not_sent("InvalidArgument", "cc_session_uuid must be a hyphenated hex UUID")
+    principal = _current_principal() if refusal is None else None
     if refusal is None and principal is None:
         refusal = _not_sent("PrincipalMissing", "no verified principal on this request")
+    relay_principal = _configured_relay_principal() if refusal is None else ""
     if refusal is None and relay_principal and principal == relay_principal:
         refusal = _not_sent(
             "RelayPrincipalForbidden", "the relay credential may not end sessions"
