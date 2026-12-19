@@ -1,0 +1,314 @@
+"""P1 inventory for the service-user move (read-only; run by a human as root).
+
+Design: spirrow-magickit/T-magickit-runs-as-dedicated-service-user --
+r1 §3 (msg-3144: collected by hand, not by a new probe), r2 §A/§C/§D
+(msg-3146), r3 §D' (msg-3280), r4 §D'' (msg-3282), r5 §D''' (msg-3284),
+r4 §J / msg-3265 item 1 (name-service lines).
+
+    sudo /usr/bin/python3 -I -S inventory.py --config inventory.json > p1.json
+
+Output allow-list (r2 §D). Only these ever reach stdout or stderr:
+
+* per process: pid, the four uid and four gid values, supplementary groups,
+  the systemd unit (from the cgroup path), the realpath of the executable;
+* per path: owner, group, mode;
+* sudoers: per user spec, the user and the command *paths* (no arguments,
+  never the raw line);
+* name service: only the ``passwd:``, ``group:`` and ``initgroups:`` lines;
+* group judgement: members of each principal group and the accounts whose
+  primary gid is that group;
+* access verdicts: ``allowed`` / ``denied`` / ``unknown`` with a reason code.
+
+Never output: environment values, command lines, raw sudoers lines, file
+contents. Pinned by
+``tests/unit/test_service_user_inventory.py::test_dummy_secret_never_reaches_stdout_or_stderr``.
+
+Access judgement (r4 §D'', r5 §D'''): judged automatically only for a plain
+process -- the four uid values equal, the four gid values equal, CapEff 0,
+the same user/pid/mnt namespaces as this inspector, LSM label unconfined,
+and the same starttime before and after. The check runs in a forked child
+that takes exactly the target's gid, groups and uid (an empty Groups line
+clears the groups), records its own /proc/self/status, then opens the path
+and reads one byte that is discarded. Everything else is ``unknown`` and is
+not re-judged by hand (r5 §D'''). Any unknown on a trust-boundary pair makes
+the exit status 3: the move does not proceed to step 2.
+"""
+
+from __future__ import annotations
+
+import argparse
+import grp
+import json
+import os
+import pwd
+import stat
+import sys
+from pathlib import Path
+
+PROC = Path("/proc")
+
+
+def _status(proc: Path, pid: int | str) -> dict[str, list[str]]:
+    out: dict[str, list[str]] = {}
+    for line in (proc / str(pid) / "status").read_text().splitlines():
+        key, _, value = line.partition(":")
+        if key in ("Uid", "Gid", "Groups", "CapEff"):
+            out[key] = value.split()
+    return out
+
+
+def _starttime(proc: Path, pid: int | str) -> str:
+    return (proc / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()[19]
+
+
+def _unit(proc: Path, pid: int | str) -> str | None:
+    try:
+        for line in (proc / str(pid) / "cgroup").read_text().splitlines():
+            path = line.split(":", 2)[-1]
+            for part in reversed(path.split("/")):
+                if part.endswith((".service", ".scope")):
+                    return part
+    except OSError:
+        return None
+    return None
+
+
+def processes(proc: Path, uids: set[int] | None) -> list[dict]:
+    rows = []
+    for entry in sorted(proc.iterdir(), key=lambda p: p.name):
+        if not entry.name.isdigit():
+            continue
+        try:
+            st = _status(proc, entry.name)
+            if uids is not None and int(st["Uid"][0]) not in uids:
+                continue
+            try:
+                exe = os.path.realpath(entry / "exe")
+            except OSError:
+                exe = None
+            rows.append({
+                "pid": int(entry.name),
+                "uid": [int(x) for x in st["Uid"]],
+                "gid": [int(x) for x in st["Gid"]],
+                "groups": [int(x) for x in st.get("Groups", [])],
+                "unit": _unit(proc, entry.name),
+                "exe": exe,
+            })
+        except (OSError, KeyError, ValueError):
+            continue
+    return rows
+
+
+def path_facts(paths: list[str]) -> list[dict]:
+    rows = []
+    for p in paths:
+        try:
+            st = os.lstat(p)
+        except OSError as exc:
+            rows.append({"path": p, "error": type(exc).__name__})
+            continue
+        rows.append({
+            "path": p,
+            "owner": st.st_uid,
+            "group": st.st_gid,
+            "mode": oct(stat.S_IMODE(st.st_mode)),
+            "type": "symlink" if stat.S_ISLNK(st.st_mode) else "dir" if stat.S_ISDIR(st.st_mode) else "file",
+        })
+    return rows
+
+
+def sudoers_summary(files: list[Path]) -> list[dict]:
+    """User and command paths per user spec. Never the raw line or arguments."""
+    rows = []
+    for f in files:
+        try:
+            lines = f.read_text().splitlines()
+        except OSError as exc:
+            rows.append({"file": str(f), "error": type(exc).__name__})
+            continue
+        for raw in lines:
+            line = raw.split("#", 1)[0].strip()
+            if not line or line.startswith(("Defaults", "Cmnd_Alias", "User_Alias",
+                                             "Host_Alias", "Runas_Alias", "@", "#")):
+                continue
+            if "=" not in line:
+                continue
+            who = line.split()[0]
+            commands = line.split("=", 1)[1]
+            if ")" in commands:
+                commands = commands.split(")", 1)[1]
+            paths = []
+            for cmd in commands.split(","):
+                words = [w for w in cmd.split() if not w.endswith(":")]
+                if words:
+                    paths.append(words[0])
+            rows.append({"file": str(f), "user": who, "command_paths": paths})
+    return rows
+
+
+def nsswitch_lines(path: Path) -> dict[str, str | None]:
+    want = {"passwd": None, "group": None, "initgroups": None}
+    try:
+        for raw in path.read_text().splitlines():
+            key, _, value = raw.split("#", 1)[0].partition(":")
+            if key.strip() in want and value:
+                want[key.strip()] = " ".join(value.split())
+    except OSError:
+        pass
+    return want
+
+
+def group_facts(names: list[str]) -> list[dict]:
+    rows = []
+    for name in names:
+        try:
+            g = grp.getgrnam(name)
+        except KeyError:
+            rows.append({"group": name, "exists": False})
+            continue
+        primary = sorted(p.pw_name for p in pwd.getpwall() if p.pw_gid == g.gr_gid)
+        rows.append({"group": name, "exists": True, "gid": g.gr_gid,
+                     "members": sorted(g.gr_mem), "primary_gid_of": primary})
+    return rows
+
+
+# --- access judgement ------------------------------------------------------
+
+
+def _plain(proc: Path, pid: int, me: dict) -> tuple[dict | None, str]:
+    try:
+        st = _status(proc, pid)
+    except OSError:
+        return None, "process-gone"
+    if len(set(st["Uid"])) != 1 or len(set(st["Gid"])) != 1:
+        return None, "uid-or-gid-values-differ"
+    if int(st["Uid"][0]) == 0:
+        return None, "root"
+    if int(st.get("CapEff", ["0"])[0], 16) != 0:
+        return None, "capabilities"
+    for ns in ("user", "pid", "mnt"):
+        try:
+            if os.readlink(proc / str(pid) / "ns" / ns) != me[ns]:
+                return None, f"namespace-{ns}"
+        except OSError:
+            return None, f"namespace-{ns}-unreadable"
+    try:
+        label = (proc / str(pid) / "attr" / "current").read_text().strip("\0\n ")
+    except OSError:
+        label = "unconfined"
+    if label not in ("unconfined", ""):
+        return None, "lsm-confined"
+    return st, ""
+
+
+def judge(proc: Path, pid: int, path: str) -> dict:
+    if os.geteuid() != 0:
+        return {"verdict": "unknown", "reason": "inspector-not-root"}
+    me = {ns: os.readlink(f"/proc/self/ns/{ns}") for ns in ("user", "pid", "mnt")}
+    try:
+        before = _starttime(proc, pid)
+    except OSError:
+        return {"verdict": "unknown", "reason": "process-gone"}
+    st, why = _plain(proc, pid, me)
+    if st is None:
+        return {"verdict": "unknown", "reason": why}
+    uid, gid = int(st["Uid"][0]), int(st["Gid"][0])
+    groups = [int(x) for x in st.get("Groups", [])]
+    r, w = os.pipe()
+    child = os.fork()
+    if child == 0:  # pragma: no cover - needs root
+        code = 2
+        try:
+            os.close(r)
+            os.setgroups(groups)
+            os.setresgid(gid, gid, gid)
+            os.setresuid(uid, uid, uid)
+            mine = _status(Path("/proc"), "self")
+            if mine["Uid"] != st["Uid"] or mine["Gid"] != st["Gid"] or \
+                    sorted(mine.get("Groups", [])) != sorted(st.get("Groups", [])):
+                code = 3
+            else:
+                try:
+                    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+                    try:
+                        os.read(fd, 1)
+                    finally:
+                        os.close(fd)
+                    code = 0
+                except PermissionError:
+                    code = 1
+                except IsADirectoryError:
+                    code = 0
+        except Exception:
+            code = 2
+        os.write(w, bytes([code]))
+        os._exit(0)
+    os.close(w)
+    data = os.read(r, 1)
+    os.close(r)
+    os.waitpid(child, 0)
+    try:
+        after = _starttime(proc, pid)
+    except OSError:
+        return {"verdict": "unknown", "reason": "process-gone"}
+    if before != after:
+        return {"verdict": "unknown", "reason": "pid-reused"}
+    code = data[0] if data else 2
+    return {0: {"verdict": "allowed"}, 1: {"verdict": "denied"},
+            3: {"verdict": "unknown", "reason": "inspector-credentials-differ"}}.get(
+        code, {"verdict": "unknown", "reason": "check-failed"})
+
+
+def run(config: dict, proc: Path = PROC, etc: Path = Path("/etc")) -> tuple[dict, int]:
+    uids = {pwd.getpwnam(u).pw_uid for u in config.get("users", []) if _has_user(u)}
+    report = {
+        "processes": processes(proc, uids or None),
+        "paths": path_facts(config.get("paths", [])),
+        "sudoers": sudoers_summary(
+            [etc / "sudoers", *sorted((etc / "sudoers.d").glob("*"))]
+            if (etc / "sudoers.d").is_dir() else [etc / "sudoers"]
+        ),
+        "nsswitch": nsswitch_lines(etc / "nsswitch.conf"),
+        "groups": group_facts(config.get("groups", ["prismind-principal", "conclair-principal"])),
+        "access": [],
+    }
+    exit_code = 0
+    for pair in config.get("access", []):
+        pids = [pair["pid"]] if "pid" in pair else [
+            p["pid"] for p in report["processes"] if p["unit"] == pair.get("unit")
+        ]
+        for pid in pids:
+            verdict = judge(proc, pid, pair["path"])
+            row = {"pid": pid, "path": pair["path"], **verdict,
+                   "boundary": pair.get("boundary", True)}
+            report["access"].append(row)
+            if row["verdict"] == "unknown" and row["boundary"]:
+                exit_code = 3
+    return report, exit_code
+
+
+def _has_user(name: str) -> bool:
+    try:
+        pwd.getpwnam(name)
+        return True
+    except KeyError:
+        return False
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--config", required=True, type=Path)
+    ap.add_argument("--proc", type=Path, default=PROC, help=argparse.SUPPRESS)
+    ap.add_argument("--etc", type=Path, default=Path("/etc"), help=argparse.SUPPRESS)
+    args = ap.parse_args(argv)
+    try:
+        report, code = run(json.loads(args.config.read_text()), args.proc, args.etc)
+    except Exception as exc:  # the error class only: a message could carry data
+        print(json.dumps({"error": type(exc).__name__}), file=sys.stderr)
+        return 2
+    print(json.dumps(report, indent=2, sort_keys=True))
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

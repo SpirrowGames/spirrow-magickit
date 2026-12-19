@@ -1,0 +1,82 @@
+name: service-user environment
+
+# T-magickit-runs-as-dedicated-service-user r9 §E7 2 (msg-3292): build the
+# manifest's dependency set with the slot installer and check that Magickit
+# imports and starts from it. Heavy, so it runs only when one of the four
+# inputs changes. The light regeneration check (§E7 1) is not here: it is
+# tests/unit/test_service_user_manifest.py::test_committed_manifest_is_what_the_lockfile_generates,
+# which the gate runs on every PR.
+on:
+  pull_request:
+    paths:
+      - uv.lock
+      - ops/service_user/manifest.json
+      - ops/service_user/gen_manifest.py
+      - ops/service_user/target.json
+      - ops/service_user/install_slot.py
+      - .github/workflows/service-user-env.yml
+
+jobs:
+  build-and-start:
+    # ubuntu-24.04 has glibc 2.39, the target's (ops/service_user/target.json).
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Python at the target's exact version
+        id: base
+        run: |
+          ver=$(python3 -I -c "import json;print(json.load(open('ops/service_user/target.json'))['python_full_version'])")
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ steps.base.outputs.version }}
+
+      - name: Fetch the manifest's wheels and check their sha256
+        run: |
+          mkdir -p "$RUNNER_TEMP/wheels"
+          python -I -c "
+          import json,hashlib,sys,urllib.request,pathlib
+          m=json.load(open('ops/service_user/manifest.json'))
+          d=pathlib.Path(sys.argv[1])
+          for w in m['wheels']:
+              data=urllib.request.urlopen(w['url'],timeout=60).read()
+              assert hashlib.sha256(data).hexdigest()==w['sha256'],w['filename']
+              (d/w['filename']).write_bytes(data)
+          print(len(m['wheels']),'wheels')
+          " "$RUNNER_TEMP/wheels"
+
+      - name: Install a slot from HEAD with the installer (-I -S)
+        run: |
+          sha=$(git rev-parse HEAD)
+          git clone -q --bare . "$RUNNER_TEMP/mirror.git"
+          git --git-dir="$RUNNER_TEMP/mirror.git" update-ref refs/heads/main "$sha"
+          mkdir -p "$RUNNER_TEMP/slots"
+          cd "$RUNNER_TEMP"
+          python -I -S "$GITHUB_WORKSPACE/ops/service_user/install_slot.py" install \
+            --sha "$sha" --mirror "$RUNNER_TEMP/mirror.git" --slots "$RUNNER_TEMP/slots" \
+            --wheels "$RUNNER_TEMP/wheels" --base-python "$(python -I -c 'import sys;print(sys.executable)')" \
+            --expect-uid "$(id -u)"
+          echo "SLOT=$RUNNER_TEMP/slots/$sha" >> "$GITHUB_ENV"
+          echo "SHA=$sha" >> "$GITHUB_ENV"
+
+      - name: Import and start from the slot
+        run: |
+          cd "$RUNNER_TEMP"
+          "$SLOT/venv/bin/python" -I -c "import magickit.main, magickit.mcp_server; print('import ok')"
+          "$SLOT/venv/bin/python" -I -m uvicorn magickit.main:app --host 127.0.0.1 --port 18113 &
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18113/health -o health.json; then break; fi
+            sleep 1
+          done
+          cat health.json
+          python -I -c "
+          import json,sys
+          h=json.load(open('health.json'))
+          assert h['revision']==sys.argv[1], h
+          assert h['module_path']=='magickit/__init__.py', h
+          print('started from the slot at', h['revision'])
+          " "$SHA"
