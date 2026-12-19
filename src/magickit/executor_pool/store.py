@@ -59,13 +59,33 @@ thread.
 INV-0: nothing here runs unless ``executor_pool_enabled`` is true. Tables
 are created on first use of a store instance, and with the setting off no
 instance is ever constructed (see :mod:`magickit.executor_pool.api`).
+
+Claim token (T-executor-pool-claim-token, ruling D). A successful claim
+draws a random token, stores only its sha256 hex in ``claim_token_hash``
+(in the same ``UPDATE`` that moves the row to ``claimed``) and hands the
+plaintext back once, to the claimer. Heartbeat and complete must present
+it: inside one ``BEGIN IMMEDIATE`` the row is read, its state, executor,
+instance and a non-NULL hash are checked, the presented token's hash is
+compared with :func:`hmac.compare_digest`, and only then is the row
+written, under ``WHERE ... claim_token_hash = <the hash just read>``. Every
+way of failing is the same ``None`` (HTTP 409); there is no bypass for a
+row without a hash. Leaving ``claimed`` (complete or lost) clears the hash,
+so no terminal row keeps token material. A complete accepted this way sets
+``completion_auth='token'``; a ``done`` written before tokens existed keeps
+it NULL. All it proves is that the caller presented the token issued for
+that claim -- not who the executor is. ``claim_token_hash`` never leaves
+this module: :func:`_request_dict`, the only exit of a turn-request row,
+drops it. Pins: ``tests/unit/test_executor_pool_claim_token.py``.
 """
 
 from __future__ import annotations
 
 import base64
+import hashlib
+import hmac
 import json
 import re
+import secrets
 import sqlite3
 import uuid
 from collections.abc import AsyncIterator, Callable
@@ -117,6 +137,22 @@ def parse_ts(text: str) -> datetime:
 
 def _utcnow() -> datetime:
     return datetime.now(UTC)
+
+
+def new_claim_token() -> str:
+    """A fresh claim token: 256 random bits, URL-safe text."""
+    return secrets.token_urlsafe(32)
+
+
+def hash_claim_token(token: str) -> str:
+    """What is stored for a token: its sha256, hex (64 characters). The
+    token is 256 random bits, so a fast hash is enough."""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+#: Compared against when a row has no usable hash, so a refused call still
+#: runs one comparison. Not the hash of any token anyone holds.
+_NO_HASH = "0" * 64
 
 
 class PoolConflictError(Exception):
@@ -184,10 +220,14 @@ def decode_cursor(cursor: str) -> tuple[str, str]:
 
 class ExecutorPoolStore:
     def __init__(
-        self, db_path: str, clock: Callable[[], datetime] = _utcnow
+        self,
+        db_path: str,
+        clock: Callable[[], datetime] = _utcnow,
+        token_factory: Callable[[], str] = new_claim_token,
     ) -> None:
         self.db_path = db_path
         self._clock = clock
+        self._token_factory = token_factory
         self._tables_ready = False
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
 
@@ -232,14 +272,18 @@ class ExecutorPoolStore:
                 sync_failure TEXT
             )
         """)
-        await conn.execute("""
+        # The added columns' definitions come from ``_ADDED_COLUMNS``, the
+        # same text the migration below adds, so a fresh table and a migrated
+        # one cannot drift apart. Pin: test_fresh_and_migrated_tables_declare_the_same_added_columns.
+        added_columns = "".join(f"{ddl},\n" for _, ddl in _ADDED_COLUMNS)
+        await conn.execute(f"""
             CREATE TABLE IF NOT EXISTS turn_requests (
                 id            TEXT PRIMARY KEY,
                 project       TEXT NOT NULL,
                 thread_id     TEXT NOT NULL,
                 executor      TEXT NOT NULL,
                 tag           TEXT NOT NULL,
-                payload       TEXT NOT NULL DEFAULT '{}',
+                payload       TEXT NOT NULL DEFAULT '{{}}',
                 state         TEXT NOT NULL CHECK (state IN
                     ('queued','claimed','done','rejected','withdrawn','lost')),
                 reject_reason TEXT,
@@ -250,9 +294,7 @@ class ExecutorPoolStore:
                 instance_id   TEXT,
                 identity      TEXT,
                 finished_at   TEXT,
-                acked_at      TEXT CHECK (acked_at IS NULL OR state = 'done'),
-                origin        TEXT NOT NULL DEFAULT 'create'
-                    CHECK (origin IN ('create', 'withdraw')),
+                {added_columns}
                 CHECK (state <> 'claimed' OR (claimed_at IS NOT NULL
                     AND heartbeat_at IS NOT NULL AND instance_id IS NOT NULL
                     AND identity IS NOT NULL)),
@@ -263,11 +305,14 @@ class ExecutorPoolStore:
                     AND identity IS NULL))
             )
         """)
-        # A database created before ``acked_at`` / ``origin`` existed keeps its
-        # old table (``CREATE TABLE IF NOT EXISTS`` does not touch it), so the
-        # two columns are added here. Their CHECKs are column constraints,
-        # the only kind ``ADD COLUMN`` can carry; existing rows have
-        # ``acked_at`` NULL and ``origin`` 'create' and satisfy both. Pin:
+        # A database created before ``acked_at`` / ``origin`` /
+        # ``claim_token_hash`` / ``completion_auth`` existed keeps its old
+        # table (``CREATE TABLE IF NOT EXISTS`` does not touch it), so the
+        # columns are added here. Their CHECKs are column constraints, the
+        # only kind ``ADD COLUMN`` can carry; existing rows get ``acked_at``,
+        # ``claim_token_hash`` and ``completion_auth`` NULL and ``origin``
+        # 'create', and satisfy all four. An old ``claimed`` row therefore has
+        # no hash, and an old ``done`` row no ``completion_auth``. Pin:
         # test_old_database_is_migrated_and_new_checks_hold.
         cur = await conn.execute("PRAGMA table_info(turn_requests)")
         have = {r["name"] for r in await cur.fetchall()}
@@ -496,14 +541,26 @@ class ExecutorPoolStore:
 
     async def claim(
         self, request_id: str, *, executor: str, instance_id: str, identity: str
-    ) -> dict[str, Any] | None:
-        """``queued -> claimed``. No reservation check (module INVARIANT)."""
-        return await self._transition(
+    ) -> tuple[dict[str, Any], str] | None:
+        """``queued -> claimed``. No reservation check (module INVARIANT).
+
+        Answers ``(row, token)``: the plaintext claim token is returned here
+        and nowhere else; the row holds only its hash, which the row dict
+        does not carry. ``None`` (no token issued) when the row did not
+        move. There is no transition back to ``queued``, so a row is
+        claimed at most once and never holds two tokens; a second claim of
+        a ``claimed`` row matches zero rows and leaves the first token
+        valid. Pin: test_second_claim_issues_nothing_and_first_token_stays."""
+        token = self._token_factory()
+        row = await self._transition(
             "UPDATE turn_requests SET state = 'claimed', claimed_at = :now,"
-            " heartbeat_at = :now, instance_id = :inst, identity = :identity"
+            " heartbeat_at = :now, instance_id = :inst, identity = :identity,"
+            " claim_token_hash = :hash"
             " WHERE id = :id AND state = 'queued' AND executor = :me",
-            {"id": request_id, "me": executor, "inst": instance_id, "identity": identity},
+            {"id": request_id, "me": executor, "inst": instance_id,
+             "identity": identity, "hash": hash_claim_token(token)},
         )
+        return None if row is None else (row, token)
 
     async def reject(
         self, request_id: str, *, executor: str, reason: str
@@ -516,14 +573,65 @@ class ExecutorPoolStore:
             {"id": request_id, "me": executor, "reason": reason},
         )
 
-    async def heartbeat(
-        self, request_id: str, *, executor: str, instance_id: str
+    async def _authorised_transition(
+        self,
+        request_id: str,
+        *,
+        executor: str,
+        instance_id: str,
+        claim_token: str,
+        set_sql: str,
+        params: dict[str, Any],
     ) -> dict[str, Any] | None:
-        return await self._transition(
-            "UPDATE turn_requests SET heartbeat_at = :now"
-            " WHERE id = :id AND state = 'claimed' AND executor = :me"
-            " AND instance_id = :inst",
-            {"id": request_id, "me": executor, "inst": instance_id},
+        """Check the claim token, then write -- one ``BEGIN IMMEDIATE``.
+
+        ``None`` on every failure alike: no such row, not ``claimed``, other
+        executor or instance, no stored hash (a row claimed before tokens
+        existed), or a token whose hash differs. The comparison is
+        :func:`hmac.compare_digest`, run even when the row already failed,
+        against :data:`_NO_HASH`. The ``UPDATE`` repeats the state and the
+        hash just read, so it writes the row that was checked or nothing; a
+        ``mark_lost`` needs the write lock this transaction holds, so it
+        runs wholly before (the row is then ``lost`` with no hash, and this
+        call is refused) or wholly after. Pins (in
+        ``tests/unit/test_executor_pool_claim_token.py``):
+        test_missing_or_wrong_token_is_refused_and_row_untouched,
+        test_token_of_another_claim_is_refused,
+        test_row_claimed_before_tokens_is_refused_and_goes_lost,
+        test_outcome_follows_compare_digest."""
+        async with self._tx() as (conn, now):
+            row = await self._find(conn, request_id)
+            eligible = (
+                row is not None
+                and row["state"] == "claimed"
+                and row["executor"] == executor
+                and row["instance_id"] == instance_id
+                and row["claim_token_hash"] is not None
+            )
+            stored = row["claim_token_hash"] if eligible else _NO_HASH
+            matches = hmac.compare_digest(hash_claim_token(claim_token), stored)
+            if not (eligible and matches):
+                return None
+            cur = await conn.execute(
+                f"UPDATE turn_requests SET {set_sql} WHERE id = :id"
+                " AND state = 'claimed' AND claim_token_hash = :stored"
+                " RETURNING *",
+                {**params, "id": request_id, "stored": stored, "now": now},
+            )
+            written = await cur.fetchone()
+            await cur.close()
+        return None if written is None else _request_dict(written)
+
+    async def heartbeat(
+        self, request_id: str, *, executor: str, instance_id: str, claim_token: str
+    ) -> dict[str, Any] | None:
+        return await self._authorised_transition(
+            request_id,
+            executor=executor,
+            instance_id=instance_id,
+            claim_token=claim_token,
+            set_sql="heartbeat_at = :now",
+            params={},
         )
 
     async def complete(
@@ -532,17 +640,19 @@ class ExecutorPoolStore:
         *,
         executor: str,
         instance_id: str,
+        claim_token: str,
         result: dict[str, Any] | None,
     ) -> dict[str, Any] | None:
-        return await self._transition(
-            "UPDATE turn_requests SET state = 'done', result = :result,"
-            " finished_at = :now"
-            " WHERE id = :id AND state = 'claimed' AND executor = :me"
-            " AND instance_id = :inst",
-            {
-                "id": request_id,
-                "me": executor,
-                "inst": instance_id,
+        """``claimed -> done``, with ``completion_auth='token'`` and the hash
+        cleared."""
+        return await self._authorised_transition(
+            request_id,
+            executor=executor,
+            instance_id=instance_id,
+            claim_token=claim_token,
+            set_sql="state = 'done', result = :result, finished_at = :now,"
+            " completion_auth = 'token', claim_token_hash = NULL",
+            params={
                 "result": None if result is None else json.dumps(result, sort_keys=True),
             },
         )
@@ -646,8 +756,8 @@ class ExecutorPoolStore:
         """``claimed -> lost``, by the Conductor only (ADR D5). No lease
         takeover exists; a lost request is parked, not re-queued."""
         return await self._transition(
-            "UPDATE turn_requests SET state = 'lost', finished_at = :now"
-            " WHERE id = :id AND state = 'claimed'",
+            "UPDATE turn_requests SET state = 'lost', finished_at = :now,"
+            " claim_token_hash = NULL WHERE id = :id AND state = 'claimed'",
             {"id": request_id},
         )
 
@@ -736,6 +846,12 @@ _ADDED_COLUMNS = (
     ("origin",
      "origin TEXT NOT NULL DEFAULT 'create'"
      " CHECK (origin IN ('create', 'withdraw'))"),
+    ("claim_token_hash",
+     "claim_token_hash TEXT CHECK (claim_token_hash IS NULL"
+     " OR (state = 'claimed' AND length(claim_token_hash) = 64))"),
+    ("completion_auth",
+     "completion_auth TEXT CHECK (completion_auth IS NULL"
+     " OR (completion_auth = 'token' AND state = 'done'))"),
 )
 
 
@@ -789,7 +905,11 @@ def _report_dict(row: aiosqlite.Row) -> dict[str, Any]:
 
 
 def _request_dict(row: aiosqlite.Row) -> dict[str, Any]:
+    """The one way a turn-request row leaves this module. It drops
+    ``claim_token_hash``. Pin:
+    test_no_response_carries_the_token_or_its_hash."""
     d = dict(row)
+    d.pop("claim_token_hash", None)
     d["payload"] = json.loads(d["payload"])
     d["result"] = None if d["result"] is None else json.loads(d["result"])
     if d["state"] == "done":

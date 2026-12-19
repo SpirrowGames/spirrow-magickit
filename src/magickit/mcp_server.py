@@ -12,6 +12,7 @@ from fastmcp import FastMCP
 
 from magickit.config import get_settings
 from magickit.identity_claim import tools as identity_claim_tools
+from magickit.mcp import principal_allowlist
 
 # Import tool modules (will be registered via decorators)
 from magickit.mcp.tools import (
@@ -135,7 +136,9 @@ def create_mcp_server() -> FastMCP:
     settings = get_settings()
     # Q-1 (r2 Obj-1-6): inconsistent Prismind endpoint settings stop startup
     # here rather than at the first Prismind call.
-    settings.prismind_endpoint_resolved()
+    from magickit.adapters.prismind_factory import check_startup_settings
+
+    check_startup_settings(settings)
 
     # Configure logging
     configure_logging(
@@ -152,6 +155,15 @@ into optimized workflows. Use these tools when you need multi-service operations
 rather than calling individual services separately.""",
         auth=_build_auth_provider(),
     )
+
+    # T-oauth-principal-allowlist: on the OAuth instance the eight
+    # on_request MCP methods (see magickit.mcp.principal_allowlist) are
+    # checked against the principal allowlist file. Added first, so it is
+    # the outermost middleware and wraps every tool registered below,
+    # github dispatch and the M-4 relay confinement included. The tailnet
+    # instance is unchanged: its trust boundary is the tailnet.
+    if not auth_disabled():
+        principal_allowlist.install(mcp, settings)
 
     # Q-1 (r1 §3-6): ``prismind/*`` in an inbound ``_meta`` is refused.
     mcp.add_middleware(PrismindReservedMetaMiddleware())

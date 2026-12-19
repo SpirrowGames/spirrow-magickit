@@ -142,7 +142,7 @@ class FakePrismind:
 @pytest.fixture
 def fake(monkeypatch) -> FakePrismind:
     f = FakePrismind()
-    monkeypatch.setattr(PrismindAdapter, "_uds_streams", lambda self: f.streams())
+    monkeypatch.setattr(PrismindAdapter, "_uds_streams", lambda self, hook: f.streams())
     monkeypatch.setattr(MCPBaseAdapter, "_get_session", lambda self: f.session(self))
     return f
 
@@ -312,7 +312,7 @@ async def test_each_session_carries_its_own_principal(fake, monkeypatch):
         async with original() as rw:
             yield rw
 
-    monkeypatch.setattr(PrismindAdapter, "_uds_streams", lambda self: streams())
+    monkeypatch.setattr(PrismindAdapter, "_uds_streams", lambda self, hook: streams())
     for user in ("alice", "bob", "alice"):
         await _uds(_auth(user)).call_tool("echo", {"user": user})
     users = [
@@ -415,16 +415,20 @@ async def test_log_never_carries_arguments(fake, log):
 
 
 async def test_peer_mismatch_logged_and_raised(monkeypatch, log):
+    """The backend reports the refused socket through #204's hook; the
+    session raises a fresh ``PrismindPeerMismatch`` and the call logs it."""
+
     @asynccontextmanager
-    async def mismatched():
+    async def mismatched(hook):
         try:
             raise PrismindPeerMismatch("peer uid 1000 is not 999")
         except PrismindPeerMismatch as e:
+            hook(e)
             raise ExceptionGroup("sse", [e]) from None
         yield  # pragma: no cover
 
-    monkeypatch.setattr(PrismindAdapter, "_uds_streams", lambda self: mismatched())
-    with pytest.raises(ExceptionGroup):
+    monkeypatch.setattr(PrismindAdapter, "_uds_streams", lambda self, hook: mismatched(hook))
+    with pytest.raises(PrismindPeerMismatch):
         await _uds(_auth("alice")).call_tool("echo", {})
     # The socket failed before a session existed, so nothing was "sent".
     assert [line["outcome"] for line in log] == ["attempted", "peer_mismatch"]

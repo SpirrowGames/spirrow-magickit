@@ -13,6 +13,16 @@ from magickit.utils.logging import get_logger
 logger = get_logger(__name__)
 
 
+def normalize_sse_url(url: str) -> str:
+    """``url`` without trailing slashes, ending in ``/sse``.
+
+    The one normalisation rule for an adapter's ``sse_url``; the Prismind
+    adapter checks its endpoint against it too.
+    """
+    url = url.rstrip("/")
+    return url if url.endswith("/sse") else f"{url}/sse"
+
+
 class MCPBaseAdapter(ABC):
     """Abstract base class for MCP service adapters.
 
@@ -27,9 +37,7 @@ class MCPBaseAdapter(ABC):
             sse_url: SSE endpoint URL of the MCP server.
             timeout: Request timeout in seconds.
         """
-        self.sse_url = sse_url.rstrip("/")
-        if not self.sse_url.endswith("/sse"):
-            self.sse_url = f"{self.sse_url}/sse"
+        self.sse_url = normalize_sse_url(sse_url)
         self.timeout = timeout
 
     @asynccontextmanager

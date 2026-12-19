@@ -4,16 +4,17 @@ import json
 import re
 import time
 import uuid
-from collections.abc import AsyncGenerator, Iterable, Mapping
+from collections.abc import AsyncGenerator, Callable, Iterable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
+import anyio
 from mcp import ClientSession
 from mcp.client.sse import sse_client
 from pydantic import BaseModel
 
-from magickit.adapters.mcp_base import MCPBaseAdapter
+from magickit.adapters.mcp_base import MCPBaseAdapter, normalize_sse_url
 from magickit.adapters.prismind_transport import (
     PrismindEndpoint,
     PrismindPeerMismatch,
@@ -442,6 +443,39 @@ class DocumentTypeInfo(TypedDict, total=False):
     description: str
 
 
+def parse_list_identities(response: Any) -> list[str]:
+    """Names out of a Prismind ``list_identities`` response, or raise.
+
+    See :meth:`PrismindAdapter.list_identities` for the contract. Raises
+    ``RuntimeError`` on any deviation instead of skipping the odd record: a
+    dropped record would shrink the list the sender pushes to Conclair.
+    Pinned by tests/unit/test_identity_registry_sender.py::test_prismind_list_identities_contract.
+
+    The exception message names only a failure category and positions, never
+    a response value, so an identity record cannot reach a log through it.
+    Pinned by
+    tests/unit/test_identity_registry_sender.py::test_list_identities_errors_carry_no_identity_value.
+    """
+    if not isinstance(response, dict):
+        raise RuntimeError(
+            f"list_identities unusable: response is {type(response).__name__}, not dict"
+        )
+    if response.get("success") is not True:
+        raise RuntimeError("list_identities unusable: 'success' is not true")
+    records = response.get("identities")
+    if not isinstance(records, list):
+        raise RuntimeError("list_identities unusable: 'identities' is not a list")
+    names: list[str] = []
+    for index, record in enumerate(records):
+        name = record.get("identity_name") if isinstance(record, dict) else None
+        if not isinstance(name, str):
+            raise RuntimeError(
+                f"list_identities unusable: record {index} has no string identity_name"
+            )
+        names.append(name)
+    return names
+
+
 class Document(BaseModel):
     """Document model from knowledge search."""
 
@@ -449,6 +483,19 @@ class Document(BaseModel):
     content: str
     metadata: dict[str, Any] = {}
     score: float = 0.0
+
+
+def _refusal(recorded: PrismindPeerMismatch) -> PrismindPeerMismatch:
+    """The error a refused socket ends the UDS session with.
+
+    A new ``PrismindPeerMismatch`` caused by the recorded one, so the recorded
+    one keeps its own cause (e.g. the credential-read ``OSError``) and is
+    never given the SDK's wrapper -- which may contain it -- as its cause:
+    the chain stays acyclic (pinned by
+    tests/unit/test_prismind_uds_session.py::test_mismatch_is_raised_as_peer_mismatch_on_the_get
+    and ::test_unreadable_peer_on_the_get_keeps_its_cause).
+    """
+    return PrismindPeerMismatch(str(recorded))
 
 
 class PrismindAdapter(MCPBaseAdapter):
@@ -487,6 +534,12 @@ class PrismindAdapter(MCPBaseAdapter):
         super().__init__(sse_url, timeout)
         # Q-1: built by adapters/prismind_factory.py. ``endpoint`` None means
         # a TCP adapter for ``sse_url`` (the pre-Q-1 shape, kept for tests).
+        # Given both, they must name the same place: one endpoint authority
+        # (pinned by tests/unit/test_prismind_factory.py::test_adapter_refuses_inconsistent_endpoint).
+        if endpoint is not None and normalize_sse_url(endpoint.sse_url) != self.sse_url:
+            raise ValueError(
+                f"sse_url {self.sse_url!r} does not match endpoint {endpoint.display!r}"
+            )
         self._endpoint: PrismindEndpoint = endpoint or PrismindEndpoint(
             kind="tcp", target=self.sse_url
         )
@@ -504,28 +557,59 @@ class PrismindAdapter(MCPBaseAdapter):
 
     @property
     def auth(self) -> "PrismindCallAuth | None":
-        """The immutable auth bound by the factory (None: no principal)."""
+        """The immutable auth bound by the factory (None: no principal).
+
+        In UDS mode :meth:`call_tool` sends it in ``_meta``.
+        """
         return self._auth
 
     @asynccontextmanager
     async def _get_session(self) -> AsyncGenerator[ClientSession, None]:
-        """A new MCP session; over the peer-checked UDS client in UDS mode."""
+        """A new MCP session; over the peer-checked UDS client in UDS mode.
+
+        A refused socket ends the session at once with ``PrismindPeerMismatch``.
+        The pinned SDK's POST writer swallows a POST's error and leaves the
+        session waiting, so the backend reports every refused socket here and
+        the session's scope is cancelled (pinned by
+        tests/unit/test_prismind_uds_session.py::test_mismatched_post_peer_sends_no_post
+        and ::test_mismatch_is_raised_as_peer_mismatch_on_the_get).
+        """
         if not self._endpoint.is_uds:
             async with super()._get_session() as session:
                 yield session
             return
-        async with self._uds_streams() as (read, write):
-            async with ClientSession(read, write) as session:
-                await session.initialize()
-                yield session
+        refused: list[PrismindPeerMismatch] = []
+        try:
+            with anyio.CancelScope() as scope:
+
+                def on_peer_mismatch(exc: PrismindPeerMismatch) -> None:
+                    refused.append(exc)
+                    scope.cancel()
+
+                async with self._uds_streams(on_peer_mismatch) as (read, write):
+                    async with ClientSession(read, write) as session:
+                        await session.initialize()
+                        yield session
+        except BaseException:
+            # Whatever the SDK wrapped it in, a refused socket surfaces as
+            # PrismindPeerMismatch; anything else propagates untouched.
+            if refused:
+                raise _refusal(refused[0]) from refused[0]
+            raise
+        if refused:
+            raise _refusal(refused[0]) from refused[0]
 
     @asynccontextmanager
-    async def _uds_streams(self) -> AsyncGenerator[tuple[Any, Any], None]:
+    async def _uds_streams(
+        self, on_peer_mismatch: Callable[[PrismindPeerMismatch], None]
+    ) -> AsyncGenerator[tuple[Any, Any], None]:
         """The read / write streams over the peer-checked socket (a test seam)."""
         async with sse_client(
             self._endpoint.sse_url,
             sse_read_timeout=self.timeout,
-            httpx_client_factory=uds_client_factory(self._endpoint),
+            httpx_client_factory=uds_client_factory(
+                self._endpoint, on_peer_mismatch=on_peer_mismatch
+            ),
         ) as (read, write):
             yield read, write
 
@@ -1822,6 +1906,36 @@ class PrismindAdapter(MCPBaseAdapter):
             raise RuntimeError(f"get_identity failed: {result}")
 
         return self._parse_json_result(result)
+
+    async def list_identities(self) -> list[str]:
+        """Every registered identity name (Prismind ``list_identities``).
+
+        Used only by ``core.identity_registry_sender`` (T-chatroom-ops-pass-
+        identity PR-A1), over the loopback MCP endpoint. Not relayed to any
+        MCP tool of Magickit (ruling msg-3052: no OAuth relay in this PR).
+
+        Contract consumed (to be provided by spirrow-prismind PR-0, fixed in
+        T-chatroom-ops-pass-identity msg-3196 Obj-9-1):
+        ``{"success": true, "identities": [{"identity_name": "<name>"}, ...]}``.
+        Each element is an object whose only required key is
+        ``identity_name: str``; PR-0 returns that key alone (ruling msg-3052).
+        Any other key is ignored -- not read, not logged -- and a list of bare
+        strings (``["Bohr"]``) is outside the contract and refused. Pinned by
+        tests/unit/test_identity_registry_sender.py::test_list_identities_name_only_record_contract.
+
+        Fail-closed: anything else -- ``success`` not ``True``, a missing or
+        non-list ``identities``, a record without a string ``identity_name``
+        -- raises, so the sender never pushes a partial list. Pinned by
+        tests/unit/test_identity_registry_sender.py::test_prismind_list_identities_contract.
+
+        Raises:
+            RuntimeError: transport failure or a response outside the contract.
+        """
+        success, result = await self._call_tool_safe("list_identities", {})
+        if not success:
+            # The transport error text is not echoed (it may quote a response).
+            raise RuntimeError("list_identities failed: tool call error")
+        return parse_list_identities(self._parse_json_result(result))
 
     async def upsert_identity(
         self,
