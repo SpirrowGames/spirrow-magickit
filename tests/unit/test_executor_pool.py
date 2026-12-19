@@ -35,6 +35,13 @@ TS_RE = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z")
 BASE = "/v1/executor-pool"
 T0 = datetime(2026, 10, 23, 6, 0, 0, tzinfo=UTC)  # microsecond == 0
 
+#: Sent by heartbeat/complete for a row this Pool never claimed: non-empty,
+#: so the call reaches the store, and the hash of no issued token.
+NO_TOKEN = "not-a-claim-token"
+#: Default of ``Pool.heartbeat`` / ``Pool.complete``: the token the Pool's
+#: own claim of that row received.
+STORED = object()
+
 
 class Clock:
     def __init__(self) -> None:
@@ -51,6 +58,11 @@ class Pool:
     def __init__(self, client: httpx.AsyncClient, store: ExecutorPoolStore,
                  clock: Clock, db: str) -> None:
         self.client, self.store, self.clock, self.db = client, store, clock, db
+        #: Claim token per request id, kept from each successful claim.
+        self.tokens: dict[str, str] = {}
+
+    def _token(self, rid: str, token: Any) -> Any:
+        return self.tokens.get(rid, NO_TOKEN) if token is STORED else token
 
     def row(self, request_id: str) -> tuple | None:
         with sqlite3.connect(self.db) as conn:
@@ -76,9 +88,13 @@ class Pool:
 
     async def claim(self, rid: str, executor: str = "ex-a",
                     inst: str = "inst-1") -> httpx.Response:
-        return await self.client.post(f"{BASE}/turn-requests/{rid}/claim", json={
+        r = await self.client.post(f"{BASE}/turn-requests/{rid}/claim", json={
             "executor": executor, "instance_id": inst, "identity": "Heisenberg",
+            "claim_token_capable": True,
         })
+        if r.status_code == 200:
+            self.tokens[rid] = r.json()["claim_token"]
+        return r
 
     async def reject(self, rid: str, executor: str = "ex-a") -> httpx.Response:
         return await self.client.post(f"{BASE}/turn-requests/{rid}/reject", json={
@@ -86,15 +102,17 @@ class Pool:
         })
 
     async def heartbeat(self, rid: str, executor: str = "ex-a",
-                        inst: str = "inst-1") -> httpx.Response:
+                        inst: str = "inst-1", token: Any = STORED) -> httpx.Response:
         return await self.client.post(f"{BASE}/turn-requests/{rid}/heartbeat", json={
             "executor": executor, "instance_id": inst,
+            "claim_token": self._token(rid, token),
         })
 
     async def complete(self, rid: str, executor: str = "ex-a",
-                       inst: str = "inst-1") -> httpx.Response:
+                       inst: str = "inst-1", token: Any = STORED) -> httpx.Response:
         return await self.client.post(f"{BASE}/turn-requests/{rid}/complete", json={
             "executor": executor, "instance_id": inst, "result": {"ok": True},
+            "claim_token": self._token(rid, token),
         })
 
     async def withdraw(self, rid: str) -> httpx.Response:
