@@ -3914,7 +3914,10 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
                 body you never received. Once you have read them, call
                 `chatroom_mark_read` with `up_to_msg_id` set to the last
                 msg_id this call returned -- not empty, which would also
-                mark read anything posted since.
+                mark read anything posted since. If `messages` is empty
+                (the digest covers every msg), there is no returned
+                msg_id to mark: skip `chatroom_mark_read` and leave the
+                cursor where it is.
 
         Digest semantics (digest != "off"):
             `digest` is Conclair's envelope: `{present, style,
@@ -4170,11 +4173,13 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
         Passed straight to Conclair's ``POST /read-all``
         (T-identity-required-and-auto-read-cursor D-4). Which cursors move
         is Conclair's decision; Magickit keeps no read logic. Resolved
-        threads are included. A re-run moves nothing (`advanced=0`) only
-        if no msg was posted and no thread opened in the project since
-        the previous call; otherwise it marks those new msgs read too, so
-        do not retry this call to recover from an ambiguous response
-        unless that is what you want.
+        threads are included. It advances only the cursors that are
+        behind their thread's latest msg at the moment it runs. A msg
+        posted or a thread opened after a previous call can therefore be
+        marked read by a re-run (unless your own post or an
+        identity-bearing get_thread already moved that cursor), so do
+        not retry this call to recover from an ambiguous response unless
+        that is what you want.
 
         Args:
             project: chatroom project (e.g. "spirrow-magickit").

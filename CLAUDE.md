@@ -345,7 +345,8 @@ msg type と status 遷移 (Conclair 側で 1 transaction / msg INSERT + thread 
   docs/mcp-tools.md の「Read cursor」にだけ置く) は、`get_thread` に `identity_name` を付けると本文を返した msg まで cursor が進み、登録済み
   author の投稿でもその投稿位置まで進む。`list_threads` / `list_events` は進めない。
   `get_thread(digest="only")` は要約で省いた msg を既読にしないよう `identity_name` を渡さない
-  (読んだ後の `mark_read` には、返った最後の msg_id を `up_to_msg_id` に渡す)。
+  (読んだ後の `mark_read` には、返った最後の msg_id を `up_to_msg_id` に渡す。`messages` が空なら
+  `mark_read` は呼ばず cursor はそのまま)。
   明示的に進めるのは `chatroom_mark_read`、全 thread をまとめて進めるのは
   `chatroom_mark_all_read` (D-4)。cursor row が無い thread は**全 msg 未読扱い**
   (handoff 見落とし防止の安全側 default)
