@@ -76,6 +76,12 @@ def fake_adapter() -> MagicMock:
     adapter.list_unread = AsyncMock(
         return_value={"items": [], "total": 0, "limit": 100, "offset": 0}
     )
+    adapter.mark_all_read = AsyncMock(
+        return_value={
+            "project": "p", "identity_name": "Bohr",
+            "threads_seen": 2, "advanced": 1, "skipped": None,
+        }
+    )
     adapter.close = AsyncMock()
     return adapter
 
@@ -113,7 +119,7 @@ def registered(settings: Settings, fake_adapter: MagicMock, fake_prismind: Magic
 # ---- registration -----------------------------------------------------
 
 
-def test_register_tools_attaches_nine_tools(
+def test_register_tools_attaches_ten_tools(
     settings: Settings,
 ) -> None:
     tools = _capture_tools(settings)
@@ -126,6 +132,7 @@ def test_register_tools_attaches_nine_tools(
         "chatroom_list_events",
         "chatroom_check_integrity",
         "chatroom_mark_read",
+        "chatroom_mark_all_read",
         "chatroom_my_unread",
     ]
     assert all(name in tools for name in expected), (sorted(tools), expected)
@@ -350,7 +357,8 @@ async def test_get_thread_summary_mode(registered) -> None:
     fn = tools["chatroom_get_thread"]
     await fn(project="p", thread_id="T-1", mode="summary")
     adapter.get_thread.assert_awaited_once_with(
-        project="p", thread_id="T-1", mode="summary", include_digest=False
+        project="p", thread_id="T-1", mode="summary", include_digest=False,
+        identity_name=None,
     )
 
 
@@ -372,7 +380,8 @@ async def test_get_thread_digest_include_keeps_all_messages(registered) -> None:
     result = await fn(project="p", thread_id="T-1", digest="include")
 
     adapter.get_thread.assert_awaited_once_with(
-        project="p", thread_id="T-1", mode="full", include_digest=True
+        project="p", thread_id="T-1", mode="full", include_digest=True,
+        identity_name=None,
     )
     assert result["digest_mode"] == "include"
     assert result["digest_status"] == "fresh"
@@ -594,3 +603,69 @@ async def test_my_unread_defaults(registered) -> None:
     assert kwargs["include_resolved"] is False
     assert kwargs["limit"] == 100
     assert kwargs["offset"] == 0
+
+
+# ---- identity_name pass-through (T-chatroom-ops-pass-identity PR-A2) ----
+
+
+@pytest.mark.asyncio
+async def test_read_tools_forward_identity_name_as_is(registered) -> None:
+    """D-1: the reader goes to Conclair unchanged; Magickit decides nothing."""
+    tools, adapter = registered
+    await tools["chatroom_list_threads"](project="p", identity_name="Heisenberg")
+    assert adapter.list_threads.call_args.kwargs["identity_name"] == "Heisenberg"
+    await tools["chatroom_list_events"](project="p", identity_name="Heisenberg")
+    assert adapter.list_events.call_args.kwargs["identity_name"] == "Heisenberg"
+    for digest in ("off", "include"):
+        await tools["chatroom_get_thread"](
+            project="p", thread_id="T-1", digest=digest, identity_name="Heisenberg",
+        )
+        assert adapter.get_thread.call_args.kwargs["identity_name"] == "Heisenberg"
+
+
+@pytest.mark.asyncio
+async def test_read_tools_send_no_identity_when_empty(registered) -> None:
+    """Omitted identity_name stays the pre-PR call: no reader on the wire."""
+    tools, adapter = registered
+    await tools["chatroom_list_threads"](project="p")
+    assert adapter.list_threads.call_args.kwargs["identity_name"] is None
+    await tools["chatroom_list_events"](project="p")
+    assert adapter.list_events.call_args.kwargs["identity_name"] is None
+    await tools["chatroom_get_thread"](project="p", thread_id="T-1")
+    assert adapter.get_thread.call_args.kwargs["identity_name"] is None
+
+
+@pytest.mark.asyncio
+async def test_get_thread_digest_only_does_not_forward_identity(registered) -> None:
+    """digest="only" drops covered msgs after Conclair returned them.
+
+    Forwarding the reader there would have Conclair mark read msgs whose
+    body the caller never receives, so the reader is withheld.
+    """
+    tools, adapter = registered
+    adapter.get_thread = AsyncMock(return_value=_view_with_digest())
+    result = await tools["chatroom_get_thread"](
+        project="p", thread_id="T-1", digest="only", identity_name="Heisenberg",
+    )
+    assert adapter.get_thread.call_args.kwargs["identity_name"] is None
+    assert result["messages_omitted"] == 3
+
+
+@pytest.mark.asyncio
+async def test_mark_all_read_forwards_and_returns_as_is(registered) -> None:
+    tools, adapter = registered
+    result = await tools["chatroom_mark_all_read"](project="p", identity_name="Bohr")
+    adapter.mark_all_read.assert_awaited_once_with(project="p", identity_name="Bohr")
+    assert result == {
+        "project": "p", "identity_name": "Bohr",
+        "threads_seen": 2, "advanced": 1, "skipped": None,
+    }
+    adapter.close.assert_awaited()
+
+
+@pytest.mark.asyncio
+async def test_mark_all_read_propagates_error_envelope(registered) -> None:
+    tools, adapter = registered
+    err = {"error_type": "ChatroomValidationError", "message": "bad", "details": {}}
+    adapter.mark_all_read = AsyncMock(return_value=err)
+    assert await tools["chatroom_mark_all_read"](project="p", identity_name="x") == err

@@ -404,6 +404,40 @@ def test_prismind_list_identities_contract() -> None:
             parse_list_identities(bad)
 
 
+def test_list_identities_name_only_record_contract() -> None:
+    """PR-0's reply shape, fixed in msg-3196 Obj-9-1.
+
+    Name-only records are accepted; a bare string list is refused whole; any
+    key other than ``identity_name`` is ignored and its value reaches neither
+    the result nor an exception message.
+    """
+    secret = "persona-description-value-7f3a"
+    with structlog.testing.capture_logs() as logs:
+        _name_only_contract_cases(secret)
+    assert secret not in repr(logs)
+
+
+def _name_only_contract_cases(secret: str) -> None:
+    assert parse_list_identities(
+        {"success": True, "identities": [{"identity_name": "Bohr"}, {"identity_name": "Fermi"}]}
+    ) == ["Bohr", "Fermi"]
+
+    with pytest.raises(RuntimeError):
+        parse_list_identities({"success": True, "identities": ["Bohr", "Fermi"]})
+
+    extra = {
+        "success": True,
+        "identities": [{"identity_name": "Bohr", "persona_description": secret, "user": secret}],
+    }
+    assert parse_list_identities(extra) == ["Bohr"]
+
+    with pytest.raises(RuntimeError) as excinfo:
+        parse_list_identities(
+            {"success": True, "identities": [{"persona_description": secret}]}
+        )
+    assert secret not in str(excinfo.value)
+
+
 def test_sync_is_off_by_default_and_read_from_yaml(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
