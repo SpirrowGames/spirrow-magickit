@@ -66,7 +66,10 @@ jobs:
       - name: Import and start from the slot
         run: |
           cd "$RUNNER_TEMP"
-          "$SLOT/venv/bin/python" -I -c "import magickit.main, magickit.mcp_server; print('import ok')"
+          # magickit.mcp_server is not imported here: at import time it creates its
+          # OAuth storage directory under a configured host path, so it is a
+          # service-start check, not an import check (runbook §6, P1).
+          "$SLOT/venv/bin/python" -I -c "import magickit.main; print('import ok')"
           "$SLOT/venv/bin/python" -I -m uvicorn magickit.main:app --host 127.0.0.1 --port 18113 &
           for i in $(seq 1 30); do
             if curl -fsS http://127.0.0.1:18113/health -o health.json; then break; fi
