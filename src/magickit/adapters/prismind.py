@@ -3,7 +3,8 @@
 import json
 import re
 import time
-from collections.abc import AsyncGenerator, Iterable
+import uuid
+from collections.abc import AsyncGenerator, Callable, Iterable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
@@ -29,6 +30,173 @@ logger = get_logger(__name__)
 
 class PrismindCallError(RuntimeError):
     """Prismind did not give a usable answer (call failed or malformed reply)."""
+
+
+# === Q-1: the principal over Prismind's socket ===
+#
+# T-magickit-asserts-prismind-principal r1-r6. In UDS mode every
+# ``tools/call`` carries the principal Magickit itself authenticated, in
+# ``_meta`` and never in the arguments; the checks below run before any
+# socket is opened. TCP mode is unchanged.
+
+#: The ``_meta`` key carrying the mapped Prismind user (r1 §3-4).
+PRINCIPAL_META_KEY = "prismind/principal_user"
+#: The ``_meta`` key carrying Magickit's ``uuid4`` request id (r1 §3-9, r2 Obj-1-13).
+REQUEST_ID_META_KEY = "prismind/request_id"
+#: The reserved namespace: never accepted from a caller (r1 §3-6).
+RESERVED_PREFIX = "prismind/"
+
+PrismindRefusalReason = Literal[
+    "principal_required",
+    "user_mismatch",
+    "reserved_argument",
+    "identity_write_refused",
+    "batch_refused",
+    "dynamic_call_refused",
+]
+
+
+class PrismindPrincipalRefused(Exception):
+    """A Prismind call Magickit refused itself, before opening any socket."""
+
+    def __init__(self, reason: PrismindRefusalReason, detail: str) -> None:
+        super().__init__(f"{reason}: {detail}. Nothing was sent to Prismind.")
+        self.reason: PrismindRefusalReason = reason
+
+
+class PrismindDynamicCallRefused(PrismindPrincipalRefused, AttributeError):
+    """``adapter.<undefined name>`` in UDS mode (r4 §2.2).
+
+    Also an ``AttributeError``, so ``getattr(adapter, name, default)`` keeps
+    its meaning.
+    """
+
+
+def uds_call_refusal(
+    name: str, arguments: Mapping[str, Any], auth: "PrismindCallAuth | None"
+) -> PrismindPrincipalRefused | None:
+    """Why a UDS ``tools/call`` is refused, or None to send it.
+
+    Run on the final arguments, in this order:
+
+    - ``upsert_identity`` is refused (r1 §3-8);
+    - an argument named ``_meta`` or starting with ``prismind/`` is refused
+      (r2 Obj-1-4);
+    - no principal is refused, for every tool (r2 Obj-1-3);
+    - a ``user`` other than the mapped user is refused; an absent ``user``
+      is allowed and Magickit adds none (r1 §3-5).
+
+    Pinned by tests/unit/test_prismind_principal.py::test_refusal_reasons.
+    """
+    if name == "upsert_identity":
+        return PrismindPrincipalRefused(
+            "identity_write_refused",
+            "identity writes are refused on Prismind's principal socket",
+        )
+    for key in arguments:
+        if not isinstance(key, str):
+            return PrismindPrincipalRefused(
+                "reserved_argument", f"argument name {key!r} is not a string"
+            )
+        if key == "_meta" or key.startswith(RESERVED_PREFIX):
+            return PrismindPrincipalRefused(
+                "reserved_argument", f"argument {key!r} is in the reserved namespace"
+            )
+    if auth is None:
+        return PrismindPrincipalRefused(
+            "principal_required", "this call has no authenticated principal"
+        )
+    if "user" in arguments and arguments["user"] != auth.user:
+        return PrismindPrincipalRefused(
+            "user_mismatch", "the user argument differs from the authenticated user"
+        )
+    return None
+
+
+#: The process's entry point for the ``prismind.call`` log, set once at
+#: startup by ``create_mcp_server()`` / ``create_app()``. A label only: it is
+#: never a source of authority.
+_entry_point = "unset"
+
+
+def set_prismind_entry_point(label: str) -> None:
+    """Name this process's entry point in the ``prismind.call`` log."""
+    global _entry_point
+    _entry_point = label
+
+
+def _log_call(
+    outcome: Literal["attempted", "peer_mismatch", "refused_locally", "sent"] | None,
+    *,
+    tool: str,
+    endpoint: PrismindEndpoint,
+    auth: "PrismindCallAuth | None",
+    request_id: str | None = None,
+    reason: str | None = None,
+) -> None:
+    """One INFO ``prismind.call`` line. No token and no argument is logged.
+
+    TCP mode logs the tool, the entry point and ``principal_kind=none``
+    (r4 §2.3); UDS mode adds the request id and one of r2's four outcomes.
+    Pinned by tests/unit/test_prismind_principal.py::test_log_never_carries_arguments.
+    """
+    fields: dict[str, Any] = {
+        "tool": tool,
+        "entry_point": _entry_point,
+        "transport": endpoint.kind,
+        "principal_kind": auth.principal_kind if auth is not None else "none",
+    }
+    if outcome is not None:
+        fields["outcome"] = outcome
+    if request_id is not None:
+        fields["request_id"] = request_id
+    if reason is not None:
+        fields["reason"] = reason
+    logger.info("prismind.call", **fields)
+
+
+def _on_tools_call_written(request_id: str, callback: Callable[[], None]) -> Callable[[Any], None]:
+    """A transport hook calling ``callback`` once the POST of *this* call's
+    ``tools/call`` (matched by its ``_meta`` request id) was written.
+
+    It is given every request the peer-checked transport wrote, after the
+    last body byte (``prismind_transport._WrittenBody``), so ``sent`` is
+    logged at the socket write: not for a request the SDK failed to
+    serialize (tests/unit/test_prismind_principal.py::test_sent_not_logged_when_serialization_fails)
+    nor for a tool POST whose socket was refused
+    (tests/unit/test_prismind_uds_session.py::test_tool_post_refused_after_initialize_is_not_logged_sent).
+    """
+
+    def hook(request: Any) -> None:
+        try:
+            body = json.loads(request.content)
+        except (ValueError, TypeError, AttributeError):
+            return
+        if not isinstance(body, dict) or body.get("method") != "tools/call":
+            return
+        meta = (body.get("params") or {}).get("_meta") or {}
+        if isinstance(meta, dict) and meta.get(REQUEST_ID_META_KEY) == request_id:
+            callback()
+
+    return hook
+
+
+def _is_peer_mismatch(exc: BaseException) -> bool:
+    """Whether ``exc`` is, wraps or groups a :class:`PrismindPeerMismatch`."""
+    seen: set[int] = set()
+    stack: list[BaseException] = [exc]
+    while stack:
+        e = stack.pop()
+        if id(e) in seen:
+            continue
+        seen.add(id(e))
+        if isinstance(e, PrismindPeerMismatch):
+            return True
+        stack.extend(getattr(e, "exceptions", ()) or ())
+        for linked in (e.__cause__, e.__context__):
+            if linked is not None:
+                stack.append(linked)
+    return False
 
 
 # === Opt-in categories ===
@@ -421,13 +589,18 @@ class PrismindAdapter(MCPBaseAdapter):
     def auth(self) -> "PrismindCallAuth | None":
         """The immutable auth bound by the factory (None: no principal).
 
-        Bound only: the session this adapter opens does not send it yet.
+        In UDS mode :meth:`call_tool` sends it in ``_meta``.
         """
         return self._auth
 
     @asynccontextmanager
-    async def _get_session(self) -> AsyncGenerator[ClientSession, None]:
+    async def _get_session(
+        self, on_request_written: Callable[[Any], None] | None = None
+    ) -> AsyncGenerator[ClientSession, None]:
         """A new MCP session; over the peer-checked UDS client in UDS mode.
+
+        In UDS mode ``on_request_written`` is given to the transport, which
+        calls it with each HTTP request whose body it wrote to the socket.
 
         A refused socket ends the session at once with ``PrismindPeerMismatch``.
         The pinned SDK's POST writer swallows a POST's error and leaves the
@@ -448,13 +621,10 @@ class PrismindAdapter(MCPBaseAdapter):
                     refused.append(exc)
                     scope.cancel()
 
-                async with sse_client(
-                    self._endpoint.sse_url,
-                    sse_read_timeout=self.timeout,
-                    httpx_client_factory=uds_client_factory(
-                        self._endpoint, on_peer_mismatch=on_peer_mismatch
-                    ),
-                ) as (read, write):
+                async with self._uds_streams(on_peer_mismatch, on_request_written) as (
+                    read,
+                    write,
+                ):
                     async with ClientSession(read, write) as session:
                         await session.initialize()
                         yield session
@@ -466,6 +636,109 @@ class PrismindAdapter(MCPBaseAdapter):
             raise
         if refused:
             raise _refusal(refused[0]) from refused[0]
+
+    @asynccontextmanager
+    async def _uds_streams(
+        self,
+        on_peer_mismatch: Callable[[PrismindPeerMismatch], None],
+        on_request_written: Callable[[Any], None] | None = None,
+    ) -> AsyncGenerator[tuple[Any, Any], None]:
+        """The read / write streams over the peer-checked socket (a test seam)."""
+        async with sse_client(
+            self._endpoint.sse_url,
+            sse_read_timeout=self.timeout,
+            httpx_client_factory=uds_client_factory(
+                self._endpoint,
+                on_peer_mismatch=on_peer_mismatch,
+                on_request_written=on_request_written,
+            ),
+        ) as (read, write):
+            yield read, write
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+        """Call a Prismind tool; in UDS mode, with the bound principal.
+
+        TCP mode: exactly :meth:`MCPBaseAdapter.call_tool`, no ``_meta``
+        (tests/unit/test_prismind_principal.py::test_tcp_sends_no_meta).
+
+        UDS mode (r3 Obj-2-2): :func:`uds_call_refusal` runs on the final
+        arguments before a socket is opened; a refused call opens no
+        connection at all (::test_wire_d_no_principal_opens_no_connection).
+        A sent call carries ``_meta`` built here and nowhere else: the
+        mapped user and a new ``uuid4`` request id (::test_wire_a_uncached_tool_call).
+        Every adapter path -- the wrappers and ``call()`` -- ends here.
+        """
+        if not self._endpoint.is_uds:
+            _log_call(None, tool=name, endpoint=self._endpoint, auth=None)
+            return await super().call_tool(name, arguments)
+
+        # One snapshot is both checked and sent: a caller mutating its dict
+        # while the session opens changes neither (r1 Obj-1-1 on #202;
+        # ::test_arguments_mutated_during_session_open_are_not_sent).
+        arguments = dict(arguments)
+        request_id = str(uuid.uuid4())
+        auth = self._auth
+        log = {"tool": name, "endpoint": self._endpoint, "auth": auth, "request_id": request_id}
+        _log_call("attempted", **log)
+        refusal = uds_call_refusal(name, arguments, auth)
+        if refusal is not None:
+            _log_call("refused_locally", reason=refusal.reason, **log)
+            raise refusal
+        assert auth is not None
+        meta = {PRINCIPAL_META_KEY: auth.user, REQUEST_ID_META_KEY: request_id}
+        try:
+            written = _on_tools_call_written(request_id, lambda: _log_call("sent", **log))
+            async with self._get_session(written) as session:
+                result = await session.call_tool(name, arguments, meta=meta)
+                return self._tool_result_content(name, result)
+        except Exception as e:
+            if _is_peer_mismatch(e):
+                _log_call("peer_mismatch", **log)
+            raise
+
+    async def batch_call(
+        self,
+        operations: list[tuple[str, dict[str, Any]]],
+        parallel: bool = True,
+    ) -> list[Any]:
+        """Refused in UDS mode, before anything is sent (r4 §2.2); TCP as before.
+
+        Pinned by tests/unit/test_prismind_principal.py::test_uds_batch_refused_even_when_valid.
+        """
+        if self._endpoint.is_uds:
+            for name, _ in operations:
+                _log_call(
+                    "refused_locally",
+                    tool=name,
+                    endpoint=self._endpoint,
+                    auth=self._auth,
+                    reason="batch_refused",
+                )
+            raise PrismindPrincipalRefused(
+                "batch_refused", "batch_call is not available on Prismind's principal socket"
+            )
+        return await super().batch_call(operations, parallel)
+
+    def __getattr__(self, name: str) -> Any:
+        """Dynamic tool dispatch; refused in UDS mode (r4 §2.2).
+
+        Pinned by tests/unit/test_prismind_principal.py::test_uds_getattr_refused.
+        """
+        if not name.startswith("_"):
+            endpoint = self.__dict__.get("_endpoint")
+            if endpoint is not None and endpoint.is_uds:
+                _log_call(
+                    "refused_locally",
+                    tool=name,
+                    endpoint=endpoint,
+                    auth=self.__dict__.get("_auth"),
+                    reason="dynamic_call_refused",
+                )
+                raise PrismindDynamicCallRefused(
+                    "dynamic_call_refused",
+                    f"{type(self).__name__} defines no method {name!r}",
+                )
+        return super().__getattr__(name)
 
     @property
     def opt_in_categories(self) -> frozenset[str]:
@@ -1756,6 +2029,19 @@ class PrismindAdapter(MCPBaseAdapter):
             Dict with success status, the persisted identity, a ``created``
             flag, and a status message.
         """
+        # r1 §3-8: refused on Prismind's principal socket, before anything
+        # else (tests/unit/test_prismind_principal.py::test_uds_upsert_identity_refused).
+        if self._endpoint.is_uds:
+            refusal = uds_call_refusal("upsert_identity", {}, self._auth)
+            assert refusal is not None
+            _log_call(
+                "refused_locally",
+                tool="upsert_identity",
+                endpoint=self._endpoint,
+                auth=self._auth,
+                reason=refusal.reason,
+            )
+            raise refusal
         # Early raises for the required fields identity_name and
         # independence_class.
         if not identity_name:

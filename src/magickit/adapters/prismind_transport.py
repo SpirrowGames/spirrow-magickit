@@ -361,6 +361,27 @@ class _ResponseStream(httpx.AsyncByteStream):
             await aclose()
 
 
+class _WrittenBody:
+    """A request body that calls ``on_written`` once httpcore has written all of it.
+
+    httpcore asks for the next chunk only after the previous one was
+    written to the socket, so the end of iteration is the write boundary: a
+    socket refused at connect never reaches it
+    (tests/unit/test_prismind_uds_session.py::test_tool_post_refused_after_initialize_is_not_logged_sent),
+    and neither does a peer-accepted socket whose body write fails
+    (tests/unit/test_prismind_transport.py::test_request_written_not_called_when_body_write_fails).
+    """
+
+    def __init__(self, inner: typing.AsyncIterable[bytes], on_written: Callable[[], None]) -> None:
+        self._inner = inner
+        self._on_written = on_written
+
+    async def __aiter__(self) -> typing.AsyncIterator[bytes]:
+        async for part in self._inner:
+            yield part
+        self._on_written()
+
+
 class PeerCheckedUDSTransport(httpx.AsyncBaseTransport):
     """httpx transport over Prismind's socket, built on ``PeerCheckedBackend``.
 
@@ -380,7 +401,9 @@ class PeerCheckedUDSTransport(httpx.AsyncBaseTransport):
         *,
         inner: httpcore.AsyncNetworkBackend | None = None,
         on_peer_mismatch: Callable[[PrismindPeerMismatch], None] | None = None,
+        on_request_written: Callable[[httpx.Request], None] | None = None,
     ) -> None:
+        self._on_request_written = on_request_written
         self._pool = httpcore.AsyncConnectionPool(
             uds=path,
             network_backend=PeerCheckedBackend(
@@ -391,6 +414,10 @@ class PeerCheckedUDSTransport(httpx.AsyncBaseTransport):
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         assert isinstance(request.stream, httpx.AsyncByteStream)
+        content: typing.AsyncIterable[bytes] = request.stream
+        hook = self._on_request_written
+        if hook is not None:
+            content = _WrittenBody(content, lambda: hook(request))
         req = httpcore.Request(
             method=request.method,
             url=httpcore.URL(
@@ -400,7 +427,7 @@ class PeerCheckedUDSTransport(httpx.AsyncBaseTransport):
                 target=request.url.raw_path,
             ),
             headers=request.headers.raw,
-            content=request.stream,
+            content=content,
             extensions=request.extensions,
         )
         try:
@@ -429,13 +456,15 @@ def uds_client_factory(
     *,
     inner: httpcore.AsyncNetworkBackend | None = None,
     on_peer_mismatch: Callable[[PrismindPeerMismatch], None] | None = None,
+    on_request_written: Callable[[httpx.Request], None] | None = None,
 ) -> Callable[..., httpx.AsyncClient]:
     """An ``McpHttpClientFactory`` for ``sse_client`` in UDS mode.
 
     Every client it builds uses the peer-checked transport, does not follow
     redirects, and ignores proxy settings from the environment
     (r2 Obj-1-5). ``inner`` is passed to the transport, which wraps it in
-    the peer check. ``on_peer_mismatch`` is called for every refused socket.
+    the peer check. ``on_peer_mismatch`` is called for every refused socket,
+    ``on_request_written`` for every request whose body was written.
     Pinned by tests/unit/test_prismind_transport.py::test_factory_client_does_not_follow_redirects_or_read_env.
     """
     if not endpoint.is_uds or endpoint.peer_uid is None:
@@ -453,6 +482,7 @@ def uds_client_factory(
                 endpoint.peer_uid,
                 inner=inner,
                 on_peer_mismatch=on_peer_mismatch,
+                on_request_written=on_request_written,
             ),
             headers=headers,
             timeout=timeout if timeout is not None else httpx.Timeout(30.0),

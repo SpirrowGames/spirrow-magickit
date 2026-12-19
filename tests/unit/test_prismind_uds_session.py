@@ -31,8 +31,10 @@ from starlette.applications import Starlette
 from starlette.responses import Response
 from starlette.routing import Mount, Route
 
+from magickit.adapters import prismind as prismind_mod
 from magickit.adapters import prismind_transport as pt
-from magickit.adapters.prismind_factory import prismind_adapter
+from magickit.adapters.prismind import PRINCIPAL_META_KEY, REQUEST_ID_META_KEY
+from magickit.adapters.prismind_factory import call_auth_for_principal, prismind_adapter
 from magickit.adapters.prismind_transport import PrismindPeerMismatch
 from magickit.config import Settings
 
@@ -40,7 +42,7 @@ SOCK_PATH = "/run/prismind/principal.sock"
 PEER_UID = 4242
 
 
-def _app(posts: list[bytes]) -> Starlette:
+def _app(posts: list[bytes], metas: list[dict]) -> Starlette:
     server: Server = Server("fake-prismind")
 
     @server.list_tools()
@@ -49,6 +51,8 @@ def _app(posts: list[bytes]) -> Starlette:
 
     @server.call_tool()
     async def _call_tool(name: str, arguments: dict) -> list[types.TextContent]:
+        meta = server.request_context.meta
+        metas.append(meta.model_dump(exclude_none=True) if meta is not None else {})
         return [types.TextContent(type="text", text="pong")]
 
     sse = SseServerTransport("/messages/")
@@ -60,7 +64,15 @@ def _app(posts: list[bytes]) -> Starlette:
 
     async def handle_post(scope, receive, send):
         posts.append(b"post")
-        await sse.handle_post_message(scope, receive, send)
+
+        async def send_and_close(message):
+            # Every POST gets its own socket, so each one is peer-checked
+            # (the tool POST included, not only the first).
+            if message["type"] == "http.response.start":
+                message = {**message, "headers": [*message.get("headers", []), (b"connection", b"close")]}
+            await send(message)
+
+        await sse.handle_post_message(scope, receive, send_and_close)
 
     return Starlette(
         routes=[
@@ -96,11 +108,13 @@ class _LoopbackInner(httpcore.AsyncNetworkBackend):
 @pytest.fixture
 async def fixture_server():
     posts: list[bytes] = []
+    #: The ``_meta`` of every ``tools/call`` the fixture server received.
+    metas: list[dict] = []
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.bind(("127.0.0.1", 0))
     port = sock.getsockname()[1]
     config = uvicorn.Config(
-        _app(posts), log_level="warning", lifespan="off", timeout_graceful_shutdown=1
+        _app(posts, metas), log_level="warning", lifespan="off", timeout_graceful_shutdown=1
     )
     srv = uvicorn.Server(config)
     task = asyncio.create_task(srv.serve(sockets=[sock]))
@@ -110,11 +124,23 @@ async def fixture_server():
         await asyncio.sleep(0.01)
     assert srv.started
     try:
-        yield port, posts
+        yield port, posts, metas
     finally:
         srv.should_exit = True
         await asyncio.wait_for(task, 10)
         sock.close()
+
+
+@pytest.fixture
+def log(monkeypatch) -> list[str]:
+    outcomes: list[str] = []
+
+    def info(event: str, **kw) -> None:
+        if event == "prismind.call":
+            outcomes.append(kw.get("outcome"))
+
+    monkeypatch.setattr(prismind_mod.logger, "info", info)
+    return outcomes
 
 
 def _uds_adapter(monkeypatch, port: int, uids: list[int]):
@@ -131,7 +157,10 @@ def _uds_adapter(monkeypatch, port: int, uids: list[int]):
     settings = Settings(
         prismind_endpoint=f"uds:{SOCK_PATH}", prismind_peer_uid=PEER_UID, prismind_timeout=3
     )
-    adapter = prismind_adapter(settings, None)
+    # #202: a UDS call without a principal is refused before any socket, so
+    # the session runs with a bound principal.
+    auth = call_auth_for_principal("google:a@example.com", {"google:a@example.com": "alice"})
+    adapter = prismind_adapter(settings, auth)
     assert adapter.endpoint.is_uds
     return adapter, inner, seen
 
@@ -139,7 +168,7 @@ def _uds_adapter(monkeypatch, port: int, uids: list[int]):
 async def test_factory_built_uds_adapter_runs_a_session_over_checked_sockets(
     monkeypatch, fixture_server
 ):
-    port, posts = fixture_server
+    port, posts, metas = fixture_server
     adapter, inner, seen = _uds_adapter(monkeypatch, port, [PEER_UID])
 
     result = await asyncio.wait_for(adapter.call_tool("echo", {}), 15)
@@ -152,6 +181,48 @@ async def test_factory_built_uds_adapter_runs_a_session_over_checked_sockets(
     assert len(seen) == len(inner.unix_paths)
     assert inner.tcp_requests == 0
     assert posts  # initialize, initialized and tools/call arrived as POSTs
+    # #202: over the real SSE transport the server sees the principal in
+    # ``_meta`` and nothing else Magickit did not build.
+    assert len(metas) == 1
+    assert metas[0][PRINCIPAL_META_KEY] == "alice"
+    assert set(metas[0]) == {PRINCIPAL_META_KEY, REQUEST_ID_META_KEY}
+
+
+async def test_sent_logged_once_after_the_tool_post_is_written(monkeypatch, fixture_server, log):
+    port, _posts, metas = fixture_server
+    adapter, _inner, _seen = _uds_adapter(monkeypatch, port, [PEER_UID])
+
+    await asyncio.wait_for(adapter.call_tool("echo", {}), 15)
+
+    assert log == ["attempted", "sent"]
+    assert len(metas) == 1
+
+
+async def test_tool_post_refused_after_initialize_is_not_logged_sent(
+    monkeypatch, fixture_server, log
+):
+    """r2 Obj-2-1 on #202: initialize succeeds, then the tools/call POST's
+    own socket fails the peer check. No tool-request byte left Magickit, so
+    the log has no ``sent``."""
+    port, posts, metas = fixture_server
+    adapter, inner, seen = _uds_adapter(monkeypatch, port, [PEER_UID])
+
+    def reader(sock) -> int:
+        # initialize and notifications/initialized arrived: refuse the next socket.
+        uid = 1234 if len(posts) >= 2 else PEER_UID
+        seen.append(uid)
+        return uid
+
+    monkeypatch.setattr(pt, "read_peer_uid", reader)
+
+    with pytest.raises(PrismindPeerMismatch):
+        await asyncio.wait_for(adapter.call_tool("echo", {}), 15)
+
+    assert len(posts) == 2  # the session initialized; the tool POST never arrived
+    assert seen[-1] == 1234
+    assert metas == []
+    assert log == ["attempted", "peer_mismatch"]
+    assert inner.tcp_requests == 0
 
 
 def _links(exc: BaseException) -> list[BaseException]:
@@ -189,7 +260,7 @@ async def test_mismatched_post_peer_sends_no_post(monkeypatch, fixture_server):
     ``sse_read_timeout`` (the SDK's POST writer swallows the error; the
     adapter's mismatch hook is what ends the session).
     """
-    port, posts = fixture_server
+    port, posts, _ = fixture_server
     adapter, inner, seen = _uds_adapter(monkeypatch, port, [PEER_UID, 1234])
 
     loop = asyncio.get_running_loop()
@@ -210,7 +281,7 @@ async def test_mismatched_post_peer_sends_no_post(monkeypatch, fixture_server):
 
 
 async def test_mismatch_is_raised_as_peer_mismatch_on_the_get(monkeypatch, fixture_server):
-    port, posts = fixture_server
+    port, posts, _ = fixture_server
     adapter, inner, _seen = _uds_adapter(monkeypatch, port, [1234])
 
     with pytest.raises(PrismindPeerMismatch) as excinfo:
@@ -226,7 +297,7 @@ async def test_unreadable_peer_on_the_get_keeps_its_cause(monkeypatch, fixture_s
     """A credential read that fails on the GET ends the session with
     PrismindPeerMismatch whose chain still reaches the original OSError,
     and the chain is acyclic (PR-gate round 2 objection 2)."""
-    port, posts = fixture_server
+    port, posts, _ = fixture_server
     adapter, inner, _seen = _uds_adapter(monkeypatch, port, [PEER_UID])
 
     def reader(sock) -> int:

@@ -4,8 +4,7 @@ T-magickit-asserts-prismind-principal. Every Prismind adapter in ``src/``
 comes from :func:`prismind_adapter`, as far as the syntactic check
 ``tests/unit/test_prismind_factory_guard.py`` documents. Since every site
 builds through the factory, :func:`check_startup_settings` accepts an
-explicit ``tcp:`` endpoint; ``uds:`` is refused until the principal is
-asserted on the wire.
+explicit ``tcp:`` or ``uds:`` endpoint.
 
 The principal:
 
@@ -21,12 +20,10 @@ The principal:
   Measured by reading the call sites on 2026-12-19 when this module was
   added: every site calls the factory inside a tool function or request
   handler, and none keeps an adapter at module level.
-- Binding is all this module does. Nothing here puts the principal on the
-  wire: the session ``PrismindAdapter._get_session`` opens does not read
-  ``auth``, and tool calls keep their own ``user`` arguments. Asserting the
-  principal downstream (``_meta`` on each ``tools/call``) is the next Q-1
-  increment, in ``PrismindAdapter.call_tool``; until it lands, a ``uds:``
-  endpoint must not be deployed.
+- Binding is all this module does. ``PrismindAdapter.call_tool`` puts the
+  bound principal on the wire in UDS mode (``_meta`` on each
+  ``tools/call``) and refuses a call without one
+  (tests/unit/test_prismind_principal.py::test_refusal_reasons).
 - Callers that have no authenticated principal of their own pass
   ``auth=None`` on purpose: the identity gates (``GateRead`` was cut, r2
   Obj-1-1; pinned by ::test_gate_adapter_carries_no_principal), the web
@@ -40,7 +37,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 from magickit.adapters.prismind import PrismindAdapter
-from magickit.adapters.prismind_transport import PrismindConfigError, PrismindEndpoint
+from magickit.adapters.prismind_transport import PrismindEndpoint
 
 if TYPE_CHECKING:
     from magickit.config import Settings
@@ -80,19 +77,13 @@ def request_call_auth(settings: "Settings") -> PrismindCallAuth | None:
 def check_startup_settings(settings: "Settings") -> PrismindEndpoint:
     """Startup check for both entry points; raises ``PrismindConfigError``.
 
-    Refuses inconsistent endpoint settings (r2 Obj-1-6) and, until the
-    principal is asserted on the wire, a ``uds:`` endpoint; ``tcp:`` reaches
-    every site (tests/unit/test_prismind_factory_guard.py). Pinned by tests/unit/test_prismind_settings.py::test_startup_accepts_tcp_refuses_uds_until_principal
-    and ::test_startup_tcp_and_uds_endpoints_in_both_entry_points.
+    Refuses inconsistent endpoint settings (r2 Obj-1-6). Both ``tcp:`` and
+    ``uds:`` are accepted: in UDS mode ``PrismindAdapter.call_tool`` asserts
+    the principal on every call and refuses one without it. Pinned by
+    tests/unit/test_prismind_settings.py::test_startup_accepts_tcp_and_uds
+    and ::test_uds_starts_and_enforces_the_principal_in_both_entry_points.
     """
-    endpoint = settings.prismind_endpoint_resolved()
-    if endpoint.is_uds:
-        raise PrismindConfigError(
-            "prismind_endpoint uds: is not accepted yet: Magickit does not "
-            "assert a principal on Prismind calls, so use a tcp: endpoint or "
-            "prismind_url"
-        )
-    return endpoint
+    return settings.prismind_endpoint_resolved()
 
 
 def prismind_adapter(

@@ -99,33 +99,42 @@ class MCPBaseAdapter(ABC):
         async with self._get_session() as session:
             logger.debug("Calling MCP tool", tool=name, arguments=arguments)
             result = await session.call_tool(name, arguments)
+            return self._tool_result_content(name, result)
 
-            if getattr(result, "isError", False):
-                error_text = ""
-                if result.content:
-                    for content in result.content:
-                        if hasattr(content, "text"):
-                            error_text = content.text
-                            break
-                logger.info(
-                    "Upstream MCP rejected tool call",
-                    tool=name,
-                    error_text=error_text[:200],
-                )
-                return {
-                    "error_type": "UpstreamValidationError",
-                    "error": error_text,
-                    "details": {},
-                }
+    @staticmethod
+    def _tool_result_content(name: str, result: Any) -> Any:
+        """The value :meth:`call_tool` returns for one ``CallToolResult``.
 
-            # Extract text content from result
+        The ``isError`` envelope or the text content, as documented on
+        :meth:`call_tool`. Split out so a subclass that opens its own session
+        returns the same shape.
+        """
+        if getattr(result, "isError", False):
+            error_text = ""
             if result.content:
                 for content in result.content:
                     if hasattr(content, "text"):
-                        return content.text
-                return result.content[0] if result.content else None
+                        error_text = content.text
+                        break
+            logger.info(
+                "Upstream MCP rejected tool call",
+                tool=name,
+                error_text=error_text[:200],
+            )
+            return {
+                "error_type": "UpstreamValidationError",
+                "error": error_text,
+                "details": {},
+            }
 
-            return None
+        # Extract text content from result
+        if result.content:
+            for content in result.content:
+                if hasattr(content, "text"):
+                    return content.text
+            return result.content[0] if result.content else None
+
+        return None
 
     async def list_tools(self) -> list[str]:
         """List available tools.

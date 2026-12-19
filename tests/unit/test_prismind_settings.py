@@ -1,4 +1,4 @@
-"""Prismind endpoint settings: legacy config, YAML keys, startup refusal (Q-1)."""
+"""Prismind endpoint settings: legacy config, YAML keys, startup checks (Q-1)."""
 
 from __future__ import annotations
 
@@ -79,27 +79,34 @@ def test_peer_uid_numeric_env_string_still_accepted(monkeypatch):
     assert Settings(prismind_peer_uid=4242).prismind_peer_uid == 4242
 
 
-def test_startup_accepts_tcp_refuses_uds_until_principal():
-    """Every site is migrated, so tcp: is honoured; uds: waits for the
-    principal on the wire (Bohr msg-3220 DECIDED, security-tighten)."""
+def test_startup_accepts_tcp_and_uds():
+    """Every site is migrated (#203) and UDS calls carry the principal (#202),
+    so both tcp: and uds: are honoured (Bohr msg-3220 §2.2)."""
     from magickit.adapters.prismind_factory import check_startup_settings
 
     ep = check_startup_settings(Settings(prismind_url="http://localhost:8112"))
     assert (ep.kind, ep.target) == ("tcp", "http://localhost:8112")
     ep = check_startup_settings(Settings(prismind_endpoint="tcp:http://other:8112"))
     assert (ep.kind, ep.target) == ("tcp", "http://other:8112")
-    with pytest.raises(PrismindConfigError, match="uds: is not accepted yet"):
-        check_startup_settings(
-            Settings(prismind_endpoint="uds:/run/p.sock", prismind_peer_uid=4242)
-        )
+    ep = check_startup_settings(
+        Settings(prismind_endpoint="uds:/run/p.sock", prismind_peer_uid=4242)
+    )
+    assert (ep.kind, ep.target, ep.peer_uid) == ("uds", "/run/p.sock", 4242)
 
 
 @pytest.mark.parametrize("entry", ["mcp", "api"])
-def test_startup_tcp_and_uds_endpoints_in_both_entry_points(monkeypatch, entry):
-    """Both entry points accept an explicit tcp: endpoint and refuse uds:."""
+async def test_uds_starts_and_enforces_the_principal_in_both_entry_points(
+    monkeypatch, entry
+):
+    """Both entry points start with tcp: and with uds:; under uds: a Prismind
+    call built for the process has its principal enforced -- refused locally
+    with no principal, before any socket is opened (msg-3220 §2.2, msg-3223)."""
     monkeypatch.setenv("MAGICKIT_AUTH_DISABLED", "1")
+    import magickit.adapters.prismind as prismind_mod
     import magickit.main
     import magickit.mcp_server
+    from magickit.adapters.prismind import PrismindAdapter, PrismindPrincipalRefused
+    from magickit.adapters.prismind_factory import prismind_adapter, request_call_auth
 
     mod = magickit.mcp_server if entry == "mcp" else magickit.main
     create = mod.create_mcp_server if entry == "mcp" else mod.create_app
@@ -107,8 +114,17 @@ def test_startup_tcp_and_uds_endpoints_in_both_entry_points(monkeypatch, entry):
     assert create() is not None
     uds = Settings(prismind_endpoint="uds:/run/p.sock", prismind_peer_uid=4242)
     monkeypatch.setattr(mod, "get_settings", lambda: uds)
-    with pytest.raises(PrismindConfigError, match="uds: is not accepted yet"):
-        create()
+    assert create() is not None
+    assert prismind_mod._entry_point == ("mcp-tailnet" if entry == "mcp" else "api-web")
+
+    opened: list[object] = []
+    monkeypatch.setattr(PrismindAdapter, "_uds_streams", lambda self, hook, written=None: opened.append(hook))
+    adapter = prismind_adapter(uds, request_call_auth(uds))
+    assert adapter.endpoint.is_uds and adapter.auth is None
+    with pytest.raises(PrismindPrincipalRefused) as refused:
+        await adapter.call_tool("search_knowledge", {"query": "q"})
+    assert refused.value.reason == "principal_required"
+    assert opened == []
 
 
 def test_mcp_server_startup_refuses_conflicting_settings(monkeypatch):
