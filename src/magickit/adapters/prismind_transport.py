@@ -213,8 +213,11 @@ def _default_inner_backend() -> httpcore.AsyncNetworkBackend:
 async def _close_quietly(stream: httpcore.AsyncNetworkStream, path: str) -> None:
     """Close a socket that is being refused; a close error is logged only.
 
-    Shielded, so a cancellation that the refusal itself triggers (the
-    adapter's mismatch hook cancels the session) cannot leave it open.
+    The close is shielded against cancellation from an enclosing AnyIO
+    scope: for example, the session scope that the adapter's mismatch hook
+    cancels when *another* socket of the same session is refused. This
+    socket's own hook runs only after the close attempt (see the ``finally``
+    in ``connect_unix_socket``), so it is not what the shield is for.
     """
     try:
         with anyio.CancelScope(shield=True):
