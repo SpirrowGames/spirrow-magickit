@@ -275,7 +275,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     app.state.identity_sync_conclair = None
     if settings.conclair_identity_sync_enabled:
         from magickit.adapters.chatroom import ChatroomAdapter
-        from magickit.adapters.prismind import PrismindAdapter
+        from magickit.adapters.prismind_factory import prismind_adapter
         from magickit.core.identity_registry_sender import (
             IdentityRegistrySender,
             ProcessLock,
@@ -287,9 +287,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         conclair = ChatroomAdapter(
             base_url=settings.conclair_url, timeout=settings.conclair_timeout
         )
-        prismind = PrismindAdapter(
-            sse_url=settings.prismind_url, timeout=settings.prismind_timeout
-        )
+        # A background sender, not a request: no authenticated principal.
+        prismind = prismind_adapter(settings, None)
         sender = IdentityRegistrySender(
             source=prismind.list_identities,
             conclair=conclair,
@@ -354,6 +353,11 @@ def create_app() -> FastAPI:
         Configured FastAPI app.
     """
     settings = get_settings()
+    # Q-1 (r2 Obj-1-6): inconsistent Prismind endpoint settings stop startup
+    # here rather than at the first Prismind call.
+    from magickit.adapters.prismind_factory import check_startup_settings
+
+    check_startup_settings(settings)
 
     app = FastAPI(
         title="Spirrow-Magickit",

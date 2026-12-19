@@ -132,6 +132,11 @@ def create_mcp_server() -> FastMCP:
         Configured FastMCP server instance.
     """
     settings = get_settings()
+    # Q-1 (r2 Obj-1-6): inconsistent Prismind endpoint settings stop startup
+    # here rather than at the first Prismind call.
+    from magickit.adapters.prismind_factory import check_startup_settings
+
+    check_startup_settings(settings)
 
     # Configure logging
     configure_logging(
@@ -252,7 +257,7 @@ rather than calling individual services separately.""",
         "MCP server created",
         name="magickit",
         cognilens_url=settings.cognilens_url,
-        prismind_url=settings.prismind_url,
+        prismind_endpoint=settings.prismind_endpoint_resolved().display,
         lexora_url=settings.lexora_url,
     )
 
