@@ -4,15 +4,16 @@ T-magickit-asserts-prismind-principal r1 §3-2, r2 Obj-1-11. Outside
 ``adapters/prismind.py`` and ``adapters/prismind_factory.py``:
 
 - ``PrismindAdapter`` is imported only under ``if TYPE_CHECKING:`` and named
-  only in type-expression annotations (no call inside; a string only as the
-  whole annotation); any call, alias, tuple entry or ``getattr`` string
+  only bare in type-expression annotations (no call or ``p.PrismindAdapter``;
+  a string only as the whole annotation); any call, alias or ``getattr`` string
   fails (so the class cannot be constructed; F1's ``api/routes.py:460``).
   ``adapters/__init__.py`` may keep exactly the deprecated re-export.
 - ``prismind_url`` is read only in ``config.py`` and
   ``adapters/prismind_transport.py``.
 - ``prismind_adapter`` is only imported plainly and called by name, so every
   call is checked by ``site_ok``; only the process ``Settings`` can reach one
-  (``_settings_violations``).
+  (``_settings_violations``); a ``prismind*`` field is named only in
+  ``config.py`` (bar a log field), and a ``model_copy`` update is a literal.
 
 A syntactic check: it does not resolve names, so code built from strings,
 for example, is out of its reach.
@@ -34,6 +35,9 @@ FACTORY = "prismind_adapter"
 FACTORY_MODULES = {"magickit.adapters.prismind_factory", "magickit.adapters"}
 #: The names a site passes the process ``Settings`` under (see ``site_ok``).
 _SETTINGS_NAMES = {"settings", "_settings"}
+PRISMIND_FIELDS = {"prismind_url", "prismind_timeout", "prismind_endpoint", "prismind_peer_uid",
+                   "prismind_principal_users"}  # pinned to ``Settings`` below
+_LOG_CALLS = {"debug", "info", "warning", "error", "exception"}
 
 
 #: An annotation is exempt only if built from these (no call, walrus, ...).
@@ -47,7 +51,8 @@ def _annotation_nodes(tree: ast.AST) -> set[int]:
 
     def mark(node: ast.AST | None) -> None:
         if node is not None and all(isinstance(n, _TYPE_EXPR) for n in ast.walk(node)):
-            ids.update(id(n) for n in ast.walk(node) if n is node or not isinstance(n, ast.Constant))
+            ids.update(id(n) for n in ast.walk(node) if (n is node or not isinstance(n, ast.Constant))
+                       and getattr(n, "attr", 0) != CLASS)  # ``p.PrismindAdapter`` is runtime
 
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -101,8 +106,8 @@ def _mentions_class(node: ast.AST) -> bool:
 def violations(source: str, rel: str) -> list[str]:
     tree = ast.parse(source)
     found: list[str] = []
-    typed = _annotation_nodes(tree) | _type_checking_nodes(tree)
     tc = _type_checking_nodes(tree)
+    typed = _annotation_nodes(tree) | tc
     if rel not in CLASS_ALLOWED:
         export = _package_export_nodes(tree) if rel == PACKAGE_INIT else set()
         for node in ast.walk(tree):
@@ -180,10 +185,15 @@ def _settings_violations(tree: ast.AST, rel: str, typing_only: set[int]) -> list
                 isinstance(up, ast.Attribute) and not up.attr.startswith("prismind")
             ):
                 found.append(f"{rel}:{line}: Settings built")
-            elif name in ("model_copy", "model_construct") and "settings" in ast.unparse(
-                getattr(f, "value", f)
-            ).lower():
-                found.append(f"{rel}:{line}: {name}() of settings")
+            elif name in ("model_copy", "model_construct") and any(
+                k.arg is None or k.arg == "update" and not isinstance(k.value, ast.Dict) for k in node.keywords
+            ):
+                found.append(f"{rel}:{line}: {name}() with an opaque update")
+            for k in node.keywords:  # bar a log field, as in ``mcp_server.py``
+                if k.arg in PRISMIND_FIELDS and name not in _LOG_CALLS:
+                    found.append(f"{rel}:{line}: {k.arg}= passed")
+        elif isinstance(node, ast.Constant) and node.value in PRISMIND_FIELDS:
+            found.append(f"{rel}:{line}: {node.value!r} named")  # an update key, setattr, ...
         elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store):
             if node.attr.startswith("prismind"):
                 found.append(f"{rel}:{line}: {node.attr} set")
@@ -212,6 +222,9 @@ def _src_files() -> dict[str, str]:
 
 
 def test_src_builds_prismind_adapters_only_through_the_factory():
+    from magickit.config import Settings
+
+    assert PRISMIND_FIELDS == {f for f in Settings.model_fields if f.startswith("prismind")}
     assert [v for rel, text in _src_files().items() for v in violations(text, rel)] == []
 
 
@@ -247,7 +260,7 @@ def factory_call_sites(files: dict[str, str] | None = None) -> list[tuple[str, a
         for child in ast.iter_child_nodes(node):
             visit(child, rel, func)
 
-    for rel, text in (files or _src_files()).items():
+    for rel, text in (_src_files() if files is None else files).items():
         if rel != "adapters/prismind_factory.py":
             visit(ast.parse(text), rel, "<module>")
     return out
@@ -346,7 +359,7 @@ def _bad(src: str, rel: str = "mcp/tools/x.py") -> list[str]:
         # ...and a site cannot hold other settings.
         "settings = Settings()\n" + SITE,
         "def g(settings=Settings()): ...\n" + SITE,
-        "s = get_settings().model_copy(update={})\n" + SITE,
+        "s = get_settings().model_copy(**kw)\n" + SITE,
         "def g(settings):\n    settings.prismind_endpoint = 'tcp:x'\n" + SITE,
         "def g():\n    settings = load()\n" + SITE,
         "from x import other as settings\n" + SITE,
@@ -358,6 +371,14 @@ def _bad(src: str, rel: str = "mcp/tools/x.py") -> list[str]:
         "S = Settings\n",
         "import magickit.adapters.prismind as p\nx: capture(getattr(p, 'PrismindAdapter'))\n",
         TC + "x: capture(PrismindAdapter)\n",
+        # #203 gate r4 Obj-4-1, Obj-4-2.
+        "from magickit.config import get_settings\n" + SITE.replace("f()", "f(settings)")
+        + "def run():\n    cfg = get_settings()\n    return f(cfg.model_copy(update={'prismind_endpoint': ''}))\n",
+        "def run(cfg, u):\n    return cfg.model_copy(update=u)\n",
+        "type(cfg)(prismind_endpoint='')\n",
+        "setattr(cfg, 'prismind_url', '')\n",
+        "import magickit.adapters.prismind as p\nx: p.PrismindAdapter\n"
+        "adapter = __annotations__['x']('http://legacy:8112')\n",
     ],
 )
 def test_guard_catches(src):
