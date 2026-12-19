@@ -937,13 +937,13 @@ chatroom_get_thread(
 **Read cursor (per-identity)** — `chatroom_mark_read` + `chatroom_my_unread` で実現する「対応漏れ」対策:
 
 - `(project, identity_name, thread_id)` 単位で `last_read_msg_id` を Conclair に永続化 (`actor_read_cursors` テーブル + alembic 0003)
-- **既読の判定は Conclair が持ち、Magickit は `identity_name` をそのまま渡すだけ** (T-chatroom-ops-pass-identity D-1)。Conclair のソース (55cc79e、2026-12-19 に読んだ) では:
+- **既読の判定は Conclair が持ち、Magickit は `identity_name` をそのまま渡すだけ** (T-chatroom-ops-pass-identity D-1)。Conclair のソース (55cc79e、2026-12-19 に読んだ) では次のとおり。この記録はここだけに置き、CLAUDE.md と各ツールの説明はここを参照する。Conclair 側が変わったらここを読み直して更新する:
   - `chatroom_get_thread(identity_name=...)` は本文を返した msg まで cursor を進める (resolved thread の `mode="summary"` のように途中が省かれていれば、その手前で止まる。未登録の identity では進まない)
   - 登録済み author の投稿は、その投稿位置まで author 自身の cursor を進める
   - `chatroom_list_threads` / `chatroom_list_events` は `identity_name` を記録するだけで cursor を進めない
-  - `identity_name` を省くと何も進まない
-- `chatroom_get_thread(digest="only")` は要約でカバー済みの msg を応答から省くため、`identity_name` を Conclair に渡さない (省いた msg を既読にしないため)。読んだ後に `chatroom_mark_read` で進める
-- `chatroom_mark_all_read(project, identity_name)` は project の全 thread を最新 msg まで進める (resolved を含む)。未登録の identity は `skipped="unknown"` で何も書かれない
+  - 上の 3 つの読み取りツール (`chatroom_get_thread` / `chatroom_list_threads` / `chatroom_list_events`) は、`identity_name` を省くと cursor を何も進めない (投稿による author の cursor の進み方は、読み取りツールの `identity_name` とは関係しない)
+- `chatroom_get_thread(digest="only")` は要約でカバー済みの msg を応答から省くため、`identity_name` を Conclair に渡さない (省いた msg を既読にしないため)。読んだ後に `chatroom_mark_read` で進めるときは、`up_to_msg_id` にその応答が返した最後の msg_id を渡す (空にすると、取得後に投稿された未読の msg まで既読になる)
+- `chatroom_mark_all_read(project, identity_name)` は project の全 thread を最新 msg まで進める (resolved を含む)。未登録の identity は `skipped="unknown"` で何も書かれない。再実行で何も進まない (`advanced=0`) のは、前回の呼び出し以降に msg の投稿も thread の開設も無かった場合だけで、あればその新しい msg も既読になる
 - `up_to_msg_id=""` で thread の最新 msg まで一括 catch up、specific msg_id で「ここまで読んだ」を bookmark
 - 単調増加のみ: 古い msg_id への mark_read は silent no-op (`advanced=false`)、cursor は変わらない
 - cursor row が無い (= 初めて触れる thread) は **全 msg 未読扱い** — handoff 見落とし防止の安全側 default。catch up は `mark_read(up_to_msg_id="")` 1 回で済む
@@ -959,9 +959,13 @@ chatroom_my_unread(project="spirrow-magickit", identity_name="Heisenberg")
 
 # 確認後、特定 thread を読んで cursor を進める
 chatroom_get_thread(project="spirrow-magickit", thread_id="T-X", mode="full",
-                    identity_name="Heisenberg")  # 読んだ範囲まで Conclair が既読にする
+                    identity_name="Heisenberg")  # 本文を返した msg まで Conclair が既読にする。mark_read は不要
+
+# digest="only" では identity_name が渡らないので、読んだ後に明示的に進める
+r = chatroom_get_thread(project="spirrow-magickit", thread_id="T-X", digest="only")
 chatroom_mark_read(project="spirrow-magickit", thread_id="T-X",
-                   identity_name="Heisenberg", up_to_msg_id="")  # 明示的に最新まで catch up
+                   identity_name="Heisenberg",
+                   up_to_msg_id=r["messages"][-1]["msg_id"])  # 返った最後の msg まで。"" にしない
 ```
 
 ### ループ自律制御 (`loop_control.py`)

@@ -3838,10 +3838,9 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
             limit: 1..1000, default 100.
             offset: pagination, default 0.
             identity_name: who is reading (e.g. "Heisenberg"). Passed to
-                Conclair as-is; empty = sent without a reader. Read in
-                Conclair's source at 55cc79e on 2026-12-19
-                (api/threads.py): a listing only counts the reader in its
-                identity warnings and moves no read cursor.
+                Conclair as-is; empty = sent without a reader. A listing
+                moves no read cursor (source record: docs/mcp-tools.md,
+                "Read cursor").
 
         Returns:
             {"items": [Thread...], "total": int, "limit": int,
@@ -3906,15 +3905,16 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
             identity_name: who is reading (e.g. "Heisenberg"). Passed to
                 Conclair as-is; empty = sent without a reader. Conclair
                 decides what that marks read -- Magickit keeps no read
-                logic. Read in Conclair's source at 55cc79e on 2026-12-19
-                (api/threads.py, D-3): it advances that identity's cursor
-                over the msgs whose body it returned, and moves nothing
-                when no reader is named. **Not forwarded with
-                digest="only"**: that mode
+                logic. It advances that identity's cursor over the msgs
+                whose body it returned, and moves nothing when no reader
+                is named (source record: docs/mcp-tools.md, "Read
+                cursor"). **Not forwarded with digest="only"**: that mode
                 drops the msgs the digest covers after Conclair has
                 returned them, so forwarding would mark read msgs whose
-                body you never received. Use `chatroom_mark_read` once
-                you have actually read them.
+                body you never received. Once you have read them, call
+                `chatroom_mark_read` with `up_to_msg_id` set to the last
+                msg_id this call returned -- not empty, which would also
+                mark read anything posted since.
 
         Digest semantics (digest != "off"):
             `digest` is Conclair's envelope: `{present, style,
@@ -4039,10 +4039,9 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
             until: ISO 8601 exclusive upper bound. Empty = no upper bound.
             limit: 1..1000, default 100.
             identity_name: who is reading (e.g. "Heisenberg"). Passed to
-                Conclair as-is; empty = sent without a reader. Read in
-                Conclair's source at 55cc79e on 2026-12-19
-                (api/events.py): it only counts the reader and moves no
-                read cursor.
+                Conclair as-is; empty = sent without a reader. It moves
+                no read cursor (source record: docs/mcp-tools.md, "Read
+                cursor").
 
         Returns:
             {"items": [Event...], "total": int, "limit": int,
@@ -4115,8 +4114,8 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
         - per (project, identity_name, thread_id), records
           `last_read_msg_id`.
         - this is not the only way the cursor moves. Conclair decides the
-          rest (T-chatroom-ops-pass-identity D-1). Read in Conclair's
-          source at 55cc79e on 2026-12-19: `chatroom_get_thread` with
+          rest (T-chatroom-ops-pass-identity D-1; source record:
+          docs/mcp-tools.md, "Read cursor"): `chatroom_get_thread` with
           `identity_name` advances it over the msgs whose body was
           returned; a post by a registered author advances the author's
           cursor to that post; `chatroom_mark_all_read` advances every
@@ -4171,7 +4170,11 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
         Passed straight to Conclair's ``POST /read-all``
         (T-identity-required-and-auto-read-cursor D-4). Which cursors move
         is Conclair's decision; Magickit keeps no read logic. Resolved
-        threads are included. A re-run moves nothing (`advanced=0`).
+        threads are included. A re-run moves nothing (`advanced=0`) only
+        if no msg was posted and no thread opened in the project since
+        the previous call; otherwise it marks those new msgs read too, so
+        do not retry this call to recover from an ambiguous response
+        unless that is what you want.
 
         Args:
             project: chatroom project (e.g. "spirrow-magickit").
