@@ -291,9 +291,11 @@ def test_a_non_bool_enabled_loads_as_false(tmp_path: Any, value: str) -> None:
 def test_a_well_formed_principals_block_is_loaded(tmp_path: Any) -> None:
     settings = _load(
         tmp_path,
-        f"system_alert_self_close:\n  principals:\n    orchestrator: {PRINCIPAL}\n",
+        f"system_alert_self_close:\n  principals:\n    orchestrator: {PRINCIPAL}\n"
+        f"  confined_principals: [{PRINCIPAL}]\n",
     )
     assert settings.system_alert_self_close_principals == {AUTHOR: PRINCIPAL}
+    assert settings.system_alert_self_close_confined_principals == [PRINCIPAL]
 
 
 @pytest.mark.parametrize(
@@ -406,6 +408,7 @@ def _settings(
     enabled: Any = True,
     gate_enabled: bool = True,
     principals: dict[str, str] | None = None,
+    confined: list[str] | None = None,
 ) -> Settings:
     settings = Settings(
         conclair_url="http://localhost:8115",
@@ -415,6 +418,10 @@ def _settings(
         naysayer_identities=["Einstein"],
         system_alert_self_close_principals=(
             {AUTHOR: PRINCIPAL} if principals is None else principals
+        ),
+        # A bound principal must be confined (design v0.4 Obj-2-1).
+        system_alert_self_close_confined_principals=(
+            [PRINCIPAL] if confined is None else confined
         ),
     )
     # Set after construction so a non-bool value reaches the wrapper as is,
@@ -676,7 +683,9 @@ async def test_an_author_with_a_closing_role_is_untouched() -> None:
     )
     spy = MagicMock(wraps=assess_system_alert_self_close)
     with patch.object(chatroom_tools, "assess_system_alert_self_close", spy):
-        result, _ = await _close(prismind=prismind)
+        # An ordinary (unconfined) caller: a confined one could not take an
+        # ordinary close at all (tests/unit/test_confined_principal.py).
+        result, _ = await _close(prismind=prismind, principal="google:integrator@example.com")
     assert result["thread"]["status"] == "resolved"
     spy.assert_not_called()
 
