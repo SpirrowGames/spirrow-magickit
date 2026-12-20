@@ -1,5 +1,6 @@
 """API routes for Magickit."""
 
+import os
 import time
 from typing import Any
 
@@ -22,6 +23,7 @@ from magickit.api.models import (
     TaskResponse,
     TaskStatus,
 )
+from magickit import runtime_identity
 from magickit.config import Settings
 from magickit.core.task_queue import TaskQueue
 from magickit.utils.logging import get_logger
@@ -499,6 +501,9 @@ async def health_check() -> HealthResponse:
         version="0.1.0",
         uptime_seconds=uptime,
         services=services,
+        pid=os.getpid(),  # live: see runtime_identity docstring
+        revision=runtime_identity.STARTUP.revision,
+        module_path=runtime_identity.STARTUP.module_path,
     )
 
 

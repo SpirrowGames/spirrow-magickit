@@ -1,0 +1,8 @@
+{
+  "abi": "cp312",
+  "glibc": "2.39",
+  "implementation": "cpython",
+  "machine": "x86_64",
+  "python_full_version": "3.12.3",
+  "sys_platform": "linux"
+}

@@ -157,6 +157,12 @@ class HealthResponse(BaseModel):
     version: str
     uptime_seconds: float
     services: list[ServiceHealth]
+    # Runtime identity (T-magickit-runs-as-dedicated-service-user r7 §F5):
+    # compared by the operator with MainPID, the drop-in's slot REVISION and
+    # the requested sha. ``revision``/``module_path`` are None outside a slot.
+    pid: int | None = None
+    revision: str | None = None
+    module_path: str | None = None
 
 
 # === Statistics Models ===
