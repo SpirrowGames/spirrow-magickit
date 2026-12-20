@@ -64,7 +64,7 @@ async def _handoff(
     tools: dict[str, Any], end_session_return: Any, **call: Any
 ) -> tuple[dict[str, Any], AsyncMock]:
     """Run ``handoff`` against a stubbed adapter; return (response, end_session mock)."""
-    with patch.object(session_tools, "PrismindAdapter") as MockAdapter:
+    with patch.object(session_tools, "prismind_adapter") as MockAdapter:
         inst = MockAdapter.return_value
         inst.end_session = AsyncMock(return_value=end_session_return)
         inst.add_knowledge = AsyncMock()
@@ -121,7 +121,7 @@ class TestHandoffReceiptRecordsPersistence:
 
     @pytest.mark.asyncio
     async def test_end_session_exception_reports_persisted_none(self, tools):
-        with patch.object(session_tools, "PrismindAdapter") as MockAdapter:
+        with patch.object(session_tools, "prismind_adapter") as MockAdapter:
             MockAdapter.return_value.end_session = AsyncMock(
                 side_effect=RuntimeError("boom")
             )
@@ -164,7 +164,7 @@ class TestHandoffRejectsBrokenBlockers:
         self, tools, value
     ):
         """6 + 8: ToolError, marker present, nothing called."""
-        with patch.object(session_tools, "PrismindAdapter") as MockAdapter:
+        with patch.object(session_tools, "prismind_adapter") as MockAdapter:
             inst = MockAdapter.return_value
             inst.end_session = AsyncMock(return_value={"saved_to": ["m"]})
             inst.add_knowledge = AsyncMock()
@@ -197,7 +197,7 @@ class TestCheckpointRejectionsCarryTheMarker:
         ],
     )
     async def test_9_checkpoint_rejection_marker(self, tools, call):
-        with patch.object(session_tools, "PrismindAdapter") as MockAdapter:
+        with patch.object(session_tools, "prismind_adapter") as MockAdapter:
             inst = MockAdapter.return_value
             inst.save_session = AsyncMock(return_value={"saved_to": ["m"]})
             with pytest.raises(ToolError) as excinfo:
@@ -217,7 +217,7 @@ class TestHandoffAtTheMcpBoundary:
 
         server = FastMCP("t")
         session_tools.register_tools(server, settings)
-        with patch.object(session_tools, "PrismindAdapter") as MockAdapter:
+        with patch.object(session_tools, "prismind_adapter") as MockAdapter:
             inst = MockAdapter.return_value
             inst.end_session = AsyncMock(return_value={"saved_to": ["m"]})
             async with Client(server) as client:

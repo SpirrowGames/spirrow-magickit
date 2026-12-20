@@ -13,7 +13,7 @@ from fastmcp import FastMCP
 
 from magickit.adapters.chatroom import ChatroomAdapter
 from magickit.adapters.cognilens import CognilensAdapter
-from magickit.adapters.prismind import PrismindAdapter
+from magickit.adapters.prismind_factory import prismind_adapter
 from magickit.adapters.lexora import LexoraAdapter
 from magickit.config import Settings
 from magickit.mcp.github_dispatch import upstream_health as _github_upstream_health
@@ -166,11 +166,12 @@ async def _check_cognilens(settings: Settings) -> dict[str, Any]:
 async def _check_prismind(settings: Settings) -> dict[str, Any]:
     """Check Prismind service health."""
     start = asyncio.get_event_loop().time()
+    # The probed adapter's endpoint; a build failure is reported, not re-raised
+    # (tests/unit/test_prismind_factory.py::test_health_reports_unresolved_endpoint).
+    url = "<unresolved>"
     try:
-        adapter = PrismindAdapter(
-            sse_url=settings.prismind_url,
-            timeout=settings.prismind_timeout,
-        )
+        adapter = prismind_adapter(settings, None)
+        url = adapter.endpoint.display
         healthy = await adapter.health_check()
         elapsed = asyncio.get_event_loop().time() - start
 
@@ -179,14 +180,14 @@ async def _check_prismind(settings: Settings) -> dict[str, Any]:
             return {
                 "status": "healthy",
                 "response_time_ms": round(elapsed * 1000, 2),
-                "url": settings.prismind_url,
+                "url": url,
                 "available_tools": tools,
             }
         else:
             return {
                 "status": "unhealthy",
                 "response_time_ms": round(elapsed * 1000, 2),
-                "url": settings.prismind_url,
+                "url": url,
                 "error": "Health check returned false",
             }
     except Exception as e:
@@ -194,7 +195,7 @@ async def _check_prismind(settings: Settings) -> dict[str, Any]:
         return {
             "status": "error",
             "response_time_ms": round(elapsed * 1000, 2),
-            "url": settings.prismind_url,
+            "url": url,
             "error": str(e),
         }
 

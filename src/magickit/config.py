@@ -3,13 +3,16 @@
 import functools
 import logging
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import yaml
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from magickit.core.tierc_rules_source import DEFAULT_PATH as TIERC_DEFAULT_PATH
+
+if TYPE_CHECKING:
+    from magickit.adapters.prismind_transport import PrismindEndpoint
 
 _config_logger = logging.getLogger(__name__)
 
@@ -69,6 +72,29 @@ class Settings(BaseSettings):
 
     prismind_url: str = Field(default="http://localhost:8002")
     prismind_timeout: float = Field(default=360.0)
+    # T-magickit-asserts-prismind-principal Q-1 (r1 §3-1/§3-4, r2 Obj-1-6).
+    # ``tcp:<url>`` or ``uds:<path>``; empty means ``tcp:<prismind_url>``.
+    # Resolved only by ``prismind_endpoint_resolved()``; in UDS mode
+    # ``prismind_url`` is not read anywhere.
+    prismind_endpoint: str = Field(default="")
+    # The uid Prismind's socket must answer with (SO_PEERCRED). Required in
+    # UDS mode; neither 0 nor this process's own uid.
+    prismind_peer_uid: int | None = Field(default=None)
+    # Authenticated principal (``google:<email>``) -> Prismind user. Exact
+    # match only; an unmapped principal carries no principal at all.
+    prismind_principal_users: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("prismind_peer_uid", mode="before")
+    @classmethod
+    def _peer_uid_not_bool(cls, v: Any) -> Any:
+        """Refuse ``true``/``false``: lax int coercion would make ``true`` uid 1.
+
+        Numeric strings (from the environment) still validate as ints.
+        Pinned by tests/unit/test_prismind_settings.py::test_peer_uid_bool_refused.
+        """
+        if isinstance(v, bool):
+            raise ValueError("prismind_peer_uid must be an integer uid, not a boolean")
+        return v
 
     unrealwise_url: str = Field(default="http://localhost:8005")
     unrealwise_timeout: float = Field(default=120.0)
@@ -84,6 +110,30 @@ class Settings(BaseSettings):
     # ``chatroom_relay_post``, and confined to it (M-4). Empty: every relay
     # is refused (fail-closed).
     chatroom_relay_principal: str = Field(default="")
+    # T-oauth-principal-allowlist (design v6 msg-3064): path of the host file
+    # listing the ``google:<email>`` principals the OAuth instance accepts,
+    # one per line, read on every MCP request (magickit.mcp.principal_allowlist).
+    # Empty: the eight allowlist-protected MCP methods are refused for every
+    # principal (fail-closed); token issuance and the other MCP methods are
+    # outside the allowlist's guarantee. Production
+    # points it at /etc/magickit/oauth-principals
+    # (docs/runbooks/principal-offboarding.md).
+    oauth_principals_file: str = Field(default="")
+
+    # T-chatroom-ops-pass-identity PR-A1: the registry sender
+    # (core/identity_registry_sender.py). Off by default. Turning it on is a
+    # production config change made on ONE instance only, after Conclair's
+    # requests 1/2 and Magickit's PR-A3 are live, on Takahito's instruction
+    # (design v0.6 Obj-5-1, v0.7 Obj-6-6 / ADR-24).
+    conclair_identity_sync_enabled: bool = Field(default=False)
+    # Persisted ``{generation, sha256}``; the OS lock file is ``<path>.lock``.
+    conclair_identity_sync_state_path: str = Field(
+        default="data/conclair_identity_sync.json"
+    )
+    # Change-detection interval (not a sync-completion guarantee) and the
+    # periodic resend interval of Conclair #44's sender contract.
+    conclair_identity_sync_poll_seconds: float = Field(default=30.0, gt=0)
+    conclair_identity_sync_resend_seconds: float = Field(default=600.0, gt=0)
 
     # spirrow-codepyxis T-codepyxis-v1 stage 3: CodePyxis's Unix socket
     # (``magickit.mcp.tools.codepyxis``). Empty: the seven codepyxis_* tools
@@ -232,6 +282,68 @@ class Settings(BaseSettings):
     # admitted until a person configures it. Pinned by
     # tests/unit/test_system_alert_self_close.py::test_a_malformed_principals_block_is_refused.
     system_alert_self_close_principals: dict[str, str] = Field(default_factory=dict)
+
+    # ``confined_principals`` (design T-system-alert-self-close-carve-out v0.4
+    # Obj-2-1, v0.5 Obj-3-1): verified principals that are confined, always,
+    # to the self-close carve-out. Their credential may call
+    # ``chatroom_close_thread`` and nothing else (no other tool, resource or
+    # prompt: ``magickit.mcp.confined_principal``), and inside that tool only
+    # a close the carve-out admitted goes through. The confinement does not
+    # depend on ``enabled`` or on ``principals``, so disabling the carve-out
+    # or dropping a principal from ``principals`` never turns its credential
+    # back into an ordinary one. Empty by default: nobody is confined and
+    # nothing changes. Two combinations are load errors (``_self_close_
+    # principals_are_confined`` below): a ``principals`` value that is not
+    # listed here, and an entry equal to ``chatroom_relay_principal``.
+    # Pinned by
+    # tests/unit/test_confined_principal.py::test_a_bound_principal_that_is_not_confined_is_a_load_error
+    # and ::test_a_confined_relay_principal_is_a_load_error.
+    #
+    # What load errors cannot guard: restoring a config without this entry,
+    # or a binary older than this field, while the principal can still
+    # authenticate. The runbook forbids both
+    # (docs/runbooks/system-alert-self-close-confinement.md).
+    system_alert_self_close_confined_principals: list[str] = Field(default_factory=list)
+
+    @field_validator("system_alert_self_close_confined_principals", mode="before")
+    @classmethod
+    def _self_close_confined_are_well_formed(cls, value: Any) -> Any:
+        if type(value) is not list:
+            raise ValueError(
+                "system_alert_self_close.confined_principals must be a list of "
+                f"verified principals, not {type(value).__name__}."
+            )
+        for item in value:
+            if type(item) is not str or not item or any(c.isspace() for c in item):
+                raise ValueError(
+                    f"system_alert_self_close.confined_principals entry {item!r} "
+                    "must be a non-empty principal without whitespace."
+                )
+        return value
+
+    @model_validator(mode="after")
+    def _self_close_principals_are_confined(self) -> "Settings":
+        confined = set(self.system_alert_self_close_confined_principals)
+        unconfined = sorted(
+            closer
+            for closer, principal in self.system_alert_self_close_principals.items()
+            if principal not in confined
+        )
+        if unconfined:
+            raise ValueError(
+                "system_alert_self_close.principals binds "
+                f"{unconfined} to a principal that is not in "
+                "system_alert_self_close.confined_principals; a principal that "
+                "may use the carve-out must be confined to it."
+            )
+        relay = self.chatroom_relay_principal
+        if relay and relay in confined:
+            raise ValueError(
+                "system_alert_self_close.confined_principals may not contain "
+                "chatroom_relay_principal; the relay credential and the "
+                "sweeper credential must be different principals."
+            )
+        return self
 
     @field_validator("system_alert_self_close_principals", mode="before")
     @classmethod
@@ -888,6 +1000,22 @@ class Settings(BaseSettings):
         ]
     )
 
+    def prismind_endpoint_resolved(self) -> "PrismindEndpoint":
+        """The one Prismind endpoint in force (raises ``PrismindConfigError``).
+
+        ``prismind_url`` counts as set when it came from YAML, the environment
+        or a constructor argument -- not when it is the default. Pinned by
+        tests/unit/test_prismind_settings.py.
+        """
+        from magickit.adapters.prismind_transport import resolve_prismind_endpoint
+
+        return resolve_prismind_endpoint(
+            prismind_endpoint=self.prismind_endpoint,
+            prismind_url=self.prismind_url,
+            prismind_url_explicit="prismind_url" in self.model_fields_set,
+            prismind_peer_uid=self.prismind_peer_uid,
+        )
+
     @classmethod
     def from_yaml(cls, config_path: str | Path) -> "Settings":
         """Load settings from a YAML config file.
@@ -925,6 +1053,13 @@ class Settings(BaseSettings):
                 if cfg:
                     flat_config[f"{name}_url"] = cfg.get("url")
                     flat_config[f"{name}_timeout"] = cfg.get("timeout")
+            # Prismind's principal socket (Q-1); absent keys keep the defaults.
+            if prismind_cfg := services.get("prismind"):
+                flat_config["prismind_endpoint"] = prismind_cfg.get("endpoint")
+                flat_config["prismind_peer_uid"] = prismind_cfg.get("peer_uid")
+                flat_config["prismind_principal_users"] = prismind_cfg.get(
+                    "principal_users"
+                )
 
         # Database settings
         if database := yaml_config.get("database"):
@@ -1028,6 +1163,7 @@ class Settings(BaseSettings):
                 ("closers", "system_alert_self_close_closers"),
                 ("kinds", "system_alert_self_close_kinds"),
                 ("principals", "system_alert_self_close_principals"),
+                ("confined_principals", "system_alert_self_close_confined_principals"),
             ):
                 if yaml_key in self_close:
                     if self_close.get(yaml_key) is None:
@@ -1147,6 +1283,18 @@ class Settings(BaseSettings):
                 flat_config["codepyxis_socket"] = codepyxis_cfg.get("socket") or ""
             if "timeout" in codepyxis_cfg:
                 flat_config["codepyxis_timeout"] = codepyxis_cfg.get("timeout")
+
+        # Registry sender (T-chatroom-ops-pass-identity PR-A1). Keys are
+        # copied only when present; ``enabled: false`` survives the None-strip.
+        if (sync_cfg := yaml_config.get("identity_sync")) is not None:
+            for yaml_key, fld in (
+                ("enabled", "conclair_identity_sync_enabled"),
+                ("state_path", "conclair_identity_sync_state_path"),
+                ("poll_seconds", "conclair_identity_sync_poll_seconds"),
+                ("resend_seconds", "conclair_identity_sync_resend_seconds"),
+            ):
+                if yaml_key in sync_cfg:
+                    flat_config[fld] = sync_cfg.get(yaml_key)
 
         # Chatroom ページ。キーがあるときだけ写す (無ければ上の既定値)。
         if (chat_view := yaml_config.get("chatroom_view")) is not None:

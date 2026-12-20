@@ -51,162 +51,39 @@ def tools(settings: Settings) -> dict[str, Any]:
 
 
 class TestUpsertIdentityTool:
-    """upsert_identity MCP wrapper forwards through to PrismindAdapter.
+    """upsert_identity refuses every call (Q-2b, T-magickit-asserts-prismind-principal).
 
-    Shape locked by msg-002 §1.1 / msg-005 D-5 (α): independence_class is
-    required, allowed_roles is required unless keep_allowed_roles=True.
-    ``embodiment`` was removed by T-adr12-step3-embodiment-column-drop G2'.
+    Until msg-3370 the wrapper forwarded to PrismindAdapter; it now refuses
+    before an adapter is built, whatever the payload. The entry-point level
+    checks (both MCP instances, every Prismind call counted) are in
+    tests/unit/test_upsert_identity_refused.py.
     """
 
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"identity_name": "Heisenberg", "independence_class": "main-chain",
+             "allowed_roles": ["proposer", "reviewer"], "persona_description": "H", "user": "u"},
+            {"identity_name": "Heisenberg", "independence_class": "main-chain",
+             "keep_allowed_roles": True},
+            {"identity_name": "", "independence_class": "main-chain", "allowed_roles": ["proposer"]},
+            {"identity_name": "Fermi", "independence_class": "human",
+             "allowed_roles": ["product_owner"]},
+        ],
+    )
     @pytest.mark.asyncio
-    async def test_forwards_fields_and_returns_payload(self, tools):
-        upstream = {
-            "success": True,
-            "identity": {
-                "identity_name": "Heisenberg",
-                "user": "u",
-                "allowed_roles": ["proposer", "reviewer"],
-                "independence_class": "main-chain",
-                "persona_description": "Heisenberg",
-            },
-            "created": True,
-            "message": "ok",
+    async def test_every_call_is_refused_without_an_adapter(self, tools, kwargs):
+        with patch.object(session_tools, "prismind_adapter") as MockAdapter:
+            result = await tools["upsert_identity"](**kwargs)
+            MockAdapter.assert_not_called()
+
+        assert result == {
+            "success": False,
+            "identity": None,
+            "created": False,
+            "message": session_tools.IDENTITY_WRITE_REFUSAL_MESSAGE,
+            "error_type": "identity_write_not_available",
         }
-
-        with patch.object(session_tools, "PrismindAdapter") as MockAdapter:
-            inst = MockAdapter.return_value
-            inst.upsert_identity = AsyncMock(return_value=upstream)
-
-            result = await tools["upsert_identity"](
-                identity_name="Heisenberg",
-                independence_class="main-chain",
-                allowed_roles=["proposer", "reviewer"],
-                persona_description="Heisenberg",
-                user="u",
-            )
-
-            inst.upsert_identity.assert_awaited_once()
-            kwargs = inst.upsert_identity.call_args.kwargs
-            assert kwargs["identity_name"] == "Heisenberg"
-            assert "embodiment" not in kwargs
-            assert kwargs["independence_class"] == "main-chain"
-            assert kwargs["allowed_roles"] == ["proposer", "reviewer"]
-            # Non-empty persona_description forwarded as-is
-            assert kwargs["persona_description"] == "Heisenberg"
-            assert kwargs["user"] == "u"
-            # keep_allowed_roles default False is forwarded explicitly
-            assert kwargs["keep_allowed_roles"] is False
-
-        assert result["success"] is True
-        assert result["created"] is True
-        assert result["identity"]["allowed_roles"] == ["proposer", "reviewer"]
-        assert result["message"] == "ok"
-
-    @pytest.mark.asyncio
-    async def test_empty_persona_description_becomes_none(self, tools):
-        """Empty persona_description default is forwarded as None so upstream preserves."""
-        with patch.object(session_tools, "PrismindAdapter") as MockAdapter:
-            inst = MockAdapter.return_value
-            inst.upsert_identity = AsyncMock(
-                return_value={"success": True, "created": False, "identity": {}}
-            )
-
-            await tools["upsert_identity"](
-                identity_name="Heisenberg",
-                independence_class="main-chain",
-                allowed_roles=["proposer"],
-            )
-
-            kwargs = inst.upsert_identity.call_args.kwargs
-            # None lets Prismind preserve existing persona_description; ""
-            # would overwrite it.
-            assert kwargs["persona_description"] is None
-
-    @pytest.mark.asyncio
-    async def test_keep_allowed_roles_forwarded(self, tools):
-        """keep_allowed_roles=True is forwarded to the adapter."""
-        with patch.object(session_tools, "PrismindAdapter") as MockAdapter:
-            inst = MockAdapter.return_value
-            inst.upsert_identity = AsyncMock(
-                return_value={"success": True, "created": False, "identity": {}}
-            )
-
-            await tools["upsert_identity"](
-                identity_name="Heisenberg",
-                independence_class="main-chain",
-                keep_allowed_roles=True,
-            )
-
-            kwargs = inst.upsert_identity.call_args.kwargs
-            assert kwargs["keep_allowed_roles"] is True
-            # allowed_roles omitted (None) -- upstream uses keep flag
-            assert kwargs["allowed_roles"] is None
-
-    @pytest.mark.asyncio
-    async def test_empty_identity_name_fails_fast(self, tools):
-        """Empty identity_name returns an error without hitting the adapter."""
-        with patch.object(session_tools, "PrismindAdapter") as MockAdapter:
-            inst = MockAdapter.return_value
-            inst.upsert_identity = AsyncMock()
-
-            result = await tools["upsert_identity"](
-                identity_name="",
-                independence_class="main-chain",
-                allowed_roles=["proposer"],
-            )
-
-            inst.upsert_identity.assert_not_called()
-            assert result["success"] is False
-            assert result["identity"] is None
-            assert result["created"] is False
-
-    @pytest.mark.asyncio
-    async def test_adapter_exception_becomes_failure_dict(self, tools):
-        """A raised exception is converted to {success: False, ...}."""
-        with patch.object(session_tools, "PrismindAdapter") as MockAdapter:
-            inst = MockAdapter.return_value
-            inst.upsert_identity = AsyncMock(side_effect=RuntimeError("boom"))
-
-            result = await tools["upsert_identity"](
-                identity_name="Heisenberg",
-                independence_class="main-chain",
-                allowed_roles=["proposer"],
-            )
-
-            assert result["success"] is False
-            assert result["created"] is False
-            assert "boom" in result["message"]
-
-    @pytest.mark.asyncio
-    async def test_upstream_envelope_surfaced_to_caller(self, tools):
-        """When the adapter returns the upstream error_type envelope (D-7 i),
-        the wrapper surfaces both the human-readable message and the
-        structured error_type / details so callers can branch on the
-        error class without parsing the text. Pinned by Einstein F-01 +
-        msg-010 D-9."""
-        envelope = {
-            "error_type": "UpstreamValidationError",
-            "error": "Input validation error: 'cli_robot' is not one of ['main-chain', 'independent', 'human']",
-            "details": {"field": "independence_class", "value": "cli_robot"},
-        }
-
-        with patch.object(session_tools, "PrismindAdapter") as MockAdapter:
-            inst = MockAdapter.return_value
-            inst.upsert_identity = AsyncMock(return_value=envelope)
-
-            result = await tools["upsert_identity"](
-                identity_name="Heisenberg",
-                independence_class="cli_robot",
-                allowed_roles=["proposer"],
-            )
-
-        assert result["success"] is False
-        assert result["identity"] is None
-        assert result["created"] is False
-        assert "cli_robot" in result["message"]
-        # Structured fields propagated so callers can branch on error class
-        assert result["error_type"] == "UpstreamValidationError"
-        assert result["details"] == {"field": "independence_class", "value": "cli_robot"}
 
 
 class TestUpsertIdentityEmbodimentRemoved:
@@ -226,7 +103,7 @@ class TestUpsertIdentityEmbodimentRemoved:
         server = FastMCP("t")
         session_tools.register_tools(server, settings)
 
-        with patch.object(session_tools, "PrismindAdapter") as MockAdapter:
+        with patch.object(session_tools, "prismind_adapter") as MockAdapter:
             async with Client(server) as client:
                 with pytest.raises(ToolError, match="embodiment"):
                     await client.call_tool(
@@ -281,7 +158,7 @@ class TestListContextAuthorsTool:
             "message": "ok",
         }
 
-        with patch.object(session_tools, "PrismindAdapter") as MockAdapter:
+        with patch.object(session_tools, "prismind_adapter") as MockAdapter:
             inst = MockAdapter.return_value
             inst.list_context_authors = AsyncMock(return_value=upstream)
 
@@ -312,7 +189,7 @@ class TestGetIdentityTool:
 
     @staticmethod
     async def _call(tools, upstream=None, exc=None, **kwargs):
-        with patch.object(session_tools, "PrismindAdapter") as MockAdapter:
+        with patch.object(session_tools, "prismind_adapter") as MockAdapter:
             inst = MockAdapter.return_value
             inst.get_identity = AsyncMock(return_value=upstream, side_effect=exc)
             return await tools["get_identity"](**kwargs)
@@ -520,7 +397,7 @@ class TestGetIdentityTool:
 
     @pytest.mark.asyncio
     async def test_explicit_user_is_forwarded_and_echoed_as_resolved(self, tools):
-        with patch.object(session_tools, "PrismindAdapter") as MockAdapter:
+        with patch.object(session_tools, "prismind_adapter") as MockAdapter:
             inst = MockAdapter.return_value
             inst.get_identity = AsyncMock(
                 return_value=self._ok({"identity_name": "Bohr", "user": "sgadmin"})
@@ -565,7 +442,7 @@ class TestGetIdentityTool:
 
     @pytest.mark.asyncio
     async def test_never_calls_upsert(self, tools):
-        with patch.object(session_tools, "PrismindAdapter") as MockAdapter:
+        with patch.object(session_tools, "prismind_adapter") as MockAdapter:
             inst = MockAdapter.return_value
             inst.get_identity = AsyncMock(return_value=self._ok({"user": "u"}))
             inst.upsert_identity = AsyncMock()

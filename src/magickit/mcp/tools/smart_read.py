@@ -20,7 +20,7 @@ from magickit.adapters.phanthand import (
     PhanthandConnectionError,
     PhanthandError,
 )
-from magickit.adapters.prismind import PrismindAdapter
+from magickit.adapters.prismind_factory import prismind_adapter, request_call_auth
 from magickit.config import Settings
 from magickit.utils.logging import get_logger
 from magickit.utils.user import get_current_user
@@ -440,10 +440,7 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
         knowledge_saved = False
         if save_to_knowledge and project:
             try:
-                prismind = PrismindAdapter(
-                    sse_url=settings.prismind_url,
-                    timeout=settings.prismind_timeout,
-                )
+                prismind = prismind_adapter(settings, request_call_auth(settings))
                 await prismind.add_knowledge(
                     content=f"Analysis: {question}\n\nAnswer: {answer}",
                     category="analysis",

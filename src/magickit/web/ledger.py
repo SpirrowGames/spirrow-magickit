@@ -32,7 +32,7 @@ from typing import Any
 from fastapi import APIRouter, Cookie, Form, Request
 from fastapi.responses import HTMLResponse
 
-from magickit.adapters.prismind import PrismindAdapter
+from magickit.adapters.prismind_factory import prismind_adapter
 from magickit.config import Settings, get_settings
 from magickit.core.project_archive import ProjectArchiveStore
 from magickit.mcp.tools.project import _parse_list_result
@@ -142,7 +142,7 @@ async def read_registered(settings: Settings) -> tuple[dict[str, str] | None, st
     if _REGISTERED_CACHE and now - _REGISTERED_CACHE[0] < REGISTERED_CACHE_SECONDS:
         return _REGISTERED_CACHE[1], None
 
-    adapter = PrismindAdapter(sse_url=settings.prismind_url, timeout=settings.prismind_timeout)
+    adapter = prismind_adapter(settings, None)
     try:
         raw = await asyncio.wait_for(
             adapter.list_projects(user=get_current_user()), timeout=LEDGER_TIMEOUT

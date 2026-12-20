@@ -1,11 +1,12 @@
 """API routes for Magickit."""
 
+import os
 import time
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, status
 
-from magickit.adapters import CognilensAdapter, LexoraAdapter, PrismindAdapter
+from magickit.adapters import CognilensAdapter, LexoraAdapter, prismind_adapter
 from magickit.api.models import (
     HealthResponse,
     OrchestrateRequest,
@@ -22,6 +23,7 @@ from magickit.api.models import (
     TaskResponse,
     TaskStatus,
 )
+from magickit import runtime_identity
 from magickit.config import Settings
 from magickit.core.task_queue import TaskQueue
 from magickit.utils.logging import get_logger
@@ -455,15 +457,19 @@ async def health_check() -> HealthResponse:
 
     # Check each service
     service_configs = [
-        ("lexora", settings.lexora_url, settings.lexora_timeout, LexoraAdapter),
-        ("cognilens", settings.cognilens_url, settings.cognilens_timeout, CognilensAdapter),
-        ("prismind", settings.prismind_url, settings.prismind_timeout, PrismindAdapter),
+        ("lexora", lambda: LexoraAdapter(settings.lexora_url, settings.lexora_timeout)),
+        (
+            "cognilens",
+            lambda: CognilensAdapter(settings.cognilens_url, settings.cognilens_timeout),
+        ),
+        # Q-1: built by the factory; the health probe carries no principal.
+        ("prismind", lambda: prismind_adapter(settings, None)),
     ]
 
-    for name, url, timeout, adapter_class in service_configs:
+    for name, build in service_configs:
         try:
             start = time.time()
-            async with adapter_class(url, timeout) as adapter:
+            async with build() as adapter:
                 healthy = await adapter.health_check()
             latency = (time.time() - start) * 1000
 
@@ -495,6 +501,9 @@ async def health_check() -> HealthResponse:
         version="0.1.0",
         uptime_seconds=uptime,
         services=services,
+        pid=os.getpid(),  # live: see runtime_identity docstring
+        revision=runtime_identity.STARTUP.revision,
+        module_path=runtime_identity.STARTUP.module_path,
     )
 
 
