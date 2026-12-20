@@ -341,13 +341,27 @@ class Readers:
     ownership_ready: bool = True
 
 
+#: :attr:`DevelopRead.ownership` values (T-pr-page-ownership-command-not-wired,
+#: stage A, Bohr msg-3443). ``unconfigured``: ``ownership_ready`` is false
+#: (command or projects empty), so the command was never run. ``failed``: it
+#: was configured and :func:`run_ownership` (or an injected reader) returned
+#: ``Read.failed()`` -- any cause, the timeout included; the causes are not
+#: repeated here (Einstein msg-3442 Obj-6-5). An ``unread`` answer from
+#: :func:`parse_ownership` is a read, so it is ``ok``.
+OWNERSHIP_OK = "ok"
+OWNERSHIP_UNCONFIGURED = "unconfigured"
+OWNERSHIP_FAILED = "failed"
+
+
 @dataclass(frozen=True)
 class DevelopRead:
-    """One PR on the list: its base and how it was classified."""
+    """One PR on the list: its base, how it was classified, and how its
+    ownership read went (:data:`OWNERSHIP_OK` and siblings)."""
 
     key: tuple[str, str, int]
     base: str
     classification: Classification
+    ownership: str = OWNERSHIP_OK
 
 
 #: :func:`read_one`'s answer for a PR whose base could not be read.
@@ -399,7 +413,9 @@ async def read_one(
     if not readers.ownership_ready:
         gh = GithubState(head, _ALL_FAILED, _ALL_FAILED, _ALL_FAILED)
         return DevelopRead(
-            key, base, classify(gh, _ALL_FAILED, gate_verdict_at_head(_ALL_FAILED, _ALL_FAILED, head))
+            key, base,
+            classify(gh, _ALL_FAILED, gate_verdict_at_head(_ALL_FAILED, _ALL_FAILED, head)),
+            OWNERSHIP_UNCONFIGURED,
         )
     mergeable = _mergeable_of(pr)
     reviews = _opt(await readers.get_reviews(owner, repo, number))
@@ -419,7 +435,10 @@ async def read_one(
     head_after = _opt(_head_of(after)) if base_after == base else Read.failed()
     gate = gate_verdict_at_head(reviews, ledger, head)
     gh = GithubState(head, rollup, mergeable, head_after)
-    return DevelopRead(key, base, classify(gh, ownership, gate))
+    return DevelopRead(
+        key, base, classify(gh, ownership, gate),
+        OWNERSHIP_OK if ownership.ok else OWNERSHIP_FAILED,
+    )
 
 
 async def read_all(

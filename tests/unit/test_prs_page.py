@@ -966,3 +966,60 @@ def test_scope_line_stays_at_the_bottom(client, monkeypatch):
 
     assert html.rstrip().endswith("</p>")
     assert html.rindex("対象: <code>SpirrowGames</code>") > html.index("止まっている")
+
+
+# --- ownership notices (T-pr-page-ownership-command-not-wired, stage A) ------
+
+
+def _dr(n: int, ownership: str) -> develop_prs.DevelopRead:
+    return develop_prs.DevelopRead(
+        _key("r", n), "develop",
+        dpc.Classification(dpc.KIND_HOLD, (dpc.R_READ_FAILED,)), ownership,
+    )
+
+
+async def test_ownership_notice_unconfigured_is_one_line_with_count():
+    overview = await _overview_from_snapshots(
+        [], [_item("r", i) for i in (1, 2, 3)],
+        develop_reads=_develop_reads(*(_dr(i, develop_prs.OWNERSHIP_UNCONFIGURED)
+                                       for i in (1, 2, 3))),
+    )
+    lines = [n for n in overview.notices if "ownership" in n]
+    assert lines == [
+        "ownership の読み取り経路が未設定です（prs.ownership_command / "
+        "prs.ownership_projects）。3 件は hold（読み取り失敗）です"
+    ]
+
+
+async def test_ownership_notice_failed_is_told_apart_from_unconfigured():
+    overview = await _overview_from_snapshots(
+        [], [_item("r", i) for i in (1, 2)],
+        develop_reads=_develop_reads(_dr(1, develop_prs.OWNERSHIP_FAILED),
+                                     _dr(2, develop_prs.OWNERSHIP_OK)),
+    )
+    lines = [n for n in overview.notices if "ownership" in n]
+    assert lines == [
+        "ownership の読み取りに失敗しました（設定済みの pr-ownership コマンド）。"
+        "1 件は hold（読み取り失敗）です"
+    ]
+
+
+async def test_ownership_notice_absent_when_every_read_is_ok():
+    overview = await _overview_from_snapshots(
+        [], [_item("r", 1)],
+        develop_reads=_develop_reads(_dr(1, develop_prs.OWNERSHIP_OK)),
+    )
+    assert not [n for n in overview.notices if "ownership" in n]
+
+
+def test_ownership_notice_is_rendered_on_the_page(client, monkeypatch):
+    overview = _overview([_item("r", 1, updated=NOW)])
+    overview.notices = prs.ownership_notices([_dr(1, develop_prs.OWNERSHIP_UNCONFIGURED)])
+    overview.develop = {_key("r", 1): _dr(1, develop_prs.OWNERSHIP_UNCONFIGURED)}
+
+    async def fake_get(settings):
+        return overview, []
+
+    monkeypatch.setattr(prs, "get_overview", fake_get)
+    html = client.get("/dashboard/prs/_tables").text
+    assert "ownership の読み取り経路が未設定です" in html
