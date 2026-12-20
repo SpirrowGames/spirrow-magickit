@@ -868,11 +868,32 @@ class EnvelopeAdapter(FakeAdapter):
         {"thread": {"last_msg_id": "msg-3"}, "messages": 7},
         {"thread": "msg-3", "messages": [{"msg_id": "msg-3"}]},
         {"thread": {"last_msg_id": "msg-3"}, "messages": ["msg-3"]},
+        {"thread": {"last_msg_id": "msg-3"}, "messages": [{}]},
+        {"thread": {"last_msg_id": "msg-3"}, "messages": [{"msg_id": ""}]},
+        {"thread": {"last_msg_id": "msg-3"}, "messages": [{"msg_id": 3}]},
+        {"thread": {}, "messages": [{"msg_id": "msg-3"}]},
+        {"thread": {"last_msg_id": None}, "messages": [{"msg_id": "msg-3"}]},
+        {"thread": {"last_msg_id": ""}, "messages": [{"msg_id": "msg-3"}]},
     ],
-    ids=["messages-mapping", "messages-int", "thread-str", "last-not-mapping"],
+    ids=[
+        "messages-mapping",
+        "messages-int",
+        "thread-str",
+        "last-not-mapping",
+        "last-msg-id-missing",
+        "last-msg-id-empty",
+        "last-msg-id-not-str",
+        "thread-head-missing",
+        "thread-head-null",
+        "thread-head-empty",
+    ],
 )
 async def test_malformed_thread_envelope_is_unreadable(db: str, envelope: Any) -> None:
-    """Obj-2-4: one validator for list and detail; a malformed envelope never aborts."""
+    """Obj-2-4: one validator for list and detail; a malformed envelope never aborts.
+
+    Obj-3-1: a head that cannot be established (missing / empty / non-string
+    ``last_msg_id`` or terminal ``msg_id``) is ``thread_unreadable``, never
+    ``head_moved``."""
     await _put_parked(db, [("T-h", "msg-3", "operator_work")])
     adapter = EnvelopeAdapter(
         {"T-h": _thread("T-h", "msg-3")}, {"T-h": _parked_msg("msg-3")}, envelope=envelope
@@ -942,6 +963,14 @@ def test_production_unauthenticated_server_has_no_decision_tools(
     monkeypatch.setenv("MAGICKIT_AUTH_DISABLED", "1")
     monkeypatch.delenv("GITHUB_MCP_PAT", raising=False)
     config.get_settings.cache_clear()
+    # Obj-3-2: reimport under this env, then put back the original module object
+    # (sys.modules entry and the ``magickit`` package attribute) so later tests see
+    # the same module whatever the order.
+    import magickit
+
+    _absent = object()
+    saved_module = sys.modules.get("magickit.mcp_server", _absent)
+    saved_attr = getattr(magickit, "mcp_server", _absent)
     sys.modules.pop("magickit.mcp_server", None)
     tools = {"decision_inbox_list", "decision_card_get"}
     try:
@@ -953,5 +982,13 @@ def test_production_unauthenticated_server_has_no_decision_tools(
                 names = set(asyncio.run(server.get_tools()).keys())
             assert (tools & names) == (set() if disabled else tools), (disabled, names & tools)
     finally:
-        sys.modules.pop("magickit.mcp_server", None)
+        if saved_module is _absent:
+            sys.modules.pop("magickit.mcp_server", None)
+        else:
+            sys.modules["magickit.mcp_server"] = saved_module  # type: ignore[assignment]
+        if saved_attr is _absent:
+            if hasattr(magickit, "mcp_server"):
+                delattr(magickit, "mcp_server")
+        else:
+            magickit.mcp_server = saved_attr  # type: ignore[attr-defined]
         config.get_settings.cache_clear()

@@ -516,11 +516,15 @@ def _since_for(
     return value, SINCE_THREAD_LAST_MSG_AT
 
 
-def _thread_envelope(got: Any) -> tuple[dict[str, Any], list[dict[str, Any]]] | None:
-    """``get_thread`` の結果を検める。``(thread, messages)`` か、形が違えば ``None``。
+def _thread_envelope(got: Any) -> tuple[dict[str, Any], str, str, list[dict[str, Any]]] | None:
+    """``get_thread`` の結果を検める。``(thread, head, 末尾の msg_id, messages)`` か、形が違えば ``None``。
 
     error・``thread`` が dict でない・``messages`` が空でない list でない・末尾が
-    dict でない、のどれも ``None`` (Obj-2-4: 一覧と詳細で同じ検査を使う。
+    dict でない、のどれも ``None`` (Obj-2-4: 一覧と詳細で同じ検査を使う)。
+    スレッドの head (``thread.last_msg_id``) か末尾の ``msg_id`` が空・無い・文字列で
+    ない、つまりどちらかの head が確かめられないときも ``None``: ``head_moved`` は
+    確かめられた 2 つの識別子が違うときだけに取っておく (PR #197 gate round 3
+    Obj-3-1。どちらも
     ``tests/unit/test_decision_inbox_api.py::test_malformed_thread_envelope_is_unreadable``)。
     """
     if not isinstance(got, dict) or ops._is_error(got):
@@ -531,7 +535,11 @@ def _thread_envelope(got: Any) -> tuple[dict[str, Any], list[dict[str, Any]]] | 
         return None
     if not isinstance(messages, list) or not messages or not isinstance(messages[-1], dict):
         return None
-    return thread, messages
+    head = decisions._head_msg_id_from_thread(thread)
+    last_id = messages[-1].get("msg_id")
+    if not isinstance(head, str) or not head or not isinstance(last_id, str) or not last_id:
+        return None
+    return thread, head, last_id, messages
 
 
 def _human_task_of(got: Any, head_msg_id: str) -> tuple[bool, str | None]:
@@ -544,9 +552,8 @@ def _human_task_of(got: Any, head_msg_id: str) -> tuple[bool, str | None]:
     envelope = _thread_envelope(got)
     if envelope is None:
         return False, None
-    thread, messages = envelope
-    head = decisions._head_msg_id_from_thread(thread)
-    if head != head_msg_id or str(messages[-1].get("msg_id") or "") != head_msg_id:
+    _thread, head, last_id, messages = envelope
+    if head != head_msg_id or last_id != head_msg_id:
         return False, None
     return True, _human_task_line(messages)
 
@@ -693,10 +700,8 @@ async def card_get(
             "error_type": "thread_unreadable",
             "message": "the thread could not be read",
         }
-    thread_meta, messages = envelope
-    head = decisions._head_msg_id_from_thread(thread_meta)
-    last = messages[-1]
-    if head != ids["head_msg_id"] or str(last.get("msg_id") or "") != ids["head_msg_id"]:
+    thread_meta, head, last_id, messages = envelope
+    if head != ids["head_msg_id"] or last_id != ids["head_msg_id"]:
         # 受信箱を集めた後にスレッドが動いた。集めた head の識別子に新しい head の
         # 材料を載せない (Obj-1-1)。もう一度一覧を読んでもらう。
         return {
