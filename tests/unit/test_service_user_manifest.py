@@ -134,6 +134,8 @@ def test_a_normalised_distribution_name_is_accepted():
         {"implementation": "pypy"},
         {"machine": "riscv64"},
         {"glibc": "2"},
+        {"glibc": 2.39},  # round 2 finding 2: a JSON number, not a string
+        {"python_full_version": 3.12},
         {"python_full_version": "3.12"},
         {"extra_key": "x"},
     ],
@@ -163,3 +165,62 @@ def test_pep600_tag_ranks_before_its_legacy_alias():
     tags = gen.ranked_tags(TARGET)
     pep600 = tags.index(("cp312", "cp312", "manylinux_2_17_x86_64"))
     assert tags[pep600 + 1] == ("cp312", "cp312", "manylinux2014_x86_64")
+
+
+AARCH64 = {**TARGET, "machine": "aarch64"}
+
+
+@pytest.mark.parametrize(
+    ("filename", "fits"),
+    [
+        ("p-1-cp312-cp312-manylinux1_aarch64.whl", False),
+        ("p-1-cp312-cp312-manylinux2010_aarch64.whl", False),
+        ("p-1-cp312-cp312-manylinux_2_12_aarch64.whl", False),
+        ("p-1-cp312-cp312-manylinux_2_16_aarch64.whl", False),
+        ("p-1-cp312-cp312-manylinux_2_17_aarch64.whl", True),
+        ("p-1-cp312-cp312-manylinux2014_aarch64.whl", True),
+        ("p-1-cp312-cp312-manylinux_2_28_aarch64.whl", True),
+    ],
+)
+def test_aarch64_has_no_manylinux_tag_below_2_17(filename, fits):
+    """PR #208 round 2 finding 1: AArch64's floor is glibc 2.17, as in packaging.tags."""
+    assert gen.wheel_fits(filename, AARCH64) is fits
+
+
+def test_aarch64_platform_list_matches_packaging_floor():
+    plats = gen._platforms(AARCH64)
+    assert plats[-2:] == ["manylinux_2_17_aarch64", "manylinux2014_aarch64"]
+    assert not any(p.startswith(("manylinux1_", "manylinux2010_")) for p in plats)
+
+
+def test_x86_64_keeps_its_legacy_aliases():
+    plats = gen._platforms(TARGET)
+    for alias in ("manylinux1_x86_64", "manylinux2010_x86_64", "manylinux2014_x86_64"):
+        assert alias in plats
+    assert plats[-2:] == ["manylinux_2_5_x86_64", "manylinux1_x86_64"]
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://example.invalid/q-2-py3-none-any.whl#/p-1-py3-none-any.whl",
+        "https://example.invalid/q-2-py3-none-any.whl?x=/p-1-py3-none-any.whl",
+    ],
+)
+def test_a_fragment_or_query_cannot_supply_the_filename(url):
+    """PR #208 round 2 finding 3: identity is read from the URL path a GET fetches."""
+    assert gen.wheel_filename(url) == "q-2-py3-none-any.whl"
+    pkg = {"name": "p", "version": "1", "wheels": [{"url": url, "hash": "sha256:" + "a" * 64}]}
+    with pytest.raises(gen.ManifestError, match="another distribution or version"):
+        gen.pick_wheel(pkg, TARGET)
+
+
+def test_the_rendered_filename_comes_from_the_url_path():
+    lock = (
+        'version = 1\nrequires-python = ">=3.11"\n\n[[package]]\nname = "app"\nversion = "0"\n'
+        'source = { editable = "." }\ndependencies = [{ name = "p" }]\n\n[[package]]\nname = "p"\n'
+        'version = "1"\nsource = { registry = "r" }\n'
+        'wheels = [{ url = "https://x/p-1-py3-none-any.whl#frag", hash = "sha256:' + "a" * 64 + '" }]\n'
+    )
+    m = gen.build_manifest(lock.encode(), TARGET)
+    assert m["wheels"][0]["filename"] == "p-1-py3-none-any.whl"

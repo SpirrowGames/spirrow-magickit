@@ -78,24 +78,24 @@
     },
     {
       "name": "requires-python the target is outside of is refused",
-      "lock": "version = 1\nrequires-python = \">=3.13\"\n\n[[package]]\nname = \"app\"\nversion = \"0\"\nsource = { editable = \".\" }\ndependencies = [{ name = \"x\" }]\n\n[[package]]\nname = \"x\"\nversion = \"1\"\nsource = { registry = \"r\" }\n[package.optional-dependencies]\na = [{ name = \"ya\" }]\nb = [{ name = \"yb\" }]\nab = [{ name = \"yab\" }]\n\n[[package]]\nname = \"ya\"\nversion = \"1\"\nsource = { registry = \"r\" }\n\n[[package]]\nname = \"yb\"\nversion = \"1\"\nsource = { registry = \"r\" }\n\n[[package]]\nname = \"yab\"\nversion = \"1\"\nsource = { registry = \"r\" }\n",
+      "lock": "version = 1\nrequires-python = \">=3.13\"\n\n[[package]]\nname = \"app\"\nversion = \"0\"\nsource = { editable = \".\" }\ndependencies = [{ name = \"x\" }]\n\n[[package]]\nname = \"x\"\nversion = \"1\"\nsource = { registry = \"r\" }\n",
       "expect": "error"
     },
     {
       "name": "requires-python with an upper bound the target meets",
-      "lock": "version = 1\nrequires-python = \">=3.11, <3.13\"\n\n[[package]]\nname = \"app\"\nversion = \"0\"\nsource = { editable = \".\" }\ndependencies = [{ name = \"x\" }]\n\n[[package]]\nname = \"x\"\nversion = \"1\"\nsource = { registry = \"r\" }\n[package.optional-dependencies]\na = [{ name = \"ya\" }]\nb = [{ name = \"yb\" }]\nab = [{ name = \"yab\" }]\n\n[[package]]\nname = \"ya\"\nversion = \"1\"\nsource = { registry = \"r\" }\n\n[[package]]\nname = \"yb\"\nversion = \"1\"\nsource = { registry = \"r\" }\n\n[[package]]\nname = \"yab\"\nversion = \"1\"\nsource = { registry = \"r\" }\n",
+      "lock": "version = 1\nrequires-python = \">=3.11, <3.13\"\n\n[[package]]\nname = \"app\"\nversion = \"0\"\nsource = { editable = \".\" }\ndependencies = [{ name = \"x\" }]\n\n[[package]]\nname = \"x\"\nversion = \"1\"\nsource = { registry = \"r\" }\n",
       "expect": [
         "x"
       ]
     },
     {
       "name": "requires-python with an upper bound the target is outside of",
-      "lock": "version = 1\nrequires-python = \">=3.11, <3.12.3\"\n\n[[package]]\nname = \"app\"\nversion = \"0\"\nsource = { editable = \".\" }\ndependencies = [{ name = \"x\" }]\n\n[[package]]\nname = \"x\"\nversion = \"1\"\nsource = { registry = \"r\" }\n[package.optional-dependencies]\na = [{ name = \"ya\" }]\nb = [{ name = \"yb\" }]\nab = [{ name = \"yab\" }]\n\n[[package]]\nname = \"ya\"\nversion = \"1\"\nsource = { registry = \"r\" }\n\n[[package]]\nname = \"yb\"\nversion = \"1\"\nsource = { registry = \"r\" }\n\n[[package]]\nname = \"yab\"\nversion = \"1\"\nsource = { registry = \"r\" }\n",
+      "lock": "version = 1\nrequires-python = \">=3.11, <3.12.3\"\n\n[[package]]\nname = \"app\"\nversion = \"0\"\nsource = { editable = \".\" }\ndependencies = [{ name = \"x\" }]\n\n[[package]]\nname = \"x\"\nversion = \"1\"\nsource = { registry = \"r\" }\n",
       "expect": "error"
     },
     {
       "name": "an undefined requires-python form is refused",
-      "lock": "version = 1\nrequires-python = \"~=3.11\"\n\n[[package]]\nname = \"app\"\nversion = \"0\"\nsource = { editable = \".\" }\ndependencies = [{ name = \"x\" }]\n\n[[package]]\nname = \"x\"\nversion = \"1\"\nsource = { registry = \"r\" }\n[package.optional-dependencies]\na = [{ name = \"ya\" }]\nb = [{ name = \"yb\" }]\nab = [{ name = \"yab\" }]\n\n[[package]]\nname = \"ya\"\nversion = \"1\"\nsource = { registry = \"r\" }\n\n[[package]]\nname = \"yb\"\nversion = \"1\"\nsource = { registry = \"r\" }\n\n[[package]]\nname = \"yab\"\nversion = \"1\"\nsource = { registry = \"r\" }\n",
+      "lock": "version = 1\nrequires-python = \"~=3.11\"\n\n[[package]]\nname = \"app\"\nversion = \"0\"\nsource = { editable = \".\" }\ndependencies = [{ name = \"x\" }]\n\n[[package]]\nname = \"x\"\nversion = \"1\"\nsource = { registry = \"r\" }\n",
       "expect": "error"
     },
     {
@@ -123,7 +123,7 @@
     },
     {
       "name": "a missing requires-python is refused",
-      "lock": "version = 1\n\n[[package]]\nname = \"app\"\nversion = \"0\"\nsource = { editable = \".\" }\ndependencies = [{ name = \"x\" }]\n\n[[package]]\nname = \"x\"\nversion = \"1\"\nsource = { registry = \"r\" }\n[package.optional-dependencies]\na = [{ name = \"ya\" }]\nb = [{ name = \"yb\" }]\nab = [{ name = \"yab\" }]\n\n[[package]]\nname = \"ya\"\nversion = \"1\"\nsource = { registry = \"r\" }\n\n[[package]]\nname = \"yb\"\nversion = \"1\"\nsource = { registry = \"r\" }\n\n[[package]]\nname = \"yab\"\nversion = \"1\"\nsource = { registry = \"r\" }\n",
+      "lock": "version = 1\n\n[[package]]\nname = \"app\"\nversion = \"0\"\nsource = { editable = \".\" }\ndependencies = [{ name = \"x\" }]\n\n[[package]]\nname = \"x\"\nversion = \"1\"\nsource = { registry = \"r\" }\n",
       "expect": "error"
     }
   ],

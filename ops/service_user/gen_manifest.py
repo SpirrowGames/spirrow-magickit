@@ -32,6 +32,7 @@ import re
 import sys
 import tomllib
 from pathlib import Path
+from urllib.parse import urlsplit
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
@@ -77,16 +78,21 @@ def check_target(target: dict) -> None:
         raise ManifestError(f"unsupported implementation: {target['implementation']!r}")
     if target["sys_platform"] != "linux":
         raise ManifestError(f"unsupported sys_platform: {target['sys_platform']!r}")
-    m = re.fullmatch(r"3\.(\d+)\.\d+", str(target["python_full_version"]))
+    # Every fact is a string: a JSON number (``"glibc": 2.39``) is refused
+    # here, not left to crash later (PR #208 round 2 finding 2).
+    for key in sorted(_TARGET_KEYS):
+        if not isinstance(target[key], str):
+            raise ManifestError(f"target {key} must be a string: {target[key]!r}")
+    m = re.fullmatch(r"3\.(\d+)\.\d+", target["python_full_version"])
     if not m:
         raise ManifestError(f"unsupported python_full_version: {target['python_full_version']!r}")
     if target["abi"] != f"cp3{m.group(1)}":
         raise ManifestError(
             f"abi {target['abi']!r} is not the ABI of Python {target['python_full_version']}"
         )
-    if not re.fullmatch(r"\d+\.\d+", str(target["glibc"])):
+    if not re.fullmatch(r"\d+\.\d+", target["glibc"]):
         raise ManifestError(f"unsupported glibc: {target['glibc']!r}")
-    if target["machine"] not in ("x86_64", "aarch64"):
+    if target["machine"] not in _MANYLINUX_FLOOR:
         raise ManifestError(f"unsupported machine: {target['machine']!r}")
 
 
@@ -242,7 +248,16 @@ def runtime_packages(lock: dict, target: dict) -> dict[str, dict]:
 # tests/unit/test_service_user_manifest.py::test_pep600_tag_ranks_before_its_legacy_alias).
 # --------------------------------------------------------------------------
 
-_LEGACY = {5: "manylinux1", 12: "manylinux2010", 17: "manylinux2014"}
+# Per architecture, as in packaging.tags (PR #208 round 2 finding 1): the
+# oldest glibc minor a manylinux tag exists for, and the legacy aliases the
+# architecture has. manylinux1 and manylinux2010 were x86-only; AArch64
+# starts at glibc 2.17 (manylinux2014). Pinned by
+# tests/unit/test_service_user_manifest.py::test_aarch64_has_no_manylinux_tag_below_2_17.
+_MANYLINUX_FLOOR = {"x86_64": 5, "aarch64": 17}
+_LEGACY = {
+    "x86_64": {5: "manylinux1", 12: "manylinux2010", 17: "manylinux2014"},
+    "aarch64": {17: "manylinux2014"},
+}
 
 
 def _platforms(target: dict) -> list[str]:
@@ -250,11 +265,12 @@ def _platforms(target: dict) -> list[str]:
     if major != 2:
         raise ManifestError("only glibc 2.x targets are supported")
     arch = target["machine"]
+    legacy = _LEGACY[arch]
     plats: list[str] = []
-    for m in range(minor, 4, -1):
+    for m in range(minor, _MANYLINUX_FLOOR[arch] - 1, -1):
         plats.append(f"manylinux_2_{m}_{arch}")
-        if m in _LEGACY:
-            plats.append(f"{_LEGACY[m]}_{arch}")
+        if m in legacy:
+            plats.append(f"{legacy[m]}_{arch}")
     return plats
 
 
@@ -300,6 +316,17 @@ def normalize_name(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
+def wheel_filename(url: str) -> str:
+    """The wheel filename an HTTP GET of ``url`` fetches (round 2 finding 3).
+
+    Taken from the URL *path*, so a query or fragment
+    (``.../q-2-py3-none-any.whl#/p-1-py3-none-any.whl``) cannot supply a
+    filename other than the one retrieved. Selection and rendering both use
+    this one helper.
+    """
+    return urlsplit(url).path.rsplit("/", 1)[-1]
+
+
 def wheel_is_for(filename: str, name: str, version: str) -> bool:
     """True when ``filename`` names distribution ``name`` at ``version`` (finding 3).
 
@@ -324,7 +351,7 @@ def pick_wheel(pkg: dict, target: dict) -> dict:
     rank = {tag: i for i, tag in enumerate(ranked_tags(target))}
     best: list[tuple[int, dict]] = []
     for wheel in pkg.get("wheels", []):
-        filename = wheel["url"].rsplit("/", 1)[1]
+        filename = wheel_filename(wheel["url"])
         if not wheel_is_for(filename, pkg["name"], pkg["version"]):
             raise ManifestError(f"{pkg['name']} {pkg['version']}: wheel {filename} is another distribution or version")
         ranks = [rank[t] for t in wheel_tags(filename) if t in rank]
@@ -348,7 +375,7 @@ def build_manifest(lock_bytes: bytes, target: dict) -> dict:
             raise ManifestError(f"{name}: unsupported wheel hash {wheel['hash']!r}")
         wheels.append(
             {
-                "filename": wheel["url"].rsplit("/", 1)[1],
+                "filename": wheel_filename(wheel["url"]),
                 "name": name,
                 "sha256": digest,
                 "url": wheel["url"],
