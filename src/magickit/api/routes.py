@@ -1,5 +1,6 @@
 """API routes for Magickit."""
 
+import os
 import time
 from typing import Any
 
@@ -500,7 +501,7 @@ async def health_check() -> HealthResponse:
         version="0.1.0",
         uptime_seconds=uptime,
         services=services,
-        pid=runtime_identity.STARTUP.pid,
+        pid=os.getpid(),  # live: see runtime_identity docstring
         revision=runtime_identity.STARTUP.revision,
         module_path=runtime_identity.STARTUP.module_path,
     )

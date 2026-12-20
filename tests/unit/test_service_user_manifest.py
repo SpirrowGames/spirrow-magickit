@@ -105,3 +105,61 @@ def test_wrong_python_or_too_new_glibc_or_musl_is_no_wheel():
 def test_two_wheels_tied_for_best_fail():
     with pytest.raises(gen.ManifestError, match="tie"):
         gen.pick_wheel(_pkg("p-1-py3-none-any.whl", "p-1-1-py3-none-any.whl"), TARGET)
+
+
+@pytest.mark.parametrize("case", CASES["identity_cases"], ids=[c["filename"] for c in CASES["identity_cases"]])
+def test_generator_on_the_shared_identity_cases(case):
+    assert gen.wheel_is_for(case["filename"], case["name"], case["version"]) is case["ok"]
+
+
+def test_a_wheel_of_another_distribution_or_version_is_refused():
+    """PR #208 finding 3: the hash proves the bytes, not that they are p==1."""
+    for other in ("q-2-py3-none-any.whl", "q-1-py3-none-any.whl", "p-2-py3-none-any.whl"):
+        with pytest.raises(gen.ManifestError, match="another distribution or version"):
+            gen.pick_wheel(_pkg(other), TARGET)
+
+
+def test_a_normalised_distribution_name_is_accepted():
+    pkg = {"name": "pyjwt", "version": "2.8.0",
+           "wheels": [{"url": "https://x/PyJWT-2.8.0-py3-none-any.whl", "hash": "sha256:" + "a" * 64}]}
+    assert gen.pick_wheel(pkg, TARGET)["url"].endswith("PyJWT-2.8.0-py3-none-any.whl")
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"python_full_version": "3.13.0"},  # markers for 3.13, native wheels for cp312
+        {"abi": "cp313"},
+        {"sys_platform": "win32"},  # Windows markers, Linux platform tags
+        {"implementation": "pypy"},
+        {"machine": "riscv64"},
+        {"glibc": "2"},
+        {"python_full_version": "3.12"},
+        {"extra_key": "x"},
+    ],
+)
+def test_an_inconsistent_target_is_refused(change):
+    """PR #208 finding 2: the target's facts must describe one host."""
+    target = {**TARGET, **change}
+    with pytest.raises(gen.ManifestError):
+        gen.check_target(target)
+    with pytest.raises(gen.ManifestError):
+        gen.ranked_tags(target)
+    with pytest.raises(gen.ManifestError):
+        gen.marker_env(target)
+
+
+def test_the_committed_target_is_consistent():
+    gen.check_target(TARGET)
+
+
+def test_pep600_tag_ranks_before_its_legacy_alias():
+    """PR #208 finding 7: as in packaging.tags, not a tie."""
+    w = gen.pick_wheel(
+        _pkg("p-1-cp312-cp312-manylinux2014_x86_64.whl", "p-1-cp312-cp312-manylinux_2_17_x86_64.whl"),
+        TARGET,
+    )
+    assert w["url"].endswith("manylinux_2_17_x86_64.whl")
+    tags = gen.ranked_tags(TARGET)
+    pep600 = tags.index(("cp312", "cp312", "manylinux_2_17_x86_64"))
+    assert tags[pep600 + 1] == ("cp312", "cp312", "manylinux2014_x86_64")

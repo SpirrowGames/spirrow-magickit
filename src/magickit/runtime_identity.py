@@ -5,7 +5,10 @@ r6 §F4 and r7 §F5. The operator compares these three values against systemd
 and the drop-in after every switch:
 
 * ``pid`` -- must equal ``systemctl show -p MainPID`` (and its starttime must
-  not change across the query);
+  not change across the query). It is read live, per request, by the
+  ``/health`` handler and is not part of the startup snapshot: a worker
+  forked after import would otherwise report its parent's pid (PR #208
+  finding 4, ``tests/unit/test_runtime_identity.py::test_health_pid_is_read_live_not_from_the_snapshot``);
 * ``revision`` -- must equal the ``REVISION`` of the slot the drop-in points at
   and the sha the operator asked for;
 * ``module_path`` -- where ``magickit/__init__.py`` was actually imported from,
@@ -42,7 +45,6 @@ IMPORT_ROOT_IN_SLOT = Path("src") / "src"
 
 @dataclass(frozen=True)
 class RuntimeIdentity:
-    pid: int
     revision: str | None
     module_path: str | None
 
@@ -69,8 +71,17 @@ def module_path(prefix: str | None = None, module_file: str | None = None) -> st
     check (r6 §F4). Pinned by
     ``tests/unit/test_runtime_identity.py::test_module_outside_the_import_root_is_none``
     and ``::test_module_in_another_slot_is_none``.
+
+    The slot root is canonicalised on its own, and the import root must then
+    sit at ``<canonical slot>/src/src`` with no symlink on the way: an import
+    root that is a symlink into another slot is ``None``, not that slot's
+    module under this slot's revision (PR #208 finding 5,
+    ``::test_import_root_symlinked_into_another_slot_is_none``).
     """
-    root = (slot_root(prefix) / IMPORT_ROOT_IN_SLOT).resolve()
+    slot = Path(os.path.realpath(slot_root(prefix)))
+    root = slot / IMPORT_ROOT_IN_SLOT
+    if Path(os.path.realpath(root)) != root:
+        return None
     actual = Path(os.path.realpath(module_file or magickit.__file__))
     try:
         return actual.relative_to(root).as_posix()
@@ -81,7 +92,6 @@ def module_path(prefix: str | None = None, module_file: str | None = None) -> st
 def current(prefix: str | None = None, module_file: str | None = None) -> RuntimeIdentity:
     revision = read_revision(prefix)
     return RuntimeIdentity(
-        pid=os.getpid(),
         revision=revision,
         module_path=module_path(prefix, module_file) if revision is not None else None,
     )
