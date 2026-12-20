@@ -22,7 +22,7 @@ from fastmcp.exceptions import ToolError
 from mcp.shared.exceptions import McpError
 
 from magickit.core.chatroom_relay import RELAY_TOOL_NAME
-from tests.unit import test_chatroom_relay_auth_integration as relay_it
+from tests.unit import oauth_harness
 from tests.unit.test_chatroom_relay_auth_integration import (
     _RELAY_ARGS,
     ALLOWLIST_NAME,
@@ -61,7 +61,7 @@ def sweeper_mcp(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest)
     through ``request.getfixturevalue``: the order is explicit here, not left
     to the order of a test's fixture arguments (review round 1, advisory 4).
     """
-    monkeypatch.setitem(relay_it._GOOGLE_USERS, "g-sweeper", (SWEEPER_EMAIL, True))
+    monkeypatch.setitem(oauth_harness._GOOGLE_USERS, "g-sweeper", (SWEEPER_EMAIL, True))
     monkeypatch.setenv(
         "MAGICKIT_SYSTEM_ALERT_SELF_CLOSE_CONFINED_PRINCIPALS", json.dumps([SWEEPER])
     )
