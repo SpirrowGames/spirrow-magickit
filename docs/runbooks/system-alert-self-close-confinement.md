@@ -29,8 +29,13 @@ Pinned through the production auth provider and a real HTTP request by
 `tests/unit/test_confined_principal_auth_integration.py`.
 
 Not covered by the middleware (the same as the relay confinement):
-`tools/list`, `resources/list`, `prompts/list` (names only), `ping`,
-notifications, `logging/setLevel`, `completion/complete`.
+`tools/list`, `resources/list`, `prompts/list`, `ping`,
+notifications, `logging/setLevel`, `completion/complete`. The three listings
+are not filtered: the sweeper credential can read every tool's name,
+description and input schema, every resource's URI, name, description and
+MIME type, and every prompt's name, description and argument definitions.
+The listings carry no data from Conclair or Prismind, but treat everything
+they describe as visible to whoever holds the credential.
 
 Load errors (the process does not start):
 
@@ -88,7 +93,31 @@ If a rollback of that kind is unavoidable, in this order:
    Procedure A).
 2. Confirm its existing token is refused (Procedure B steps 2–3: the running
    process enforces the file, and `--assert-absent` exits 0).
-3. Only then roll back.
+3. Roll back the binary and config **only**. The allowlist file
+   (`/etc/magickit/oauth-principals`) is **not** part of the restore: do not
+   restore it from a backup or snapshot, and do not restore a config or unit
+   environment that sets `MAGICKIT_OAUTH_PRINCIPALS_FILE` to any other path.
+   The file updated in step 1 must be the one the rollback target reads.
+4. Before the rollback target serves traffic, check **its** effective
+   allowlist, not the one checked in step 2:
+   - before starting it: the target commit contains the allowlist release
+     (`git merge-base --is-ancestor 1c77a3c <target>` exits 0; otherwise this
+     rollback is forbidden, see below); the target's unit environment
+     (`Environment=` / `EnvironmentFile=` as installed for the restart) sets
+     `MAGICKIT_OAUTH_PRINCIPALS_FILE=/etc/magickit/oauth-principals` and
+     nothing else for that variable; and `--assert-absent` for the sweeper
+     principal (Procedure B step 3) exits 0 on that file;
+   - after starting it: run Procedure B steps 2–3 again against the new
+     invocation (2a, 2b and `--assert-absent`). If any check fails, stop the
+     service at once.
+
+Step 2 alone is not enough: it describes the deployment that is about to be
+replaced. Removing the line does not revoke the token at the OAuth layer
+(see "Revoking" below), so a rollback that brings back an allowlist listing
+the sweeper — a restored file, or a config pointing at another file — would
+accept that token again with no confinement. Steps 3 and 4 close that.
+While the rollback target runs, do not add the sweeper principal back to the
+allowlist: it would be an ordinary credential there.
 
 This order works only for a rollback to a release that **has** the OAuth
 allowlist (T-oauth-principal-allowlist, #196, in production from `1c77a3c`).

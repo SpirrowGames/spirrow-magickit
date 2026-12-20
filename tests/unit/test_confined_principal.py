@@ -14,8 +14,12 @@ import pytest
 from pydantic import ValidationError
 
 from magickit.config import Settings
+from unittest.mock import patch
+
+from magickit.mcp import confined_principal as cp
 from magickit.mcp.confined_principal import (
     CONFINED_TOOL_NAME,
+    ConfinedCredentialScopeMiddleware,
     confined_scope_refusal,
 )
 from tests.unit.test_system_alert_self_close import (
@@ -112,6 +116,35 @@ def test_scope_refusal() -> None:
     assert confined_scope_refusal(
         tool_name="whoami", principal=PRINCIPAL, confined=frozenset()
     ) is None
+
+
+def test_both_stages_read_the_same_live_setting() -> None:
+    """Review round 1, advisory 3: the middleware and the close-side stage
+    decide membership from the same live setting, so an in-process change of
+    ``confined_principals`` cannot make them disagree."""
+    from magickit.mcp.tools import chatroom as ch
+
+    settings = Settings(system_alert_self_close_confined_principals=[PRINCIPAL])
+    middleware = ConfinedCredentialScopeMiddleware(settings)
+    saved = ch._settings
+    ch.configure(settings)
+    try:
+        with (
+            patch.object(cp, "current_principal", return_value=PRINCIPAL),
+            patch.object(ch, "current_principal", return_value=PRINCIPAL),
+        ):
+            assert middleware._is_confined() is True
+            assert ch._caller_is_confined() is True
+            object.__setattr__(settings, "system_alert_self_close_confined_principals", [])
+            assert middleware._is_confined() is False
+            assert ch._caller_is_confined() is False
+            object.__setattr__(
+                settings, "system_alert_self_close_confined_principals", [PRINCIPAL]
+            )
+            assert middleware._is_confined() is True
+            assert ch._caller_is_confined() is True
+    finally:
+        ch._settings = saved
 
 
 # --- the close-side stage -------------------------------------------------- #

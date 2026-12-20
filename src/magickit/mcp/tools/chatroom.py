@@ -31,7 +31,7 @@ from magickit.mcp.disposition import (
     owner_unresolved_fallback,
     parse_disposition,
 )
-from magickit.mcp.confined_principal import is_confined
+from magickit.mcp.confined_principal import caller_is_confined
 from magickit.mcp.tools.chatroom_relay import current_principal
 from magickit.mcp.pr_gate_ledger import (
     LedgerVerdict,
@@ -2104,9 +2104,7 @@ def _caller_is_confined() -> bool:
     ``enabled`` or ``principals`` (design v0.4 Obj-2-1). Pinned by
     tests/unit/test_confined_principal.py::test_a_confined_caller_cannot_take_an_ordinary_close.
     """
-    if _settings is None:
-        return False
-    return is_confined(current_principal(), _settings.system_alert_self_close_confined_principals)
+    return caller_is_confined(_settings, current_principal())
 
 
 def _confined_close_refusal(*, author: str) -> dict[str, Any]:
