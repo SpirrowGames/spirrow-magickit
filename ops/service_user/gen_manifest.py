@@ -327,14 +327,17 @@ def wheel_filename(url: str) -> str:
     ``url`` must be an absolute ``http`` or ``https`` URL with a hostname
     (round 3 finding 1): a bare filename or other relative reference would
     otherwise pass identity and ranking and reach the manifest as a URL no
-    client can fetch without a base the manifest does not carry. Pinned by
-    ``tests/unit/test_service_user_manifest.py::test_a_wheel_url_must_be_absolute_http``.
+    client can fetch without a base the manifest does not carry. An explicit
+    port must be numeric and in range (round 4 finding 1): ``urlsplit``
+    validates the port only when ``.port`` is read, so it is read here. Pinned
+    by ``tests/unit/test_service_user_manifest.py::test_a_wheel_url_must_be_absolute_http``.
     """
     if not isinstance(url, str):
         raise ManifestError(f"wheel url is not a string: {url!r}")
     try:
         parts = urlsplit(url)
         host = parts.hostname
+        parts.port  # noqa: B018 -- raises ValueError on a non-numeric or out-of-range port
     except ValueError as exc:
         raise ManifestError(f"unparseable wheel url {url!r}: {exc}") from exc
     if parts.scheme not in ("http", "https") or not host:

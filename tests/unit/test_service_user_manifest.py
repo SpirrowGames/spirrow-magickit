@@ -225,6 +225,9 @@ def test_a_fragment_or_query_cannot_supply_the_filename(url):
         "ftp://files.example/p-1-py3-none-any.whl",
         "https:///p-1-py3-none-any.whl",
         "https://[::1/p-1-py3-none-any.whl",
+        "https://files.example:invalid/p-1-py3-none-any.whl",
+        "https://files.example:65536/p-1-py3-none-any.whl",
+        "https://files.example:-1/p-1-py3-none-any.whl",
         None,
     ],
 )
