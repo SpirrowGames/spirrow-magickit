@@ -14,7 +14,7 @@ from typing import Any
 from fastmcp import FastMCP
 
 from magickit.adapters.lexora import LexoraAdapter
-from magickit.adapters.prismind import PrismindAdapter
+from magickit.adapters.prismind_factory import prismind_adapter, request_call_auth
 from magickit.config import Settings
 from magickit.utils.logging import get_logger
 from magickit.utils.user import get_current_user
@@ -625,10 +625,7 @@ async def spec_executor_finalize(
     knowledge_saved = 0
     if save_to_knowledge and project:
         try:
-            prismind = PrismindAdapter(
-                sse_url=_settings.prismind_url,
-                timeout=_settings.prismind_timeout,
-            )
+            prismind = prismind_adapter(_settings, request_call_auth(_settings))
 
             # Save execution summary
             await prismind.add_knowledge(

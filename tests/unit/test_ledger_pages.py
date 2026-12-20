@@ -490,13 +490,13 @@ async def test_read_registered_says_when_prismind_is_unreachable(monkeypatch):
     ledger.clear_caches()
 
     class Down:
-        def __init__(self, **_kw):
+        def __init__(self, *_a, **_kw):
             pass
 
         async def list_projects(self, **_kw):
             raise httpx.ConnectError("down")
 
-    monkeypatch.setattr(ledger, "PrismindAdapter", Down)
+    monkeypatch.setattr(ledger, "prismind_adapter", Down)
     registered, error = await ledger.read_registered(Settings())
 
     assert registered is None
@@ -508,7 +508,7 @@ async def test_read_registered_skips_prismind_archived_projects(monkeypatch):
     ledger.clear_caches()
 
     class Up:
-        def __init__(self, **_kw):
+        def __init__(self, *_a, **_kw):
             pass
 
         async def list_projects(self, **_kw):
@@ -517,7 +517,7 @@ async def test_read_registered_skips_prismind_archived_projects(monkeypatch):
                 {"project": "b", "name": "B", "status": "archived"},
             ]
 
-    monkeypatch.setattr(ledger, "PrismindAdapter", Up)
+    monkeypatch.setattr(ledger, "prismind_adapter", Up)
     registered, error = await ledger.read_registered(Settings())
 
     assert error is None
@@ -530,13 +530,13 @@ async def test_read_registered_does_not_read_garbage_as_no_projects(monkeypatch)
     ledger.clear_caches()
 
     class Odd:
-        def __init__(self, **_kw):
+        def __init__(self, *_a, **_kw):
             pass
 
         async def list_projects(self, **_kw):
             return "not json"
 
-    monkeypatch.setattr(ledger, "PrismindAdapter", Odd)
+    monkeypatch.setattr(ledger, "prismind_adapter", Odd)
     registered, error = await ledger.read_registered(Settings())
 
     assert registered is None

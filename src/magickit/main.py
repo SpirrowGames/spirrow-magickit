@@ -14,6 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from magickit import __version__
+from magickit.adapters.prismind import set_prismind_entry_point
 from magickit.api.routes import router, set_dependencies
 from magickit.api.routes_v2 import router as router_v2, set_v2_dependencies
 from magickit.api.websocket import router as ws_router, broadcast_to_project
@@ -267,6 +268,52 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # None and touches neither the filesystem nor the database (INV-0).
     app.state.quota_collector = start_quota_observe(settings)
 
+    # Registry sender (core/identity_registry_sender.py, T-chatroom-ops-pass-
+    # identity PR-A1). Started here and ONLY here, like the digest sweeper:
+    # `mcp_server.py` runs as two systemd units. Off by default; the OS lock
+    # in the sender keeps a second process on the same host from sending.
+    app.state.identity_sync = None
+    app.state.identity_sync_conclair = None
+    if settings.conclair_identity_sync_enabled:
+        from magickit.adapters.chatroom import ChatroomAdapter
+        from magickit.adapters.prismind_factory import prismind_adapter
+        from magickit.core.identity_registry_sender import (
+            IdentityRegistrySender,
+            ProcessLock,
+            StateFile,
+            run_forever as identity_sync_forever,
+        )
+
+        state_path = settings.conclair_identity_sync_state_path
+        conclair = ChatroomAdapter(
+            base_url=settings.conclair_url, timeout=settings.conclair_timeout
+        )
+        # A background sender, not a request: no authenticated principal.
+        prismind = prismind_adapter(settings, None)
+        sender = IdentityRegistrySender(
+            source=prismind.list_identities,
+            conclair=conclair,
+            state_file=StateFile(state_path),
+            lock=ProcessLock(state_path + ".lock"),
+            resend_seconds=settings.conclair_identity_sync_resend_seconds,
+        )
+        app.state.identity_sync_conclair = conclair
+        app.state.identity_sync = asyncio.create_task(
+            identity_sync_forever(
+                sender, poll_seconds=settings.conclair_identity_sync_poll_seconds
+            )
+        )
+        logger.info(
+            "Identity registry sender started",
+            poll_seconds=settings.conclair_identity_sync_poll_seconds,
+            resend_seconds=settings.conclair_identity_sync_resend_seconds,
+        )
+    else:
+        logger.info(
+            "Identity registry sender disabled",
+            reason="identity_sync.enabled=false",
+        )
+
     # Initialize templates
     if TEMPLATES_DIR.exists():
         # web/ のページと同じ環境 (フィルタと global を共有する)。別の
@@ -290,6 +337,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     if app.state.quota_collector is not None:
         app.state.quota_collector.cancel()
         await asyncio.gather(app.state.quota_collector, return_exceptions=True)
+    if app.state.identity_sync is not None:
+        app.state.identity_sync.cancel()
+        await asyncio.gather(app.state.identity_sync, return_exceptions=True)
+        await app.state.identity_sync_conclair.close()
     app.state.stop_ledger_watcher.cancel()
     await asyncio.gather(app.state.stop_ledger_watcher, return_exceptions=True)
     await close_chatroom_ui_client()
@@ -303,6 +354,14 @@ def create_app() -> FastAPI:
         Configured FastAPI app.
     """
     settings = get_settings()
+    # Q-1 (r2 Obj-1-6): inconsistent Prismind endpoint settings stop startup
+    # here rather than at the first Prismind call.
+    from magickit.adapters.prismind_factory import check_startup_settings
+
+    check_startup_settings(settings)
+    # Q-1 (r4 §2.3): the entry point named in the ``prismind.call`` log
+    # (the REST API and the web dashboard share this process).
+    set_prismind_entry_point("api-web")
 
     app = FastAPI(
         title="Spirrow-Magickit",

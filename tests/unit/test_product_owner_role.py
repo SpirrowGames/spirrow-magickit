@@ -403,7 +403,7 @@ async def test_upsert_identity_grants_role_human_only_to_the_identity_human(
     identity_name, kwargs, granted
 ) -> None:
     tools = _capture(session_tools.register_tools, Settings(prismind_url="http://x"))
-    with patch.object(session_tools, "PrismindAdapter") as adapter_cls:
+    with patch.object(session_tools, "prismind_adapter") as adapter_cls:
         upstream = adapter_cls.return_value
         upstream.upsert_identity = AsyncMock(
             return_value={"success": True, "identity": {}, "created": False, "message": "ok"}

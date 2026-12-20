@@ -146,7 +146,7 @@ class TestAddTask:
     @pytest.mark.asyncio
     async def test_add_task_success(self):
         """Test successful task addition."""
-        with patch.object(task, "PrismindAdapter") as mock_adapter_class:
+        with patch.object(task, "prismind_adapter") as mock_adapter_class:
             mock_adapter = AsyncMock()
             mock_adapter.get_progress = AsyncMock(return_value={
                 "current_phase": "Phase 1",
@@ -174,7 +174,7 @@ class TestAddTask:
     @pytest.mark.asyncio
     async def test_add_task_auto_id_generation(self):
         """Test automatic task ID generation."""
-        with patch.object(task, "PrismindAdapter") as mock_adapter_class:
+        with patch.object(task, "prismind_adapter") as mock_adapter_class:
             mock_adapter = AsyncMock()
             mock_adapter.get_progress = AsyncMock(return_value={
                 "current_phase": "Phase 1",
@@ -201,7 +201,7 @@ class TestAddTask:
     @pytest.mark.asyncio
     async def test_add_task_duplicate_warning(self):
         """Test duplicate task detection."""
-        with patch.object(task, "PrismindAdapter") as mock_adapter_class:
+        with patch.object(task, "prismind_adapter") as mock_adapter_class:
             mock_adapter = AsyncMock()
             mock_adapter.get_progress = AsyncMock(return_value={
                 "current_phase": "Phase 1",
@@ -226,7 +226,7 @@ class TestAddTask:
     @pytest.mark.asyncio
     async def test_add_task_invalid_dependency(self):
         """Test validation of blocked_by task IDs."""
-        with patch.object(task, "PrismindAdapter") as mock_adapter_class:
+        with patch.object(task, "prismind_adapter") as mock_adapter_class:
             mock_adapter = AsyncMock()
             mock_adapter.get_progress = AsyncMock(return_value={
                 "current_phase": "Phase 1",
@@ -285,7 +285,7 @@ class TestAddTaskRace:
                 added_tasks.append({"task_id": kwargs["task_id"]})
             return {"success": True, "message": "ok"}
 
-        with patch.object(task, "PrismindAdapter") as mock_adapter_class:
+        with patch.object(task, "prismind_adapter") as mock_adapter_class:
             mock_adapter = AsyncMock()
             mock_adapter.get_progress = fake_get_progress
             mock_adapter.search_knowledge = AsyncMock(return_value=[])
@@ -326,7 +326,7 @@ class TestListTasks:
     @pytest.mark.asyncio
     async def test_list_tasks_success(self):
         """Test successful task listing."""
-        with patch.object(task, "PrismindAdapter") as mock_adapter_class:
+        with patch.object(task, "prismind_adapter") as mock_adapter_class:
             mock_adapter = AsyncMock()
             mock_adapter.get_progress = AsyncMock(return_value={
                 "current_phase": "Phase 1",
@@ -351,7 +351,7 @@ class TestListTasks:
     @pytest.mark.asyncio
     async def test_list_tasks_with_filter(self):
         """Test task listing with status filter."""
-        with patch.object(task, "PrismindAdapter") as mock_adapter_class:
+        with patch.object(task, "prismind_adapter") as mock_adapter_class:
             mock_adapter = AsyncMock()
             mock_adapter.get_progress = AsyncMock(return_value={
                 "current_phase": "Phase 1",
@@ -389,7 +389,7 @@ class TestStartTask:
     @pytest.mark.asyncio
     async def test_start_task_success(self):
         """Test successful task start."""
-        with patch.object(task, "PrismindAdapter") as mock_adapter_class:
+        with patch.object(task, "prismind_adapter") as mock_adapter_class:
             mock_adapter = AsyncMock()
             mock_adapter.get_progress = AsyncMock(return_value={
                 "phases": [{
@@ -417,7 +417,7 @@ class TestStartTask:
     @pytest.mark.asyncio
     async def test_start_task_dependency_not_met(self):
         """Test starting task with incomplete dependencies."""
-        with patch.object(task, "PrismindAdapter") as mock_adapter_class:
+        with patch.object(task, "prismind_adapter") as mock_adapter_class:
             mock_adapter = AsyncMock()
             mock_adapter.get_progress = AsyncMock(return_value={
                 "phases": [{
@@ -441,7 +441,7 @@ class TestStartTask:
     @pytest.mark.asyncio
     async def test_start_task_force_with_incomplete_deps(self):
         """Test force starting task with incomplete dependencies."""
-        with patch.object(task, "PrismindAdapter") as mock_adapter_class:
+        with patch.object(task, "prismind_adapter") as mock_adapter_class:
             mock_adapter = AsyncMock()
             mock_adapter.get_progress = AsyncMock(return_value={
                 "phases": [{
@@ -480,7 +480,7 @@ class TestCompleteTask:
     @pytest.mark.asyncio
     async def test_complete_task_success(self):
         """Test successful task completion."""
-        with patch.object(task, "PrismindAdapter") as mock_adapter_class:
+        with patch.object(task, "prismind_adapter") as mock_adapter_class:
             mock_adapter = AsyncMock()
             mock_adapter.get_progress = AsyncMock(return_value={
                 "phases": [{
@@ -512,7 +512,7 @@ class TestCompleteTask:
     @pytest.mark.asyncio
     async def test_complete_task_records_learnings(self):
         """Test that learnings are recorded as knowledge."""
-        with patch.object(task, "PrismindAdapter") as mock_adapter_class:
+        with patch.object(task, "prismind_adapter") as mock_adapter_class:
             mock_adapter = AsyncMock()
             mock_adapter.get_progress = AsyncMock(return_value={
                 "phases": [{
@@ -552,7 +552,7 @@ class TestBlockTask:
     @pytest.mark.asyncio
     async def test_block_task_success(self):
         """Test successful task blocking."""
-        with patch.object(task, "PrismindAdapter") as mock_adapter_class:
+        with patch.object(task, "prismind_adapter") as mock_adapter_class:
             mock_adapter = AsyncMock()
             mock_adapter.get_progress = AsyncMock(return_value={
                 "phases": [{
@@ -581,7 +581,7 @@ class TestBlockTask:
     @pytest.mark.asyncio
     async def test_block_task_impact_analysis(self):
         """Test impact analysis when blocking a task."""
-        with patch.object(task, "PrismindAdapter") as mock_adapter_class:
+        with patch.object(task, "prismind_adapter") as mock_adapter_class:
             mock_adapter = AsyncMock()
             mock_adapter.get_progress = AsyncMock(return_value={
                 "phases": [{
@@ -623,7 +623,7 @@ class TestGetTask:
     @pytest.mark.asyncio
     async def test_get_task_success(self):
         """Test successful task retrieval."""
-        with patch.object(task, "PrismindAdapter") as mock_adapter_class:
+        with patch.object(task, "prismind_adapter") as mock_adapter_class:
             mock_adapter = AsyncMock()
             mock_adapter.call = AsyncMock(return_value={
                 "success": True,
@@ -651,7 +651,7 @@ class TestGetTask:
     @pytest.mark.asyncio
     async def test_get_task_with_knowledge(self):
         """Test get_task with related knowledge."""
-        with patch.object(task, "PrismindAdapter") as mock_adapter_class:
+        with patch.object(task, "prismind_adapter") as mock_adapter_class:
             mock_adapter = AsyncMock()
             mock_adapter.call = AsyncMock(return_value={
                 "success": True,
@@ -697,7 +697,7 @@ class TestDeleteTask:
     @pytest.mark.asyncio
     async def test_delete_task_success(self):
         """Test successful task deletion."""
-        with patch.object(task, "PrismindAdapter") as mock_adapter_class:
+        with patch.object(task, "prismind_adapter") as mock_adapter_class:
             mock_adapter = AsyncMock()
             mock_adapter.get_progress = AsyncMock(return_value={
                 "phases": [{
@@ -728,7 +728,7 @@ class TestDeleteTask:
     @pytest.mark.asyncio
     async def test_delete_task_with_dependencies_no_cascade(self):
         """Test delete_task fails with dependencies when cascade is disabled."""
-        with patch.object(task, "PrismindAdapter") as mock_adapter_class:
+        with patch.object(task, "prismind_adapter") as mock_adapter_class:
             mock_adapter = AsyncMock()
             mock_adapter.get_progress = AsyncMock(return_value={
                 "phases": [{
@@ -765,7 +765,7 @@ class TestUpdateTask:
     @pytest.mark.asyncio
     async def test_update_task_success(self):
         """Test successful task update."""
-        with patch.object(task, "PrismindAdapter") as mock_adapter_class:
+        with patch.object(task, "prismind_adapter") as mock_adapter_class:
             mock_adapter = AsyncMock()
             mock_adapter.call = AsyncMock(return_value={
                 "success": True,
@@ -793,7 +793,7 @@ class TestUpdateTask:
     @pytest.mark.asyncio
     async def test_update_task_phase_move(self):
         """Test task phase move."""
-        with patch.object(task, "PrismindAdapter") as mock_adapter_class:
+        with patch.object(task, "prismind_adapter") as mock_adapter_class:
             mock_adapter = AsyncMock()
             mock_adapter.call = AsyncMock(return_value={
                 "success": True,
@@ -820,7 +820,7 @@ class TestUpdateTask:
     @pytest.mark.asyncio
     async def test_update_task_invalid_dependency(self):
         """Test update_task fails with invalid dependency."""
-        with patch.object(task, "PrismindAdapter") as mock_adapter_class:
+        with patch.object(task, "prismind_adapter") as mock_adapter_class:
             mock_adapter = AsyncMock()
             mock_adapter.get_progress = AsyncMock(return_value={
                 "phases": [{
@@ -856,7 +856,7 @@ class TestShortcutTools:
     @pytest.mark.asyncio
     async def test_move_task_to_phase(self):
         """Test move_task_to_phase shortcut."""
-        with patch.object(task, "PrismindAdapter") as mock_adapter_class:
+        with patch.object(task, "prismind_adapter") as mock_adapter_class:
             mock_adapter = AsyncMock()
             mock_adapter.call = AsyncMock(return_value={
                 "success": True,
@@ -880,7 +880,7 @@ class TestShortcutTools:
     @pytest.mark.asyncio
     async def test_set_task_priority(self):
         """Test set_task_priority shortcut."""
-        with patch.object(task, "PrismindAdapter") as mock_adapter_class:
+        with patch.object(task, "prismind_adapter") as mock_adapter_class:
             mock_adapter = AsyncMock()
             mock_adapter.call = AsyncMock(return_value={
                 "success": True,
@@ -913,7 +913,7 @@ class TestShortcutTools:
     @pytest.mark.asyncio
     async def test_set_task_blockers(self):
         """Test set_task_blockers shortcut."""
-        with patch.object(task, "PrismindAdapter") as mock_adapter_class:
+        with patch.object(task, "prismind_adapter") as mock_adapter_class:
             mock_adapter = AsyncMock()
             mock_adapter.get_progress = AsyncMock(return_value={
                 "phases": [{

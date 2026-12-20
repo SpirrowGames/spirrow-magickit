@@ -8,12 +8,16 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fastmcp import FastMCP
 
 from magickit.adapters.lexora import LexoraAdapter
-from magickit.adapters.prismind import PrismindAdapter
+from magickit.adapters.prismind_factory import prismind_adapter, request_call_auth
+
+
+if TYPE_CHECKING:  # annotations only; build adapters with prismind_adapter()
+    from magickit.adapters.prismind import PrismindAdapter
 from magickit.config import Settings
 from magickit.utils.logging import get_logger
 from magickit.utils.user import get_current_user
@@ -323,10 +327,7 @@ async def smart_create_document_impl(
     # Auto-detect user if not specified
     effective_user = user or get_current_user()
 
-    prismind = PrismindAdapter(
-        sse_url=settings.prismind_url,
-        timeout=settings.prismind_timeout,
-    )
+    prismind = prismind_adapter(settings, request_call_auth(settings))
 
     type_registered = False
     registered_type = None
@@ -585,10 +586,7 @@ async def smart_update_document_impl(
     """
     effective_user = user or get_current_user()
 
-    prismind = PrismindAdapter(
-        sse_url=settings.prismind_url,
-        timeout=settings.prismind_timeout,
-    )
+    prismind = prismind_adapter(settings, request_call_auth(settings))
 
     type_registered = False
     registered_type = None

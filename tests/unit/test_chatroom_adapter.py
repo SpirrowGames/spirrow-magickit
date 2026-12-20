@@ -626,3 +626,46 @@ async def test_get_thread_only_asks_for_the_digest_when_told(
         "mode": "full",
         "include_digest": "true",
     }
+
+
+# ---- identity_name pass-through (T-chatroom-ops-pass-identity PR-A2) ----
+
+
+@pytest.mark.asyncio
+async def test_read_paths_forward_identity_name_only_when_given(
+    adapter: ChatroomAdapter,
+) -> None:
+    request_mock = _patch_request(adapter, _resp(200, {"items": [], "total": 0}))
+
+    await adapter.list_threads(project="p", identity_name="Heisenberg")
+    assert ("identity_name", "Heisenberg") in request_mock.call_args.kwargs["params"]
+    await adapter.get_thread(project="p", thread_id="T-1", identity_name="Heisenberg")
+    assert request_mock.call_args.kwargs["params"] == {
+        "mode": "full", "identity_name": "Heisenberg",
+    }
+    await adapter.list_events(project="p", identity_name="Heisenberg")
+    assert ("identity_name", "Heisenberg") in request_mock.call_args.kwargs["params"]
+
+    # None and "" both mean "no reader": the key is not sent at all.
+    for absent in (None, ""):
+        await adapter.list_threads(project="p", identity_name=absent)
+        assert "identity_name" not in dict(request_mock.call_args.kwargs["params"])
+        await adapter.get_thread(project="p", thread_id="T-1", identity_name=absent)
+        assert "identity_name" not in request_mock.call_args.kwargs["params"]
+        await adapter.list_events(project="p", identity_name=absent)
+        assert "identity_name" not in dict(request_mock.call_args.kwargs["params"])
+
+
+@pytest.mark.asyncio
+async def test_mark_all_read_route_and_body(adapter: ChatroomAdapter) -> None:
+    answer = {
+        "project": "p", "identity_name": "Bohr",
+        "threads_seen": 3, "advanced": 2, "skipped": None,
+    }
+    request_mock = _patch_request(adapter, _resp(200, answer))
+    result = await adapter.mark_all_read(project="p", identity_name="Bohr")
+    call = request_mock.call_args
+    assert call.args[0] == "POST"
+    assert call.args[1] == "/v1/projects/p/read-all"
+    assert call.kwargs["json"] == {"identity_name": "Bohr"}
+    assert result == answer
