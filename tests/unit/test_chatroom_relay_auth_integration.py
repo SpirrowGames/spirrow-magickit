@@ -309,6 +309,16 @@ async def test_relay_credential_refused_decision_inbox_tools(
 
     monkeypatch.setattr(decision_inbox_api, "inbox_list", fake_list)
     monkeypatch.setattr(decision_inbox_api, "card_get", fake_get)
+
+    from magickit.mcp.tools import decision_inbox
+
+    logs: list[dict[str, Any]] = []
+
+    class _Recorder:
+        def info(self, event: str, **kw: Any) -> None:
+            logs.append({"event": event, **kw})
+
+    monkeypatch.setattr(decision_inbox, "logger", _Recorder())
     async with _serving(authed_mcp) as app:
         relay = await _mint(authed_mcp.auth, "g-relay")
         async with _client(app, relay) as c:
@@ -322,3 +332,13 @@ async def test_relay_credential_refused_decision_inbox_tools(
             assert (await c.call_tool("decision_inbox_list", {})).data["ok"] is True
             got = await c.call_tool("decision_card_get", _DECISION_TOOLS["decision_card_get"])
             assert got.data["error_type"] == "not_in_inbox"
+    # PR #197 gate round 2 Obj-2-7: each call records the verified principal and
+    # the OAuth client_id (the parent thread's measurement of which client Duet is).
+    reads = [e for e in logs if e["event"] == "decision inbox read"]
+    assert [e["tool"] for e in reads] == ["decision_inbox_list", "decision_card_get"]
+    for e in reads:
+        assert e["principal"] == f"google:{HUMAN_EMAIL}"
+        # The verified token's client_id: under OAuthProxy the upstream OAuth
+        # client (the harness's GOOGLE_OAUTH_CLIENT_ID), not the MCP client
+        # registered with the proxy ("mcp-client") -- see the tool module docstring.
+        assert e["client_id"] == "client-id"

@@ -180,8 +180,21 @@ def _material_from_row(row: dict[str, Any]) -> dict[str, Any]:
 
 async def read_materials(db_path: str) -> list[dict[str, Any]]:
     """``DecisionMaterialStore.list_materials`` の読み取り専用版 (同じ列)。"""
+    return (await _read_materials_with_state(db_path))[0]
+
+
+async def _read_materials_with_state(db_path: str) -> tuple[list[dict[str, Any]], str]:
+    """材料の一覧と、その読み取りで分かったストアの状態 (``STORE_OK`` / ``STORE_ABSENT``)。
+
+    状態は読み取りそのものの結果 (:func:`_ro_run` の ``stat``) から取る。別に
+    もう一度 ``stat`` しない (PR #197 gate round 2 advisory 9: 2 回目は event loop の
+    上で走り、読み取りと違う瞬間のファイルを見る)。読めなければ
+    :class:`StoreUnreadable`。
+    """
     rows = await _ro_select(db_path, "decision_materials", _MATERIAL_LIST_COLUMNS)
-    return [_material_from_row(r) for r in rows or []]
+    if rows is None:
+        return [], STORE_ABSENT
+    return [_material_from_row(r) for r in rows], STORE_OK
 
 
 async def read_material(db_path: str, project: str, thread_id: str) -> dict[str, Any] | None:
@@ -227,16 +240,24 @@ def _parked_join(conn: sqlite3.Connection) -> list[dict[str, Any]] | None:
         (f"s.{c}" if c in sync_cols else "NULL") + f" AS s_{c}" for c in _PARKED_SYNC_COLUMNS
     ]
     join = ""
+    rows_readable = False
     if "parked_index_rows" in tables:
         row_cols = present("parked_index_rows")
-        if "project" in row_cols:
+        # 行を組み立てるのに要る列 (結合の project と、行の識別子 thread_id)。
+        # 無ければ行を読めない ∴ 結合しない。そのとき sync が行があると言って
+        # いれば、下の照合で「読めない」になる (PR #197 gate round 2 Obj-2-5)。
+        if {"project", "thread_id"} <= row_cols:
+            rows_readable = True
             join = " LEFT JOIN parked_index_rows r ON r.project = s.project"
             picked += [
                 (f"r.{c}" if c in row_cols else "NULL") + f" AS r_{c}"
                 for c in _PARKED_ROW_COLUMNS
             ]
     rows = conn.execute(f"SELECT {', '.join(picked)} FROM parked_index_sync s{join}").fetchall()
-    return [dict(r) for r in rows]
+    out = [dict(r) for r in rows]
+    if not rows_readable and any(r.get("s_row_count") for r in out):
+        raise sqlite3.DatabaseError("parked_index_rows cannot be read")
+    return out
 
 
 async def read_parked_snapshot(db_path: str) -> dict[str, dict[str, Any]]:
@@ -256,6 +277,15 @@ async def read_parked_snapshot(db_path: str) -> dict[str, dict[str, Any]]:
     for r in sorted(rows, key=lambda r: (str(r["last_msg_at"] or ""), str(r["thread_id"]))):
         project = r.pop("project")
         snapshot[project]["rows"].append({**r, "protocol_violation": bool(r["protocol_violation"])})
+    # ``row_count`` は rows と同じトランザクションで書かれる (``ParkedIndexStore``
+    # の不変条件「返った行数 == row_count」)。合わなければ、宣言された世代を
+    # 組み立て直せていない ∴ 空の一覧として扱わず「読めない」にする
+    # (Obj-2-5: ``tests/unit/test_decision_inbox_api.py::
+    # test_parked_snapshot_that_cannot_be_rebuilt_is_unreadable``)。
+    for entry in snapshot.values():
+        declared = entry.get("row_count")
+        if not isinstance(declared, int) or declared != len(entry["rows"]):
+            raise StoreUnreadable("row_count_mismatch")
     return snapshot
 
 
@@ -293,6 +323,7 @@ NOTICE_CONCLAIR = "conclair_unreadable"
 NOTICE_MATERIALS = "material_store_unreadable"
 NOTICE_PARKED = "parked_index_unreadable"
 NOTICE_HINTS = "next_hint_store_unreadable"
+NOTICE_CONCLAIR_PARKED = NOTICE_CONCLAIR + ":parked_project"
 
 #: 人手タスクの行を読むために並べて走らせる ``get_thread`` の数 (Obj-1-15)。
 _HUMAN_TASK_READS = 4
@@ -344,11 +375,8 @@ async def _collect(settings: Settings, adapter: ChatroomAdapter) -> _Inbox:
     notices: list[str] = []
     partial = False
 
-    material_store = STORE_OK
     try:
-        materials = await read_materials(settings.db_path)
-        if _probe(settings.db_path) == STORE_ABSENT:
-            material_store = STORE_ABSENT
+        materials, material_store = await _read_materials_with_state(settings.db_path)
     except StoreUnreadable as e:
         logger.warning("decision inbox api: material store unreadable", kind=e.kind)
         materials, material_store, partial = [], STORE_UNREADABLE, True
@@ -384,6 +412,14 @@ async def _collect(settings: Settings, adapter: ChatroomAdapter) -> _Inbox:
             if (entry or {}).get("rows") and p not in live.decided_projects
         )  # fmt: skip
         await board._list_parked_threads(adapter, unread, live)
+        # ``_list_parked_threads`` は読めなかった project を notice にしない。
+        # その合図は「``decided_projects`` に入らなかった」ことだけ (読めた project
+        # だけを入れる)。その project の行は鮮度の照合なしで残る ∴ 一覧は不完全
+        # (Obj-2-3: ``tests/unit/test_decision_inbox_api.py::
+        # test_parked_only_project_lookup_failure_is_partial``)。
+        if any(p not in live.decided_projects for p in unread):
+            partial = True
+            notices.append(NOTICE_CONCLAIR_PARKED)
     before = len(live.notices)
     board._cards_from_parked(snapshot, live, now=datetime.now(UTC))
     if len(live.notices) > before:
@@ -439,7 +475,7 @@ def _redaction_keeps(ids: dict[str, str]) -> bool:
     return True
 
 
-async def _safe_cards(inbox: _Inbox) -> tuple[list[tuple[board.Card, dict[str, str]]], int]:
+def _safe_cards(inbox: _Inbox) -> tuple[list[tuple[board.Card, dict[str, str]]], int]:
     """識別子を返せるカードと、外した件数。"""
     kept: list[tuple[board.Card, dict[str, str]]] = []
     dropped = 0
@@ -459,9 +495,17 @@ def _material_state_for(inbox: _Inbox, card: board.Card) -> str | None:
     return decisions._classify_judgement_state(material, card.head_msg_id)
 
 
-def _since_for(inbox: _Inbox, card: board.Card) -> tuple[str | None, str | None]:
-    """材料が無いカードだけ、スレッドの最後の投稿の時刻 (Conclair の値そのまま)。"""
-    if card.has_material:
+def _since_for(
+    inbox: _Inbox, card: board.Card, material_state: str | None
+) -> tuple[str | None, str | None]:
+    """材料が無いと確かめられたカードだけ、スレッドの最後の投稿の時刻 (Conclair の値)。
+
+    ``material_state`` は呼び手が確かめた状態 (一覧は集めたときの、詳細は集めた
+    ときと詳細の読み取りが一致した状態)。``"absent"`` 以外 (材料がある・読めず
+    ``None``) では返さない (PR #197 gate round 2 Obj-2-1 / 2-2:
+    ``tests/unit/test_decision_inbox_api.py::test_no_since_when_material_is_unknown``)。
+    """
+    if card.has_material or material_state != "absent":
         return None, None
     thread = inbox.threads.get((str(card.project), str(card.thread_id)))
     if not thread or str(thread.get("last_msg_id") or "") != (card.head_msg_id or ""):
@@ -472,6 +516,24 @@ def _since_for(inbox: _Inbox, card: board.Card) -> tuple[str | None, str | None]
     return value, SINCE_THREAD_LAST_MSG_AT
 
 
+def _thread_envelope(got: Any) -> tuple[dict[str, Any], list[dict[str, Any]]] | None:
+    """``get_thread`` の結果を検める。``(thread, messages)`` か、形が違えば ``None``。
+
+    error・``thread`` が dict でない・``messages`` が空でない list でない・末尾が
+    dict でない、のどれも ``None`` (Obj-2-4: 一覧と詳細で同じ検査を使う。
+    ``tests/unit/test_decision_inbox_api.py::test_malformed_thread_envelope_is_unreadable``)。
+    """
+    if not isinstance(got, dict) or ops._is_error(got):
+        return None
+    thread = got.get("thread")
+    messages = got.get("messages")
+    if not isinstance(thread, dict):
+        return None
+    if not isinstance(messages, list) or not messages or not isinstance(messages[-1], dict):
+        return None
+    return thread, messages
+
+
 def _human_task_of(got: Any, head_msg_id: str) -> tuple[bool, str | None]:
     """``get_thread`` の結果から、集めたときの head の HUMAN-TASK 行を取る。
 
@@ -479,12 +541,11 @@ def _human_task_of(got: Any, head_msg_id: str) -> tuple[bool, str | None]:
     head (``last_msg_id``) か末尾の msg が集めたときの head と違えば ``(False, None)``
     (Obj-1-1 / 1-2 / 1-3: 新しい msg の指示を古いカードに付けない)。
     """
-    if not isinstance(got, dict) or ops._is_error(got):
+    envelope = _thread_envelope(got)
+    if envelope is None:
         return False, None
-    messages = got.get("messages")
-    if not isinstance(messages, list) or not messages or not isinstance(messages[-1], dict):
-        return False, None
-    head = decisions._head_msg_id_from_thread(got.get("thread") or {})
+    thread, messages = envelope
+    head = decisions._head_msg_id_from_thread(thread)
     if head != head_msg_id or str(messages[-1].get("msg_id") or "") != head_msg_id:
         return False, None
     return True, _human_task_line(messages)
@@ -501,12 +562,20 @@ async def _read_human_tasks(
         async with gate:
             try:
                 got = await adapter.get_thread(project=ids["project"], thread_id=ids["thread_id"])
+                # 結果の検めも同じ例外の境界の中 (Obj-2-4)。
+                return _human_task_of(got, ids["head_msg_id"])
             except Exception as e:  # noqa: BLE001
                 logger.warning("decision inbox api: get_thread failed", error_type=type(e).__name__)
                 return False, None
-        return _human_task_of(got, ids["head_msg_id"])
 
     return list(await asyncio.gather(*(one(ids) for ids in wanted)))
+
+
+def _material_token(material: dict[str, Any] | None) -> tuple[Any, ...] | None:
+    """材料の世代を見分ける値 (一覧で読む列そのもの。``stored_at`` を含む)。"""
+    if material is None:
+        return None
+    return tuple(material.get(c) for c in _MATERIAL_LIST_COLUMNS)
 
 
 def _redact_display(display: dict[str, Any]) -> dict[str, Any] | None:
@@ -524,7 +593,7 @@ async def inbox_list(
     if type_ and type_ not in INBOX_TYPES:
         return {"ok": False, "error_type": "bad_type", "message": f"type must be one of {INBOX_TYPES}"}
     inbox = await _collect(settings, adapter)
-    kept, dropped = await _safe_cards(inbox)
+    kept, dropped = _safe_cards(inbox)
     notices = list(inbox.notices)
     partial = inbox.partial
     if dropped:
@@ -553,7 +622,8 @@ async def inbox_list(
     display_dropped = 0
     for card, ids in selected:
         human_task = task_lines.get(ids["key"], (True, None))[1]
-        since, since_meaning = _since_for(inbox, card)
+        material_state = _material_state_for(inbox, card)
+        since, since_meaning = _since_for(inbox, card, material_state)
         display = _redact_display(
             {
                 "title": card.title,
@@ -566,7 +636,7 @@ async def inbox_list(
             **ids,
             "inbox_type": card.inbox_type,
             "ask": card.ask,
-            "material_state": _material_state_for(inbox, card),
+            "material_state": material_state,
             "since": since,
             "since_meaning": since_meaning,
         }
@@ -587,7 +657,7 @@ async def card_get(
 ) -> dict[str, Any]:
     """``decision_card_get`` の中身。受信箱に載っていなければ中身を返さない。"""
     inbox = await _collect(settings, adapter)
-    kept, _dropped = await _safe_cards(inbox)
+    kept, _dropped = _safe_cards(inbox)
     found = next(
         ((c, ids) for c, ids in kept if ids["project"] == project and ids["thread_id"] == thread_id),
         None,
@@ -616,16 +686,16 @@ async def card_get(
     except Exception as e:  # noqa: BLE001
         logger.warning("decision inbox api: get_thread failed", error_type=type(e).__name__)
         got = None
-    if not isinstance(got, dict) or ops._is_error(got) or not got.get("messages"):
+    envelope = _thread_envelope(got)
+    if envelope is None:
         return {
             "ok": False,
             "error_type": "thread_unreadable",
             "message": "the thread could not be read",
         }
-    messages = got.get("messages") or []
-    thread_meta = got.get("thread") or {}
+    thread_meta, messages = envelope
     head = decisions._head_msg_id_from_thread(thread_meta)
-    last = messages[-1] if isinstance(messages[-1], dict) else {}
+    last = messages[-1]
     if head != ids["head_msg_id"] or str(last.get("msg_id") or "") != ids["head_msg_id"]:
         # 受信箱を集めた後にスレッドが動いた。集めた head の識別子に新しい head の
         # 材料を載せない (Obj-1-1)。もう一度一覧を読んでもらう。
@@ -636,17 +706,35 @@ async def card_get(
         }
 
     material: dict[str, Any] | None = None
-    material_state: str | None
-    try:
-        material = await read_material(settings.db_path, project, thread_id)
-        material_state = decisions._classify_judgement_state(material, head)
-    except StoreUnreadable as e:
-        material_state = None
-        partial = True
-        notices.append(f"{NOTICE_MATERIALS}:{e.kind}")
+    material_state: str | None = None
+    if inbox.material_store == STORE_UNREADABLE:
+        # 集めたときに材料を読めていない ∴ カードの分類 (ask・材料の有無) は材料を
+        # 見ずに決まった。ここで読んだ材料を載せると、別の時点の分類と材料が混ざる
+        # (Obj-2-1)。状態は不明のまま返す (notice は集めたときのもの)。
+        pass
+    else:
+        try:
+            material = await read_material(settings.db_path, project, thread_id)
+        except StoreUnreadable as e:
+            partial = True
+            notices.append(f"{NOTICE_MATERIALS}:{e.kind}")
+        else:
+            collected = inbox.materials.get((project, thread_id))
+            if _material_token(collected) != _material_token(material):
+                # head は同じでも、集めた後に材料が保存された・保存し直された・
+                # 消えた。集めたときの分類と、今の材料を組み合わせない (Obj-2-1:
+                # ``tests/unit/test_decision_inbox_api.py::
+                # test_card_get_refuses_when_material_changed_after_collection``)。
+                return {
+                    "ok": False,
+                    "error_type": "material_changed",
+                    "message": "the judgement material changed after the inbox was read;"
+                    " list the inbox again",
+                }
+            material_state = decisions._classify_judgement_state(material, head)
 
     thread_write_state = decisions._thread_write_state(thread_meta)
-    since, since_meaning = _since_for(inbox, card)
+    since, since_meaning = _since_for(inbox, card, material_state)
     out: dict[str, Any] = {
         "ok": True,
         **ids,

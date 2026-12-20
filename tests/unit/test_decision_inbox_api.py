@@ -660,7 +660,7 @@ async def test_incomplete_inbox_does_not_claim_non_membership(
     async def unreadable(_db: str) -> Any:
         raise api.StoreUnreadable("database_error")
 
-    monkeypatch.setattr(api, "read_materials", unreadable)
+    monkeypatch.setattr(api, "_read_materials_with_state", unreadable)
     out = await api.card_get(_settings(db), adapter, project=P, thread_id="T-a")
     assert out["ok"] is False and out["error_type"] == "membership_unavailable"
     assert "choices_display" not in out
@@ -766,3 +766,192 @@ def test_built_wheel_ships_the_tld_snapshot_and_imports(tmp_path: Any) -> None:
         cwd=tmp_path, env=env,
     )  # fmt: skip
     assert out.stdout.strip().splitlines()[-1] == "on <HOST_1> now"  # logs also go to stdout
+
+
+# --- PR #197 gate round 2 -------------------------------------------------------
+
+
+async def test_card_get_refuses_when_material_changed_after_collection(
+    db: str, registered: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Obj-2-1: a parked card collected without material; material saved for the SAME
+    head before detail reads it. Detail never pairs the old classification and a
+    thread-time ``since`` with the new material."""
+    await _put_parked(db, [("T-p", "msg-5", "decision")])
+    adapter = FakeAdapter({"T-p": _thread("T-p", "msg-5")}, {"T-p": _parked_msg("msg-5")})
+    real_read = api.read_material
+
+    async def saved_meanwhile(db_path: str, project: str, thread_id: str) -> Any:
+        await _put_material(db, "T-p", "msg-5", question="SAVED-LATER")
+        return await real_read(db_path, project, thread_id)
+
+    monkeypatch.setattr(api, "read_material", saved_meanwhile)
+    out = await api.card_get(_settings(db), adapter, project=P, thread_id="T-p")
+    assert out["ok"] is False and out["error_type"] == "material_changed"
+    assert "SAVED-LATER" not in json.dumps(out) and "since" not in out
+
+
+async def test_card_get_refuses_when_material_resaved_under_the_same_head(
+    db: str, registered: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Obj-2-1: material re-saved (A → B) under an unchanged head between collect and detail."""
+    await _put_material(db, "T-a", "msg-10", question="OLD")
+    adapter = FakeAdapter({"T-a": _thread("T-a", "msg-10")}, {"T-a": _parked_msg("msg-10")})
+    real_read = api.read_material
+
+    async def resaved(db_path: str, project: str, thread_id: str) -> Any:
+        await _put_material(db, "T-a", "msg-10", question="NEW")
+        return await real_read(db_path, project, thread_id)
+
+    monkeypatch.setattr(api, "read_material", resaved)
+    out = await api.card_get(_settings(db), adapter, project=P, thread_id="T-a")
+    assert out["ok"] is False and out["error_type"] == "material_changed"
+
+
+async def test_no_since_when_material_is_unknown(
+    db: str, registered: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Obj-2-2: material store unreadable → neither timestamp field, list or detail,
+    and detail does not read material the collection could not see."""
+    await _put_parked(db, [("T-p", "msg-5", "decision")])
+    await _put_material(db, "T-p", "msg-5", question="UNSEEN")
+    adapter = FakeAdapter({"T-p": _thread("T-p", "msg-5")}, {"T-p": _parked_msg("msg-5")})
+
+    async def unreadable(_db: str) -> Any:
+        raise api.StoreUnreadable("database_error")
+
+    monkeypatch.setattr(api, "_read_materials_with_state", unreadable)
+    out = await api.inbox_list(_settings(db), adapter)
+    (item,) = out["items"]
+    assert item["material_state"] is None
+    assert item["since"] is None and item["since_meaning"] is None
+    detail = await api.card_get(_settings(db), adapter, project=P, thread_id="T-p")
+    assert detail["ok"] is True and detail["material_state"] is None
+    assert detail["since"] is None and detail["since_meaning"] is None
+    assert "UNSEEN" not in json.dumps(detail) and "choices_display" not in detail
+
+
+class ParkedLookupFails(FakeAdapter):
+    """No material project; the parked-only project's thread list fails."""
+
+    async def list_threads(self, *, project: str, limit: int = 500) -> dict[str, Any]:
+        self.calls.append("list_threads")
+        return {"error_type": "Unreachable", "error": "down"}
+
+
+async def test_parked_only_project_lookup_failure_is_partial(db: str) -> None:
+    """Obj-2-3: the parked-thread lookup failing marks the inbox partial, so detail
+    answers ``membership_unavailable`` instead of a definite ``not_in_inbox``."""
+    await _put_parked(db, [("T-p", "msg-5", "decision")])
+    adapter = ParkedLookupFails({"T-p": _thread("T-p", "msg-5")}, {"T-p": _parked_msg("msg-5")})
+    out = await api.inbox_list(_settings(db), adapter)
+    assert out["partial"] is True
+    assert api.NOTICE_CONCLAIR_PARKED in out["notices"]
+    other = await api.card_get(_settings(db), adapter, project=P, thread_id="T-other")
+    assert other["error_type"] == "membership_unavailable"
+
+
+class EnvelopeAdapter(FakeAdapter):
+    def __init__(self, *a: Any, envelope: Any, **kw: Any) -> None:
+        super().__init__(*a, **kw)
+        self.envelope = envelope
+
+    async def get_thread(self, *, project: str, thread_id: str, **_kw: Any) -> Any:
+        self.calls.append("get_thread")
+        return self.envelope
+
+
+@pytest.mark.parametrize(
+    "envelope",
+    [
+        {"thread": {"last_msg_id": "msg-3"}, "messages": {"items": []}},
+        {"thread": {"last_msg_id": "msg-3"}, "messages": 7},
+        {"thread": "msg-3", "messages": [{"msg_id": "msg-3"}]},
+        {"thread": {"last_msg_id": "msg-3"}, "messages": ["msg-3"]},
+    ],
+    ids=["messages-mapping", "messages-int", "thread-str", "last-not-mapping"],
+)
+async def test_malformed_thread_envelope_is_unreadable(db: str, envelope: Any) -> None:
+    """Obj-2-4: one validator for list and detail; a malformed envelope never aborts."""
+    await _put_parked(db, [("T-h", "msg-3", "operator_work")])
+    adapter = EnvelopeAdapter(
+        {"T-h": _thread("T-h", "msg-3")}, {"T-h": _parked_msg("msg-3")}, envelope=envelope
+    )
+    out = await api.inbox_list(_settings(db), adapter)
+    assert out["ok"] is True and out["partial"] is True
+    assert out["notices"] == [api._notice_human_task_unverified(1)]
+    detail = await api.card_get(_settings(db), adapter, project=P, thread_id="T-h")
+    assert detail == {
+        "ok": False,
+        "error_type": "thread_unreadable",
+        "message": "the thread could not be read",
+    }
+
+
+@pytest.mark.parametrize("missing", ["project", "thread_id"])
+async def test_parked_snapshot_that_cannot_be_rebuilt_is_unreadable(
+    db: str, missing: str
+) -> None:
+    """Obj-2-5: a sync row declaring 2 rows with a rows table lacking an identity
+    column is unreadable (and the inbox partial), not an empty snapshot."""
+    async with aiosqlite.connect(db) as conn:
+        await ParkedIndexStore(db_path=db)._create_tables(conn)
+        await conn.execute("DROP TABLE parked_index_rows")
+        cols = [c for c in ("project", "thread_id", "head_msg_id", "lane") if c != missing]
+        await conn.execute(f"CREATE TABLE parked_index_rows ({', '.join(cols)})")
+        await conn.execute(
+            "INSERT INTO parked_index_sync VALUES (?, 1, 'all', ?, 86400, ?, 2)", (P, NOW, NOW)
+        )
+        await conn.commit()
+    with pytest.raises(api.StoreUnreadable):
+        await api.read_parked_snapshot(db)
+    adapter = FakeAdapter({}, {})
+    out = await api.inbox_list(_settings(db), adapter)
+    assert out["partial"] is True
+    assert any(n.startswith(api.NOTICE_PARKED) for n in out["notices"])
+    got = await api.card_get(_settings(db), adapter, project=P, thread_id="T-p")
+    assert got["error_type"] == "membership_unavailable"
+
+
+async def test_parked_row_count_mismatch_is_unreadable(db: str) -> None:
+    """Obj-2-5: declared row_count must equal the rows rebuilt from the same SELECT."""
+    await _put_parked(db, [("T-p", "msg-5", "decision")])
+    async with aiosqlite.connect(db) as conn:
+        await conn.execute("UPDATE parked_index_sync SET row_count = 2")
+        await conn.commit()
+    with pytest.raises(api.StoreUnreadable) as e:
+        await api.read_parked_snapshot(db)
+    assert e.value.kind == "row_count_mismatch"
+
+
+def test_production_unauthenticated_server_has_no_decision_tools(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Obj-2-6: the production ``create_mcp_server()`` decides registration itself.
+
+    Built with auth disabled (the loop instance) neither tool exists; built with
+    auth on, both do. The test does not pass ``allow_read`` itself.
+    """
+    import asyncio
+    import importlib
+    import sys
+    from unittest.mock import patch
+
+    from magickit import config
+
+    monkeypatch.setenv("MAGICKIT_AUTH_DISABLED", "1")
+    monkeypatch.delenv("GITHUB_MCP_PAT", raising=False)
+    config.get_settings.cache_clear()
+    sys.modules.pop("magickit.mcp_server", None)
+    tools = {"decision_inbox_list", "decision_card_get"}
+    try:
+        mcp_server = importlib.import_module("magickit.mcp_server")
+        for disabled in (True, False):
+            with patch.object(mcp_server, "auth_disabled", return_value=disabled), \
+                    patch.object(mcp_server, "_build_auth_provider", return_value=None):
+                server = mcp_server.create_mcp_server()
+                names = set(asyncio.run(server.get_tools()).keys())
+            assert (tools & names) == (set() if disabled else tools), (disabled, names & tools)
+    finally:
+        sys.modules.pop("magickit.mcp_server", None)
+        config.get_settings.cache_clear()

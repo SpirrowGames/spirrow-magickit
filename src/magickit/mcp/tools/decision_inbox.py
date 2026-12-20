@@ -7,8 +7,9 @@ Two tools, ``decision_inbox_list`` and ``decision_card_get``. Both are
 registered only where the caller authenticated (``allow_read`` is
 ``not auth_disabled()``, the same split as ``precedent_search``): the loop
 instance does not get them, and they are not on the mindwire-readonly proxy
-(ADR-2026-12-06-26 lists tools by name). Pinned by
-``tests/unit/test_decision_inbox_api.py::test_tools_only_on_oauth_instance``.
+(ADR-2026-12-06-26 lists tools by name). Pinned through the production
+``create_mcp_server()`` by
+``tests/unit/test_decision_inbox_api.py::test_production_unauthenticated_server_has_no_decision_tools``.
 
 Authorisation is ruling A: the same condition as ``chatroom_get_thread`` (an
 authenticated OAuth principal). The relay credential is refused by M-4
@@ -16,9 +17,16 @@ authenticated OAuth principal). The relay credential is refused by M-4
 auth provider by
 ``tests/unit/test_chatroom_relay_auth_integration.py::test_relay_credential_refused_decision_inbox_tools``.
 
-The verified principal and ``client_id`` of each call are logged (for the
-parent thread's measurement of which client Duet is); nothing else is
-recorded and nothing is written.
+The verified principal, the tool name and the verified token's ``client_id``
+of each call are logged (event ``decision inbox read``), pinned by
+``tests/unit/test_chatroom_relay_auth_integration.py::test_relay_credential_refused_decision_inbox_tools``.
+That ``client_id`` is the one ``get_access_token()`` returns, the same value
+``escalation_label_write`` records. Under FastMCP's ``OAuthProxy`` it is the
+upstream (Google) OAuth client of the token, not the MCP client that
+registered with the proxy: the test above pins that it is the upstream client
+id. It therefore does not by itself tell Duet apart from another connector;
+the principal and the call times are what this log adds to the parent
+thread's measurement. Nothing else is recorded and nothing is written.
 """
 
 from __future__ import annotations
@@ -78,9 +86,9 @@ def register_tools(mcp: FastMCP, settings: Settings, *, allow_read: bool) -> Non
             card_ref, inbox_type, ask, material_state, since, since_meaning,
             title, note, human_task}], "partial": bool, "notices": [...]}.
             material_state is "fresh" / "stale" / "absent", or null when the
-            material store could not be read. since is set only for cards
-            without material (since_meaning "thread_last_msg_at"); otherwise
-            both are null. When "partial" is true some sources could not be
+            material store could not be read. since is set only when
+            material_state is "absent" (since_meaning "thread_last_msg_at");
+            otherwise both are null. When "partial" is true some sources could not be
             read or some cards were withheld: a card missing from such a
             response has NOT necessarily been resolved.
         """
@@ -101,7 +109,9 @@ def register_tools(mcp: FastMCP, settings: Settings, *, allow_read: bool) -> Non
         the current inbox; with "membership_unavailable" when the inbox could
         not be read completely (the card may or may not be there); with
         "head_moved" when the thread received a new message after the inbox
-        was read (list again); with "thread_unreadable" when the thread could
+        was read (list again); with "material_changed" when the judgement
+        material was saved, re-saved or removed after the inbox was read,
+        under the same head (list again); with "thread_unreadable" when the thread could
         not be read. Material-derived fields (choices_display,
         next_participant_default / next_participant_choices, next_by_choice,
         unknowns, jev) are returned only when material_state is "fresh".
