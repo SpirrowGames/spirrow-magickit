@@ -421,7 +421,8 @@ async def test_approved_into_develop_is_the_loops_merge_not_a_human_click(
                    head_ref="feature/x", base_ref="develop", head_in_base_repo=True)],
         [_item("Spirrow-VoxelWorld", 359, updated=NOW - timedelta(hours=1))],
         develop_reads=_develop_reads(
-            develop_prs.DevelopRead(key, "develop", dpc.Classification(dpc.KIND_MERGE))
+            develop_prs.DevelopRead(key, "develop", dpc.Classification(dpc.KIND_MERGE),
+                                 develop_prs.OWNERSHIP_OK)
         ),
     )
     assert overview.approved == set()
@@ -457,7 +458,8 @@ async def test_anyones_approve_into_develop_is_no_longer_the_loops_merge():
 async def test_loop_merge_is_merge_kind_only_and_base_unread_is_a_notice():
     kinds = [dpc.KIND_MERGE, dpc.KIND_HOLD, dpc.KIND_CHANGES, dpc.KIND_CONFLICT,
              dpc.KIND_HANDED, dpc.KIND_OWNED]
-    reads = [develop_prs.DevelopRead(_key("r", i), "develop", dpc.Classification(k))
+    reads = [develop_prs.DevelopRead(_key("r", i), "develop", dpc.Classification(k),
+                                     develop_prs.OWNERSHIP_OK)
              for i, k in enumerate(kinds, 1)]
     overview = await _overview_from_snapshots(
         [], [_item("r", i) for i in range(1, 7)],
@@ -475,7 +477,8 @@ def test_develop_list_shows_every_kind_but_owned(client, monkeypatch):
     overview.develop = {
         _key("r", i): develop_prs.DevelopRead(
             _key("r", i), "release",
-            dpc.Classification(k, ("理由",), (("gate のレビュー", "https://gh/x"),)))
+            dpc.Classification(k, ("理由",), (("gate のレビュー", "https://gh/x"),)),
+            develop_prs.OWNERSHIP_OK)
         for i, k in enumerate(kinds, 1)
     }
     ctx = prs.build_context(overview, [], _settings(), now=NOW)
@@ -662,7 +665,8 @@ async def test_loop_merge_heading_names_the_configured_protected_set(client, mon
         [_item("r", 9, updated=now - timedelta(hours=1)),
          _item("r", 10, updated=now - timedelta(hours=1))],
         develop_reads=_develop_reads(
-            develop_prs.DevelopRead(_key("r", 9), "develop", dpc.Classification(dpc.KIND_MERGE))
+            develop_prs.DevelopRead(_key("r", 9), "develop", dpc.Classification(dpc.KIND_MERGE),
+                                 develop_prs.OWNERSHIP_OK)
         ),
     )
     assert overview.loop_merge == {_key("r", 9)}
@@ -701,7 +705,8 @@ def _overview(
         notices=[],
         mergeable=set(mergeable) | set(approved) | set(loop_merge),
         release=dict(release or {}),
-        develop={k: develop_prs.DevelopRead(k, "develop", dpc.Classification(dpc.KIND_MERGE))
+        develop={k: develop_prs.DevelopRead(k, "develop", dpc.Classification(dpc.KIND_MERGE),
+                                 develop_prs.OWNERSHIP_OK)
                  for k in loop_merge},
     )
 

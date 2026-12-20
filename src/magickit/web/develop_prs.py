@@ -34,7 +34,7 @@ import json
 import re
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from magickit.core import pr_watch
 from magickit.core.develop_pr_classify import (
@@ -348,9 +348,10 @@ class Readers:
 #: ``Read.failed()`` -- any cause, the timeout included; the causes are not
 #: repeated here (Einstein msg-3442 Obj-6-5). An ``unread`` answer from
 #: :func:`parse_ownership` is a read, so it is ``ok``.
-OWNERSHIP_OK = "ok"
-OWNERSHIP_UNCONFIGURED = "unconfigured"
-OWNERSHIP_FAILED = "failed"
+OwnershipState = Literal["ok", "unconfigured", "failed"]
+OWNERSHIP_OK: OwnershipState = "ok"
+OWNERSHIP_UNCONFIGURED: OwnershipState = "unconfigured"
+OWNERSHIP_FAILED: OwnershipState = "failed"
 
 
 @dataclass(frozen=True)
@@ -361,7 +362,7 @@ class DevelopRead:
     key: tuple[str, str, int]
     base: str
     classification: Classification
-    ownership: str = OWNERSHIP_OK
+    ownership: OwnershipState
 
 
 #: :func:`read_one`'s answer for a PR whose base could not be read.
