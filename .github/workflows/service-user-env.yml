@@ -29,7 +29,9 @@ on:
 env:
   INSTALLER_DIR: /usr/local/lib/magickit-install-slot
   MIRROR: /srv/magickit-ci/mirror.git
-  SLOTS: /opt/magickit-ci/slots
+  # /srv, not /opt: the runner image leaves /opt group/other-writable, which
+  # the installer's trusted-chain check refuses.
+  SLOTS: /srv/magickit-ci/slots
   WHEELS: /var/cache/magickit-ci/wheels
   UNIT: magickit-ci.service
   DROPIN: /etc/systemd/system/magickit-ci.service.d/20-slot.conf
