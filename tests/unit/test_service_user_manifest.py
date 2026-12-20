@@ -215,6 +215,36 @@ def test_a_fragment_or_query_cannot_supply_the_filename(url):
         gen.pick_wheel(pkg, TARGET)
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        "p-1-py3-none-any.whl",
+        "/simple/p-1-py3-none-any.whl",
+        "//files.example/p-1-py3-none-any.whl",
+        "file:///srv/p-1-py3-none-any.whl",
+        "ftp://files.example/p-1-py3-none-any.whl",
+        "https:///p-1-py3-none-any.whl",
+        "https://[::1/p-1-py3-none-any.whl",
+        None,
+    ],
+)
+def test_a_wheel_url_must_be_absolute_http(url):
+    """PR #208 round 3 finding 1: no relative, hostless, non-HTTP or unparseable URL."""
+    with pytest.raises(gen.ManifestError):
+        gen.wheel_filename(url)
+    pkg = {"name": "p", "version": "1", "wheels": [{"url": url, "hash": "sha256:" + "a" * 64}]}
+    with pytest.raises(gen.ManifestError):
+        gen.pick_wheel(pkg, TARGET)
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["https://files.example/p-1-py3-none-any.whl", "http://files.example:8080/a/p-1-py3-none-any.whl"],
+)
+def test_an_absolute_http_wheel_url_is_accepted(url):
+    assert gen.wheel_filename(url) == "p-1-py3-none-any.whl"
+
+
 def test_the_rendered_filename_comes_from_the_url_path():
     lock = (
         'version = 1\nrequires-python = ">=3.11"\n\n[[package]]\nname = "app"\nversion = "0"\n'

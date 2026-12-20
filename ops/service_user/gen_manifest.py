@@ -323,8 +323,23 @@ def wheel_filename(url: str) -> str:
     (``.../q-2-py3-none-any.whl#/p-1-py3-none-any.whl``) cannot supply a
     filename other than the one retrieved. Selection and rendering both use
     this one helper.
+
+    ``url`` must be an absolute ``http`` or ``https`` URL with a hostname
+    (round 3 finding 1): a bare filename or other relative reference would
+    otherwise pass identity and ranking and reach the manifest as a URL no
+    client can fetch without a base the manifest does not carry. Pinned by
+    ``tests/unit/test_service_user_manifest.py::test_a_wheel_url_must_be_absolute_http``.
     """
-    return urlsplit(url).path.rsplit("/", 1)[-1]
+    if not isinstance(url, str):
+        raise ManifestError(f"wheel url is not a string: {url!r}")
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+    except ValueError as exc:
+        raise ManifestError(f"unparseable wheel url {url!r}: {exc}") from exc
+    if parts.scheme not in ("http", "https") or not host:
+        raise ManifestError(f"wheel url is not an absolute http(s) URL with a host: {url!r}")
+    return parts.path.rsplit("/", 1)[-1]
 
 
 def wheel_is_for(filename: str, name: str, version: str) -> bool:
