@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from typing import Any
 from urllib.parse import quote
@@ -12,6 +13,20 @@ from magickit.adapters.base import BaseAdapter
 from magickit.utils.logging import get_logger
 
 logger = get_logger(__name__)
+
+
+_UUID_RE = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+)
+
+
+def is_session_uuid(value: Any) -> bool:
+    """True only for a hyphenated hex UUID string (no path segment can pass).
+
+    Pinned by tests/unit/test_session_operator_end_relay.py::test_non_uuid_session_id_sends_nothing.
+    """
+    return isinstance(value, str) and _UUID_RE.fullmatch(value) is not None
+
 
 
 class PrincipalSurfaceUnavailable(RuntimeError):
@@ -156,6 +171,54 @@ class ChatroomAdapter(BaseAdapter):
                     "details": {"text": response.text[:500]},
                 }
         return response.json()
+
+    async def _request_json_with_status(
+        self,
+        method: str,
+        path: str,
+        *,
+        client: httpx.AsyncClient,
+        **kwargs: Any,
+    ) -> tuple[int, Any, str | None]:
+        """Send one request and keep the HTTP status next to the body.
+
+        Returns ``(status_code, parsed_json_or_None, content_type)``. Unlike
+        :meth:`_request_json` it never reshapes the body, never logs (neither
+        the path nor a non-JSON body), and lets transport exceptions
+        propagate, so the caller can tell "an answer" from "no answer".
+        A body that is not JSON comes back as None; its text is dropped here.
+        Pinned by tests/unit/test_session_operator_end_relay.py::test_non_json_body_is_dropped.
+        """
+        response = await client.request(method, path, **kwargs)
+        try:
+            payload: Any = response.json()
+        except ValueError:
+            payload = None
+        return response.status_code, payload, response.headers.get("content-type")
+
+    async def operator_end(
+        self, cc_session_uuid: str, content: bytes
+    ) -> tuple[int, Any, str | None]:
+        """``POST /v1/agent_sessions/{uuid}/operator_end`` over the UDS only.
+
+        ``content`` is the already-serialized JSON body, sent byte for byte.
+        Raises ``PrincipalSurfaceUnavailable`` before any I/O when no socket
+        is configured; there is no TCP path for this route.
+        Pinned by tests/unit/test_session_operator_end_relay.py::test_no_socket_sends_nothing.
+        A ``cc_session_uuid`` that is not a hyphenated hex UUID raises
+        ``ValueError`` before any I/O, so no dot segment can redirect the POST
+        (tests/unit/test_session_operator_end_relay.py::test_adapter_refuses_non_uuid).
+        """
+        if not is_session_uuid(cc_session_uuid):
+            raise ValueError("cc_session_uuid must be a hyphenated hex UUID")
+        client = self._principal_http()
+        return await self._request_json_with_status(
+            "POST",
+            f"/v1/agent_sessions/{quote(cc_session_uuid, safe='')}/operator_end",
+            client=client,
+            content=content,
+            headers={"content-type": "application/json"},
+        )
 
     # --- write endpoints ------------------------------------------------
 
