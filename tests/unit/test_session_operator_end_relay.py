@@ -120,6 +120,34 @@ async def test_principal_refusals_send_nothing(principal: str | None, error_type
     assert rec.uds == [] and rec.tcp == []
 
 
+async def test_relay_principal_refused_via_production_settings_lookup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The relay credential comes from settings, not a patched helper.
+
+    Only ``_current_principal`` is patched; ``_configured_relay_principal``
+    runs unmodified against ``get_settings()``, so a helper that stopped
+    reading ``chatroom_relay_principal`` would let this principal through.
+    """
+    from magickit import config
+
+    monkeypatch.setenv("MAGICKIT_CHATROOM_RELAY_PRINCIPAL", RELAY)
+    config.get_settings.cache_clear()
+    try:
+        assert config.get_settings().chatroom_relay_principal == RELAY
+        monkeypatch.setattr(relay_mod, "_current_principal", lambda: RELAY)
+        rec = _Recorder()
+        out = await relay_operator_end(
+            UUID, EVIDENCE, RULING, OS_USER, adapter=rec.adapter(),
+        )
+        assert out["outcome"] == "not_sent"
+        assert out["error_type"] == "RelayPrincipalForbidden"
+        assert rec.uds == [] and rec.tcp == []
+    finally:
+        monkeypatch.delenv("MAGICKIT_CHATROOM_RELAY_PRINCIPAL", raising=False)
+        config.get_settings.cache_clear()
+
+
 @pytest.mark.parametrize("key", sorted(PRINCIPAL_KEYS))
 @pytest.mark.parametrize("where", ["evidence", "ruling", "both"])
 async def test_principal_key_in_dict_refused(key: str, where: str) -> None:
@@ -173,11 +201,17 @@ async def test_non_uuid_session_id_sends_nothing(bad: Any) -> None:
     assert rec.uds == [] and rec.tcp == []
 
 
-async def test_uppercase_uuid_is_accepted_and_sent_unchanged() -> None:
+#: Contains hex letters a-f, so its upper and lower forms differ.
+LETTERED_UUID = "abcdef01-2345-4bcd-8eaf-0123456789ab"
+
+
+@pytest.mark.parametrize("uuid", [LETTERED_UUID.upper(), LETTERED_UUID])
+async def test_lettered_uuid_is_accepted_and_sent_with_case_unchanged(uuid: str) -> None:
+    assert LETTERED_UUID.upper() != LETTERED_UUID
     rec = _Recorder()
-    out = await _call(rec, uuid=UUID.upper())
+    out = await _call(rec, uuid=uuid)
     assert out["outcome"] == "upstream_response"
-    assert rec.uds[0].url.path == f"/v1/agent_sessions/{UUID.upper()}/operator_end"
+    assert rec.uds[0].url.path == f"/v1/agent_sessions/{uuid}/operator_end"
 
 
 @pytest.mark.parametrize("bad", [".", "..", "../x"])
