@@ -874,6 +874,7 @@ class EnvelopeAdapter(FakeAdapter):
         {"thread": {}, "messages": [{"msg_id": "msg-3"}]},
         {"thread": {"last_msg_id": None}, "messages": [{"msg_id": "msg-3"}]},
         {"thread": {"last_msg_id": ""}, "messages": [{"msg_id": "msg-3"}]},
+        {"thread": {"last_msg_id": 3}, "messages": [{"msg_id": "msg-3"}]},
     ],
     ids=[
         "messages-mapping",
@@ -886,6 +887,7 @@ class EnvelopeAdapter(FakeAdapter):
         "thread-head-missing",
         "thread-head-null",
         "thread-head-empty",
+        "thread-head-not-str",
     ],
 )
 async def test_malformed_thread_envelope_is_unreadable(db: str, envelope: Any) -> None:
