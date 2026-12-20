@@ -78,14 +78,14 @@ def caller_is_confined(settings: Settings | None, principal: str | None) -> bool
     return is_confined(principal, settings.system_alert_self_close_confined_principals)
 
 
-def confined_scope_refusal(
-    *, tool_name: str, principal: str | None, confined: frozenset[str] | list[str]
-) -> str | None:
+def confined_scope_refusal(*, tool_name: str, caller_confined: bool) -> str | None:
     """Why this tool call is refused, or None to let it through.
 
+    Membership is not decided here: the caller passes the one answer
+    ``caller_is_confined`` gave, and this only checks the tool name.
     Pinned by tests/unit/test_confined_principal.py::test_scope_refusal.
     """
-    if is_confined(principal, confined) and tool_name != CONFINED_TOOL_NAME:
+    if caller_confined and tool_name != CONFINED_TOOL_NAME:
         return f"the confined credential may only call {CONFINED_TOOL_NAME}"
     return None
 
@@ -100,16 +100,10 @@ class ConfinedCredentialScopeMiddleware(Middleware):
         return caller_is_confined(self._settings, current_principal())
 
     async def on_call_tool(self, context: MiddlewareContext, call_next):  # type: ignore[override]
-        # Membership is decided by caller_is_confined, the same function the
-        # close-side stage uses; confined_scope_refusal only adds the tool name.
-        reason = (
-            confined_scope_refusal(
-                tool_name=context.message.name,
-                principal=current_principal(),
-                confined=self._settings.system_alert_self_close_confined_principals,
-            )
-            if self._is_confined()
-            else None
+        # Membership is decided once, by caller_is_confined (the same function
+        # the close-side stage uses); confined_scope_refusal only adds the tool name.
+        reason = confined_scope_refusal(
+            tool_name=context.message.name, caller_confined=self._is_confined()
         )
         if reason is not None:
             logger.warning("confined credential scope refused", tool=context.message.name)

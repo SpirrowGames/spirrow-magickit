@@ -21,6 +21,7 @@ from magickit.mcp.confined_principal import (
     CONFINED_TOOL_NAME,
     ConfinedCredentialScopeMiddleware,
     confined_scope_refusal,
+    is_confined,
 )
 from tests.unit.test_system_alert_self_close import (
     AUTHOR,
@@ -102,20 +103,19 @@ def test_a_present_but_empty_confined_principals_key_is_refused(tmp_path: Any) -
 
 
 def test_scope_refusal() -> None:
-    confined = frozenset([PRINCIPAL])
-    assert confined_scope_refusal(
-        tool_name=CONFINED_TOOL_NAME, principal=PRINCIPAL, confined=confined
-    ) is None
+    assert confined_scope_refusal(tool_name=CONFINED_TOOL_NAME, caller_confined=True) is None
     for tool in ("chatroom_post_message", "chatroom_open_thread", "chatroom_relay_post", "whoami"):
         assert "may only call" in (
-            confined_scope_refusal(tool_name=tool, principal=PRINCIPAL, confined=confined) or ""
+            confined_scope_refusal(tool_name=tool, caller_confined=True) or ""
         )
-        assert confined_scope_refusal(tool_name=tool, principal=ORDINARY, confined=confined) is None
-        assert confined_scope_refusal(tool_name=tool, principal=None, confined=confined) is None
-    # Nobody confined: nothing is refused.
-    assert confined_scope_refusal(
-        tool_name="whoami", principal=PRINCIPAL, confined=frozenset()
-    ) is None
+        # A caller that is not confined is never refused here.
+        assert confined_scope_refusal(tool_name=tool, caller_confined=False) is None
+    # Membership itself (who counts as confined) is caller_is_confined's job.
+    confined = frozenset([PRINCIPAL])
+    assert is_confined(PRINCIPAL, confined)
+    assert not is_confined(ORDINARY, confined)
+    assert not is_confined(None, confined)
+    assert not is_confined(PRINCIPAL, frozenset())
 
 
 def test_both_stages_read_the_same_live_setting() -> None:
