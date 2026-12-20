@@ -14,7 +14,6 @@ and the identity registry are faked.
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
 from typing import Any
 from unittest.mock import patch
 
@@ -55,16 +54,18 @@ _CLOSEABLE = {
 
 
 @pytest.fixture
-def _sweeper_env(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    """Confine the sweeper principal and teach the fake Google about it.
+def sweeper_mcp(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> Any:
+    """The production server, built with the sweeper principal confined.
 
-    Requested before ``authed_mcp`` so the server is built with it.
+    The environment is set first and ``authed_mcp`` is built only after it,
+    through ``request.getfixturevalue``: the order is explicit here, not left
+    to the order of a test's fixture arguments (review round 1, advisory 4).
     """
     monkeypatch.setitem(relay_it._GOOGLE_USERS, "g-sweeper", (SWEEPER_EMAIL, True))
     monkeypatch.setenv(
         "MAGICKIT_SYSTEM_ALERT_SELF_CLOSE_CONFINED_PRINCIPALS", json.dumps([SWEEPER])
     )
-    yield
+    return request.getfixturevalue("authed_mcp")
 
 
 def _list_sweeper(tmp_path: Any) -> None:
@@ -116,7 +117,7 @@ async def _ordinary_close_by_bohr(c: Any, store: FakeConclair) -> dict[str, Any]
 
 @pytest.mark.parametrize("case", _golden_cases(), ids=lambda c: c["name"])
 async def test_confined_credential_reaches_close_only(
-    _sweeper_env: None, authed_mcp: Any, tmp_path: Any, case: dict[str, Any]  # noqa: F811
+    sweeper_mcp: Any, tmp_path: Any, case: dict[str, Any]
 ) -> None:
     from magickit.mcp.tools import chatroom as ch
 
@@ -131,8 +132,8 @@ async def test_confined_credential_reaches_close_only(
         patch.object(ch, "_adapter", return_value=store),
         patch.object(ch, "_prismind_adapter", return_value=_prismind(_CLOSEABLE)),
     ):
-        async with _serving(authed_mcp) as app:
-            token = await _mint(authed_mcp.auth, "g-sweeper")
+        async with _serving(sweeper_mcp) as app:
+            token = await _mint(sweeper_mcp.auth, "g-sweeper")
             async with _client(app, token) as c:
                 await _assert_confined_outside_close(c)
 
@@ -158,7 +159,7 @@ async def test_confined_credential_reaches_close_only(
     ids=["disabled", "unbound", "disabled-unbound"],
 )
 async def test_confinement_holds_with_the_carve_out_disabled(
-    _sweeper_env: None, authed_mcp: Any, tmp_path: Any, enabled: bool, bound: bool  # noqa: F811
+    sweeper_mcp: Any, tmp_path: Any, enabled: bool, bound: bool
 ) -> None:
     """``enabled: false`` or a dropped binding does not free the credential."""
     from magickit.mcp.tools import chatroom as ch
@@ -172,8 +173,8 @@ async def test_confinement_holds_with_the_carve_out_disabled(
     )
     bohr_store = FakeConclair(_thread(thread_id="T-bohr", owner="Bohr"), project=payload["project"])
     with patch.object(ch, "_prismind_adapter", return_value=_prismind(_CLOSEABLE)):
-        async with _serving(authed_mcp) as app:
-            token = await _mint(authed_mcp.auth, "g-sweeper")
+        async with _serving(sweeper_mcp) as app:
+            token = await _mint(sweeper_mcp.auth, "g-sweeper")
             async with _client(app, token) as c:
                 await _assert_confined_outside_close(c)
                 with patch.object(ch, "_adapter", return_value=bohr_store):
@@ -189,7 +190,7 @@ async def test_confinement_holds_with_the_carve_out_disabled(
 
 
 async def test_ordinary_and_relay_credentials_are_unchanged_by_confinement(
-    _sweeper_env: None, authed_mcp: Any, tmp_path: Any  # noqa: F811
+    sweeper_mcp: Any, tmp_path: Any
 ) -> None:
     """With a principal confined, the other two credentials behave as before."""
     from magickit.mcp.tools import chatroom as ch
@@ -201,8 +202,8 @@ async def test_ordinary_and_relay_credentials_are_unchanged_by_confinement(
         patch.object(ch, "_adapter", return_value=bohr_store),
         patch.object(ch, "_prismind_adapter", return_value=_prismind(_CLOSEABLE)),
     ):
-        async with _serving(authed_mcp) as app:
-            human = await _mint(authed_mcp.auth, "g-human")
+        async with _serving(sweeper_mcp) as app:
+            human = await _mint(sweeper_mcp.auth, "g-human")
             async with _client(app, human) as c:
                 assert (await c.call_tool("whoami", {})).data == f"google:{HUMAN_EMAIL}"
                 assert (await c.read_resource("test://relay-confinement"))[0].text == "resource-ok"
@@ -213,7 +214,7 @@ async def test_ordinary_and_relay_credentials_are_unchanged_by_confinement(
                 with pytest.raises(ToolError, match="requires the relay credential"):
                     await c.call_tool(RELAY_TOOL_NAME, _RELAY_ARGS)
 
-            relay = await _mint(authed_mcp.auth, "g-relay")
+            relay = await _mint(sweeper_mcp.auth, "g-relay")
             async with _client(app, relay) as c:
                 with pytest.raises(ToolError, match="may only call chatroom_relay_post"):
                     await c.call_tool("chatroom_close_thread", {})
