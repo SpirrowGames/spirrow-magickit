@@ -384,39 +384,35 @@ async def test_stored_role_human_messages_come_back_from_the_web_thread_view() -
 
 
 # --- D(f): upsert_identity never grants role ``human`` elsewhere ----------
+#
+# Since Q-2b of T-magickit-asserts-prismind-principal (msg-3370) the tool
+# grants nothing to anyone: every call is refused before a Prismind adapter
+# is built. D(f) still holds, more strongly; the cases that used to pass
+# (the identity ``human`` itself, keep_allowed_roles) are refused too.
 
 
 @pytest.mark.parametrize(
-    ("identity_name", "kwargs", "granted"),
+    ("identity_name", "kwargs"),
     [
-        ("Fermi", {"allowed_roles": ["human"]}, False),
-        ("Fermi", {"allowed_roles": ["proposer", "human"]}, False),
-        ("Fermi", {"keep_allowed_roles": True, "allowed_roles": ["human"]}, False),
-        ("Fermi", {"keep_allowed_roles": True}, True),
-        ("Fermi", {"allowed_roles": ["proposer", "product_owner"]}, True),
-        ("human", {"allowed_roles": ["human"]}, True),
-        ("Human", {"allowed_roles": ["human"]}, True),
+        ("Fermi", {"allowed_roles": ["human"]}),
+        ("Fermi", {"allowed_roles": ["proposer", "human"]}),
+        ("Fermi", {"keep_allowed_roles": True, "allowed_roles": ["human"]}),
+        ("Fermi", {"keep_allowed_roles": True}),
+        ("Fermi", {"allowed_roles": ["proposer", "product_owner"]}),
+        ("human", {"allowed_roles": ["human"]}),
+        ("Human", {"allowed_roles": ["human"]}),
     ],
 )
 @pytest.mark.asyncio
-async def test_upsert_identity_grants_role_human_only_to_the_identity_human(
-    identity_name, kwargs, granted
-) -> None:
+async def test_upsert_identity_grants_role_human_to_nobody(identity_name, kwargs) -> None:
     tools = _capture(session_tools.register_tools, Settings(prismind_url="http://x"))
     with patch.object(session_tools, "prismind_adapter") as adapter_cls:
-        upstream = adapter_cls.return_value
-        upstream.upsert_identity = AsyncMock(
-            return_value={"success": True, "identity": {}, "created": False, "message": "ok"}
-        )
         result = await tools["upsert_identity"](
             identity_name=identity_name, independence_class="human", **kwargs
         )
-    assert result["success"] is granted, result
-    if granted:
-        upstream.upsert_identity.assert_awaited_once()
-    else:
-        assert "human" in result["message"]
-        upstream.upsert_identity.assert_not_awaited()
+    assert result["success"] is False, result
+    assert result["error_type"] == "identity_write_not_available"
+    adapter_cls.assert_not_called()
 
 
 # --- D(g): closer x owner on the settled-close carve-out -------------------
