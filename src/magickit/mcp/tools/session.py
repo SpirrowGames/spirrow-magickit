@@ -1414,35 +1414,45 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
     ) -> dict[str, Any]:
         """Refused, always: identity writes are not available on this server.
 
-        T-magickit-asserts-prismind-principal Q-2b (Bohr msg-3370, endorsed by
-        Einstein round 18). Production Prismind accepts ``upsert_identity``
-        over TCP (B32 is not live, Fermi msg-3362) and the tailnet instance
-        authenticates nobody, so any caller that reached it could rewrite
-        ``allowed_roles`` and ``independence_class`` on production records.
-        This tool therefore refuses every call, on both MCP entry points
-        (mcp-tailnet and mcp-oauth), before a Prismind adapter is even built:
-        nothing is read, compared, resolved or sent. Pinned by
-        tests/unit/test_upsert_identity_refused.py::test_refused_on_tailnet_entry_point_with_no_prismind_call
-        and ::test_refused_on_oauth_entry_point_with_no_prismind_call (every
-        payload class, zero Prismind calls); no setting is read:
-        ::test_refusal_has_no_setting_that_disables_it.
-
-        There is no setting, flag or expiry that turns this off. The refusal
-        stays in place after the operator route of
-        spirrow-mindwire/T-identity-registration-operator-path works; lifting
-        or loosening it is its own ``security`` decision. It closes these two
-        MCP entry points only: whether api-web can reach an identity write is
-        unresolved and tracked in the thread above.
-
-        The signature is kept, so the argument validation a caller sees is
-        unchanged (``embodiment`` is still an unknown argument,
-        tests/unit/test_mcp_session_identity.py::
-        TestUpsertIdentityEmbodimentRemoved::test_embodiment_argument_is_refused).
+        Every call that reaches this tool is refused, whatever its arguments,
+        and nothing is sent to Prismind. The parameters are kept, so the
+        framework's checks of the call against this signature run as before
+        (an ``embodiment`` argument is still an unknown argument); every call
+        that passes them gets the same refusal. The replacement route for
+        identity writes is tracked in
+        spirrow-mindwire/T-identity-registration-operator-path and is not
+        operational yet.
 
         Returns:
             ``{success: False, identity: None, created: False, message,
             error_type: "identity_write_not_available"}``.
         """
+        # Why, and what this does not cover -- kept out of the docstring on
+        # purpose, because FastMCP publishes the docstring to every client
+        # that lists tools (PR #211 gate round 1, finding 1).
+        #
+        # T-magickit-asserts-prismind-principal Q-2b (Bohr msg-3370, endorsed
+        # by Einstein round 18): the refusal holds on both MCP entry points
+        # (mcp-tailnet and mcp-oauth), before a Prismind adapter is built:
+        # nothing is read, compared, resolved or sent. Pinned by
+        # tests/unit/test_upsert_identity_refused.py::
+        # test_refused_on_tailnet_entry_point_with_no_prismind_call
+        # and ::test_refused_on_oauth_entry_point_with_no_prismind_call (every
+        # payload class, zero Prismind calls). The body has no branch and reads
+        # no setting: ::test_refusal_body_is_unconditional.
+        #
+        # No setting, flag or expiry turns this off. The refusal stays after
+        # the operator route works; lifting or loosening it is its own
+        # ``security`` decision. Scope: these two MCP entry points only;
+        # whether api-web can reach an identity write is unresolved and
+        # tracked in the thread above.
+        #
+        # Behaviour change: application-level checks that used to run here
+        # (e.g. an empty ``identity_name`` answered "identity_name is
+        # required", the role-``human`` guard) no longer run -- such a call
+        # now gets the refusal like every other. The empty-name case is pinned
+        # by tests/unit/test_mcp_session_identity.py::
+        # TestUpsertIdentityTool::test_every_call_is_refused_without_an_adapter.
         logger.warning(
             "upsert_identity refused: identity writes are not available on MCP",
             identity_name=identity_name,
