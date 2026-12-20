@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 import yaml
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from magickit.core.tierc_rules_source import DEFAULT_PATH as TIERC_DEFAULT_PATH
@@ -282,6 +282,68 @@ class Settings(BaseSettings):
     # admitted until a person configures it. Pinned by
     # tests/unit/test_system_alert_self_close.py::test_a_malformed_principals_block_is_refused.
     system_alert_self_close_principals: dict[str, str] = Field(default_factory=dict)
+
+    # ``confined_principals`` (design T-system-alert-self-close-carve-out v0.4
+    # Obj-2-1, v0.5 Obj-3-1): verified principals that are confined, always,
+    # to the self-close carve-out. Their credential may call
+    # ``chatroom_close_thread`` and nothing else (no other tool, resource or
+    # prompt: ``magickit.mcp.confined_principal``), and inside that tool only
+    # a close the carve-out admitted goes through. The confinement does not
+    # depend on ``enabled`` or on ``principals``, so disabling the carve-out
+    # or dropping a principal from ``principals`` never turns its credential
+    # back into an ordinary one. Empty by default: nobody is confined and
+    # nothing changes. Two combinations are load errors (``_self_close_
+    # principals_are_confined`` below): a ``principals`` value that is not
+    # listed here, and an entry equal to ``chatroom_relay_principal``.
+    # Pinned by
+    # tests/unit/test_confined_principal.py::test_a_bound_principal_that_is_not_confined_is_a_load_error
+    # and ::test_a_confined_relay_principal_is_a_load_error.
+    #
+    # What load errors cannot guard: restoring a config without this entry,
+    # or a binary older than this field, while the principal can still
+    # authenticate. The runbook forbids both
+    # (docs/runbooks/system-alert-self-close-confinement.md).
+    system_alert_self_close_confined_principals: list[str] = Field(default_factory=list)
+
+    @field_validator("system_alert_self_close_confined_principals", mode="before")
+    @classmethod
+    def _self_close_confined_are_well_formed(cls, value: Any) -> Any:
+        if type(value) is not list:
+            raise ValueError(
+                "system_alert_self_close.confined_principals must be a list of "
+                f"verified principals, not {type(value).__name__}."
+            )
+        for item in value:
+            if type(item) is not str or not item or any(c.isspace() for c in item):
+                raise ValueError(
+                    f"system_alert_self_close.confined_principals entry {item!r} "
+                    "must be a non-empty principal without whitespace."
+                )
+        return value
+
+    @model_validator(mode="after")
+    def _self_close_principals_are_confined(self) -> "Settings":
+        confined = set(self.system_alert_self_close_confined_principals)
+        unconfined = sorted(
+            closer
+            for closer, principal in self.system_alert_self_close_principals.items()
+            if principal not in confined
+        )
+        if unconfined:
+            raise ValueError(
+                "system_alert_self_close.principals binds "
+                f"{unconfined} to a principal that is not in "
+                "system_alert_self_close.confined_principals; a principal that "
+                "may use the carve-out must be confined to it."
+            )
+        relay = self.chatroom_relay_principal
+        if relay and relay in confined:
+            raise ValueError(
+                "system_alert_self_close.confined_principals may not contain "
+                "chatroom_relay_principal; the relay credential and the "
+                "sweeper credential must be different principals."
+            )
+        return self
 
     @field_validator("system_alert_self_close_principals", mode="before")
     @classmethod
@@ -1101,6 +1163,7 @@ class Settings(BaseSettings):
                 ("closers", "system_alert_self_close_closers"),
                 ("kinds", "system_alert_self_close_kinds"),
                 ("principals", "system_alert_self_close_principals"),
+                ("confined_principals", "system_alert_self_close_confined_principals"),
             ):
                 if yaml_key in self_close:
                     if self_close.get(yaml_key) is None:

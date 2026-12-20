@@ -22,11 +22,25 @@ from magickit.adapters.prismind import (
 )
 from magickit.adapters.prismind_factory import prismind_adapter, request_call_auth
 from magickit.config import Settings
-from magickit.core.identity_normalize import normalize_identity_key
 from magickit.utils.logging import get_logger
 from magickit.utils.user import get_current_user
 
 logger = get_logger(__name__)
+
+#: Q-2b of T-magickit-asserts-prismind-principal: what every ``upsert_identity``
+#: call on an MCP entry point gets back. It names the thread that tracks the
+#: replacement route and says that route is not working yet; it names no
+#: script or tool as a working alternative, and promises no end date.
+#: Pinned by tests/unit/test_upsert_identity_refused.py::test_refusal_text.
+IDENTITY_WRITE_REFUSAL_ERROR_TYPE = "identity_write_not_available"
+IDENTITY_WRITE_REFUSAL_MESSAGE = (
+    "upsert_identity is refused: identity writes are not available on "
+    "Magickit's MCP entry points, and nothing was sent to Prismind. The "
+    "replacement operator route is tracked in "
+    "spirrow-mindwire/T-identity-registration-operator-path and is not "
+    "operational yet. If an identity record needs to change, ask the human "
+    "to record the request."
+)
 
 # Module-level settings reference
 _settings: Settings | None = None
@@ -1398,159 +1412,57 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
         persona_description: str = "",
         user: str = "",
     ) -> dict[str, Any]:
-        """Create or update a cross-project identity record (actor declaration).
+        """Refused, always: identity writes are not available on this server.
 
-        USE THIS WHEN: declaring or updating an AI role's stable identity
-        (the same name used as the `author` argument on checkpoint / handoff /
-        resume), so allowed_roles / independence_class / persona_description
-        persist across projects without being redeclared on every save.
-
-        Identity records live in a separate key space from session state
-        (`prismind:identity:{user}:{identity_name}`), and the schema realizes
-        ADR-2026-05-27-09 D-3's persona-continuity gate at the API level:
-
-        - `independence_class` is "main-chain" / "independent" / "human" --
-          required on every upsert ("書き忘れ不能" guarantee, msg-001 §C-4).
-        - `allowed_roles` is the role enforcement list -- required unless
-          `keep_allowed_roles=True`.
-        - `persona_description` is optional human-readable note --
-          preserve-on-empty.
-        - `embodiment` is not a parameter of this tool (removed by
-          T-adr12-step3-embodiment-column-drop, step G2'). Per
-          ADR-2026-05-29-12 the runtime form is self-declared on the five
-          APIs (checkpoint / resume / chatroom_*), not stored on the
-          identity record. A call that still passes `embodiment` is
-          refused by argument validation before anything reaches Prismind
-          (tests/unit/test_mcp_session_identity.py::
-          TestUpsertIdentityEmbodimentRemoved::test_embodiment_argument_is_refused).
-
-        Field semantics:
-        - `independence_class`: required on every call. Invalid enum
-          values are rejected upstream.
-        - `allowed_roles=None` (omitted): you must also set
-          `keep_allowed_roles=True`, or the call fails. Pass `[]` to
-          explicitly declare "no allowed roles" -- this is a legal but
-          unusual state, distinct from "preserve existing". Once role
-          checks are live (P2), every role-bearing post from such an
-          actor will be rejected.
-        - `keep_allowed_roles=True`: only valid on update (existing record).
-          Conflicts with passing `allowed_roles`.
-        - `persona_description=""` (empty): preserve existing value. Pass a
-          non-empty string to update.
-
-        Args:
-            identity_name: Stable identity slug (e.g. "Heisenberg"). Same
-                value used as `author` on checkpoint/handoff/resume.
-            independence_class: "main-chain" / "independent" / "human".
-                Required.
-            allowed_roles: Roles this identity is allowed to assume (e.g.
-                ["proposer", "reviewer"]). Required unless
-                keep_allowed_roles=True. Magickit is the enforcement point;
-                Prismind only persists.
-            keep_allowed_roles: Preserve existing allowed_roles list. Only
-                valid on update.
-            persona_description: Optional human-readable persona note.
-                Empty preserves existing.
-            user: Owning user (empty defers to upstream's configured user).
+        Every call that reaches this tool is refused, whatever its arguments,
+        and nothing is sent to Prismind. The parameters are kept, so the
+        framework's checks of the call against this signature run as before
+        (an ``embodiment`` argument is still an unknown argument); every call
+        that passes them gets the same refusal. The replacement route for
+        identity writes is tracked in
+        spirrow-mindwire/T-identity-registration-operator-path and is not
+        operational yet.
 
         Returns:
-            Dict containing:
-            - success: Whether the upsert succeeded
-            - identity: The persisted identity record (or null on failure)
-            - created: True if a new record was written, False on update
-            - message: Status message
+            ``{success: False, identity: None, created: False, message,
+            error_type: "identity_write_not_available"}``.
         """
-        if _settings is None:
-            raise RuntimeError("Settings not initialized")
-
-        if not identity_name:
-            return {
-                "success": False,
-                "identity": None,
-                "created": False,
-                "message": "identity_name is required",
-            }
-
-        # ADR-2026-11-28-25 D-4 stage 1: role ``human`` is granted to the
-        # identity ``human`` (ADR-11 key) and to no other. Refused here, before
-        # Prismind, and whatever ``keep_allowed_roles`` says: the combination
-        # keep=True + allowed_roles=[...] is meant to be refused upstream, but
-        # this guard does not depend on Prismind ignoring the list
-        # (Einstein msg-1800, Bohr msg-1801 C-3). ``keep_allowed_roles=True``
-        # with ``allowed_roles`` omitted grants nothing new, so it passes; that
-        # is what keeps an identity which still holds ``human`` updatable
-        # until it is removed. The identity ``human``'s own ``["human"]`` is
-        # untouched.
-        if "human" in (allowed_roles or []) and normalize_identity_key(
-            identity_name
-        ) != "human":
-            return {
-                "success": False,
-                "identity": None,
-                "created": False,
-                "message": (
-                    f"role 'human' may only be granted to the identity 'human', "
-                    f"not to {identity_name!r} (ADR-2026-11-28-25)"
-                ),
-            }
-
-        prismind = prismind_adapter(_settings, request_call_auth(_settings))
-
-        logger.info(
-            "Upserting identity",
+        # Why, and what this does not cover -- kept out of the docstring on
+        # purpose, because FastMCP publishes the docstring to every client
+        # that lists tools (PR #211 gate round 1, finding 1).
+        #
+        # T-magickit-asserts-prismind-principal Q-2b (Bohr msg-3370, endorsed
+        # by Einstein round 18): the refusal holds on both MCP entry points
+        # (mcp-tailnet and mcp-oauth), before a Prismind adapter is built:
+        # nothing is read, compared, resolved or sent. Pinned by
+        # tests/unit/test_upsert_identity_refused.py::
+        # test_refused_on_tailnet_entry_point_with_no_prismind_call
+        # and ::test_refused_on_oauth_entry_point_with_no_prismind_call (every
+        # payload class, zero Prismind calls). The body has no branch and reads
+        # no setting: ::test_refusal_body_is_unconditional.
+        #
+        # No setting, flag or expiry turns this off. The refusal stays after
+        # the operator route works; lifting or loosening it is its own
+        # ``security`` decision. Scope: these two MCP entry points only;
+        # whether api-web can reach an identity write is unresolved and
+        # tracked in the thread above.
+        #
+        # Behaviour change: application-level checks that used to run here
+        # (e.g. an empty ``identity_name`` answered "identity_name is
+        # required", the role-``human`` guard) no longer run -- such a call
+        # now gets the refusal like every other. The empty-name case is pinned
+        # by tests/unit/test_mcp_session_identity.py::
+        # TestUpsertIdentityTool::test_every_call_is_refused_without_an_adapter.
+        logger.warning(
+            "upsert_identity refused: identity writes are not available on MCP",
             identity_name=identity_name,
-            independence_class=independence_class,
-            allowed_roles=allowed_roles,
-            keep_allowed_roles=keep_allowed_roles,
         )
-
-        try:
-            result = await prismind.upsert_identity(
-                identity_name=identity_name,
-                independence_class=independence_class,
-                allowed_roles=allowed_roles,
-                keep_allowed_roles=keep_allowed_roles,
-                persona_description=persona_description if persona_description else None,
-                user=user,
-            )
-        except Exception as e:
-            logger.error("Failed to upsert identity", error=str(e))
-            return {
-                "success": False,
-                "identity": None,
-                "created": False,
-                "message": f"Failed to upsert identity: {e}",
-            }
-
-        if not isinstance(result, dict):
-            return {
-                "success": False,
-                "identity": None,
-                "created": False,
-                "message": "Unexpected response from Prismind",
-            }
-
-        # Upstream MCP-level rejection (e.g. FastMCP schema enum violation):
-        # `mcp_base.call_tool` now returns the structured envelope
-        # `{"error_type": "...", "error": <text>, "details": {...}}`. Surface
-        # both the human-readable text (as `message`) and the structured
-        # `error_type` / `details` so callers can branch on the error class
-        # without parsing the text. Envelope shape from msg-010 D-9.
-        if "error_type" in result:
-            return {
-                "success": False,
-                "identity": None,
-                "created": False,
-                "message": result.get("error", "Upstream MCP error"),
-                "error_type": result["error_type"],
-                "details": result.get("details", {}),
-            }
-
         return {
-            "success": result.get("success", False),
-            "identity": result.get("identity"),
-            "created": result.get("created", False),
-            "message": result.get("message", ""),
+            "success": False,
+            "identity": None,
+            "created": False,
+            "message": IDENTITY_WRITE_REFUSAL_MESSAGE,
+            "error_type": IDENTITY_WRITE_REFUSAL_ERROR_TYPE,
         }
 
     @mcp.tool()
