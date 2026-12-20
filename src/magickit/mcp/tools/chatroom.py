@@ -31,6 +31,7 @@ from magickit.mcp.disposition import (
     owner_unresolved_fallback,
     parse_disposition,
 )
+from magickit.mcp.confined_principal import is_confined
 from magickit.mcp.tools.chatroom_relay import current_principal
 from magickit.mcp.pr_gate_ledger import (
     LedgerVerdict,
@@ -2096,6 +2097,37 @@ async def _check_close_permitted(*, author: str, role: str) -> _RoleDecision:
     return decision
 
 
+def _caller_is_confined() -> bool:
+    """Whether the request's verified principal is a confined one.
+
+    Reads only ``system_alert_self_close.confined_principals``, never
+    ``enabled`` or ``principals`` (design v0.4 Obj-2-1). Pinned by
+    tests/unit/test_confined_principal.py::test_a_confined_caller_cannot_take_an_ordinary_close.
+    """
+    if _settings is None:
+        return False
+    return is_confined(current_principal(), _settings.system_alert_self_close_confined_principals)
+
+
+def _confined_close_refusal(*, author: str) -> dict[str, Any]:
+    """The close a confined credential asked for is not a carve-out close.
+
+    Returned only when no earlier stage refused, i.e. the close would
+    otherwise have gone on as an ordinary close. A close that an earlier
+    stage refused keeps that refusal (the carve-out's original refusal).
+    """
+    logger.warning("confined credential close refused", author=author)
+    return {
+        "error_type": "ConfinedCredentialCloseRefused",
+        "error": (
+            "this credential is confined to the system-alert self-close "
+            "carve-out; it may close only its own system-alert thread through "
+            "that carve-out."
+        ),
+        "details": {"author": author},
+    }
+
+
 async def _system_alert_self_close_admits(
     *,
     gate_error: dict[str, Any],
@@ -3738,6 +3770,12 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
         ``gate_bootstrap.py``'s to guarantee. When the carve-out does not
         apply, the response is the unchanged ``RoleNotAllowedToClose``
         envelope.
+
+        A caller whose verified principal is in
+        ``system_alert_self_close.confined_principals`` (empty by default)
+        may close only through that carve-out: any close it did not admit is
+        refused, with the earlier refusal or ``ConfinedCredentialCloseRefused``
+        (see :mod:`magickit.mcp.confined_principal`).
         """
         # T-reject-fermi-posts-without-role-embodiment D2: pure, first.
         declared_error = _check_role_embodiment_declared(
@@ -3774,6 +3812,12 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
             if not admitted:
                 return gate.error
             gate = _ALLOW_WITHOUT_ROLE
+        elif _caller_is_confined():
+            # Stage 2 of the confinement (design v0.4 Obj-2-1): a confined
+            # credential closes only through the carve-out above. A close
+            # that passed closeable_roles on its own (a closeable, human or
+            # unregistered author) is not one, so it is refused here.
+            return _confined_close_refusal(author=author)
 
         adapter = _adapter()
         try:
