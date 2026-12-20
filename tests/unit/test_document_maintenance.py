@@ -56,7 +56,7 @@ class TestSmartDeleteDocument:
     async def test_delete_document_dry_run(self):
         """Test dry run deletion preview."""
         with patch.object(
-            document_maintenance, "PrismindAdapter"
+            document_maintenance, "prismind_adapter"
         ) as mock_adapter_class:
             mock_adapter = AsyncMock()
             mock_adapter.get_document = AsyncMock(
@@ -88,7 +88,7 @@ class TestSmartDeleteDocument:
     async def test_delete_document_not_found(self):
         """Test deletion of non-existent document."""
         with patch.object(
-            document_maintenance, "PrismindAdapter"
+            document_maintenance, "prismind_adapter"
         ) as mock_adapter_class:
             mock_adapter = AsyncMock()
             mock_adapter.get_document = AsyncMock(return_value={"found": False})
@@ -106,7 +106,7 @@ class TestSmartDeleteDocument:
     async def test_delete_document_with_knowledge(self):
         """Test deletion with related knowledge."""
         with patch.object(
-            document_maintenance, "PrismindAdapter"
+            document_maintenance, "prismind_adapter"
         ) as mock_adapter_class:
             mock_adapter = AsyncMock()
             mock_adapter.get_document = AsyncMock(
@@ -157,7 +157,7 @@ class TestDetectOrphanDocuments:
     async def test_detect_orphan_documents_deleted_project(self):
         """Test detection of docs in deleted projects."""
         with patch.object(
-            document_maintenance, "PrismindAdapter"
+            document_maintenance, "prismind_adapter"
         ) as mock_adapter_class:
             mock_adapter = AsyncMock()
             mock_adapter.list_projects = AsyncMock(
@@ -194,7 +194,7 @@ class TestDetectOrphanDocuments:
     async def test_detect_orphan_documents_missing_doc_type(self):
         """Test detection of docs with unregistered doc_type."""
         with patch.object(
-            document_maintenance, "PrismindAdapter"
+            document_maintenance, "prismind_adapter"
         ) as mock_adapter_class:
             mock_adapter = AsyncMock()
             mock_adapter.list_projects = AsyncMock(
@@ -238,7 +238,7 @@ class TestDetectOrphanKnowledge:
     async def test_detect_orphan_knowledge_invalid_doc_ref(self):
         """Test detection of knowledge with invalid document references."""
         with patch.object(
-            document_maintenance, "PrismindAdapter"
+            document_maintenance, "prismind_adapter"
         ) as mock_adapter_class:
             mock_adapter = AsyncMock()
             mock_adapter.search_knowledge = AsyncMock(
@@ -277,7 +277,7 @@ class TestDetectUnusedDocumentTypes:
     async def test_detect_unused_types(self):
         """Test detection of unused document types."""
         with patch.object(
-            document_maintenance, "PrismindAdapter"
+            document_maintenance, "prismind_adapter"
         ) as mock_adapter_class:
             mock_adapter = AsyncMock()
             mock_adapter.list_document_types = AsyncMock(

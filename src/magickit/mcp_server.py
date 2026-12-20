@@ -12,6 +12,7 @@ from fastmcp import FastMCP
 
 from magickit.config import get_settings
 from magickit.identity_claim import tools as identity_claim_tools
+from magickit.mcp import confined_principal, principal_allowlist
 
 # Import tool modules (will be registered via decorators)
 from magickit.mcp.tools import (
@@ -47,6 +48,8 @@ from magickit.mcp.tools import (
     tierc_rules,
     verimend,
 )
+from magickit.adapters.prismind import set_prismind_entry_point
+from magickit.mcp.prismind_meta_guard import PrismindReservedMetaMiddleware
 from magickit.utils.logging import configure_logging, get_logger
 
 logger = get_logger(__name__)
@@ -131,6 +134,11 @@ def create_mcp_server() -> FastMCP:
         Configured FastMCP server instance.
     """
     settings = get_settings()
+    # Q-1 (r2 Obj-1-6): inconsistent Prismind endpoint settings stop startup
+    # here rather than at the first Prismind call.
+    from magickit.adapters.prismind_factory import check_startup_settings
+
+    check_startup_settings(settings)
 
     # Configure logging
     configure_logging(
@@ -147,6 +155,25 @@ into optimized workflows. Use these tools when you need multi-service operations
 rather than calling individual services separately.""",
         auth=_build_auth_provider(),
     )
+
+    # T-oauth-principal-allowlist: on the OAuth instance the eight
+    # on_request MCP methods (see magickit.mcp.principal_allowlist) are
+    # checked against the principal allowlist file. Added first, so it is
+    # the outermost middleware and wraps every tool registered below,
+    # github dispatch and the M-4 relay confinement included. The tailnet
+    # instance is unchanged: its trust boundary is the tailnet.
+    if not auth_disabled():
+        principal_allowlist.install(mcp, settings)
+        # T-system-alert-self-close-carve-out v0.4: a principal in
+        # ``system_alert_self_close.confined_principals`` may call
+        # chatroom_close_thread and nothing else (see
+        # magickit.mcp.confined_principal).
+        confined_principal.install(mcp, settings)
+
+    # Q-1 (r1 §3-6): ``prismind/*`` in an inbound ``_meta`` is refused.
+    mcp.add_middleware(PrismindReservedMetaMiddleware())
+    # Q-1 (r4 §2.3): the entry point named in the ``prismind.call`` log.
+    set_prismind_entry_point("mcp-tailnet" if auth_disabled() else "mcp-oauth")
 
     # Register tools from modules
     health.register_tools(mcp, settings)
@@ -242,7 +269,7 @@ rather than calling individual services separately.""",
         "MCP server created",
         name="magickit",
         cognilens_url=settings.cognilens_url,
-        prismind_url=settings.prismind_url,
+        prismind_endpoint=settings.prismind_endpoint_resolved().display,
         lexora_url=settings.lexora_url,
     )
 

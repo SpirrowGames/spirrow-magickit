@@ -12,13 +12,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal, NamedTuple
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 import httpx
 from fastmcp import FastMCP
 
 from magickit.adapters.chatroom import ChatroomAdapter
-from magickit.adapters.prismind import PrismindAdapter
+from magickit.adapters.prismind_factory import prismind_adapter
+
+if TYPE_CHECKING:  # annotations only; build adapters with prismind_adapter()
+    from magickit.adapters.prismind import PrismindAdapter
 from magickit.config import Settings
 from magickit.core.identity_normalize import normalize_identity_key
 from magickit.mcp.disposition import (
@@ -28,6 +31,7 @@ from magickit.mcp.disposition import (
     owner_unresolved_fallback,
     parse_disposition,
 )
+from magickit.mcp.confined_principal import caller_is_confined
 from magickit.mcp.tools.chatroom_relay import current_principal
 from magickit.mcp.pr_gate_ledger import (
     LedgerVerdict,
@@ -1348,10 +1352,7 @@ def _prismind_adapter() -> PrismindAdapter:
     """
     if _settings is None:
         raise RuntimeError("Settings not initialized")
-    return PrismindAdapter(
-        sse_url=_settings.prismind_url,
-        timeout=_settings.prismind_timeout,
-    )
+    return prismind_adapter(_settings, None)
 
 
 # --- role × allowed_roles gate -----------------------------------------
@@ -2096,6 +2097,35 @@ async def _check_close_permitted(*, author: str, role: str) -> _RoleDecision:
     return decision
 
 
+def _caller_is_confined() -> bool:
+    """Whether the request's verified principal is a confined one.
+
+    Reads only ``system_alert_self_close.confined_principals``, never
+    ``enabled`` or ``principals`` (design v0.4 Obj-2-1). Pinned by
+    tests/unit/test_confined_principal.py::test_a_confined_caller_cannot_take_an_ordinary_close.
+    """
+    return caller_is_confined(_settings, current_principal())
+
+
+def _confined_close_refusal(*, author: str) -> dict[str, Any]:
+    """The close a confined credential asked for is not a carve-out close.
+
+    Returned only when no earlier stage refused, i.e. the close would
+    otherwise have gone on as an ordinary close. A close that an earlier
+    stage refused keeps that refusal (the carve-out's original refusal).
+    """
+    logger.warning("confined credential close refused", author=author)
+    return {
+        "error_type": "ConfinedCredentialCloseRefused",
+        "error": (
+            "this credential is confined to the system-alert self-close "
+            "carve-out; it may close only its own system-alert thread through "
+            "that carve-out."
+        ),
+        "details": {"author": author},
+    }
+
+
 async def _system_alert_self_close_admits(
     *,
     gate_error: dict[str, Any],
@@ -2226,7 +2256,9 @@ async def _system_alert_self_close_admits(
     return True
 
 
-# D3 of spirrow-magickit T-reject-fermi-posts-without-role-embodiment, verbatim.
+# D3 of spirrow-magickit T-reject-fermi-posts-without-role-embodiment, verbatim,
+# with the `duet_app` clause added by spirrow-magickit
+# T-magickit-embodiment-duet-app (ruling spirrow-mindwire msg-11815).
 # The one copy: the MCP tools and the browser write routes both return it
 # through ``_check_role_embodiment_declared``.
 _ROLE_EMBODIMENT_REQUIRED_MESSAGE = (
@@ -2235,7 +2267,7 @@ _ROLE_EMBODIMENT_REQUIRED_MESSAGE = (
     "`role` は投稿の内容で選びます。照合・計測・報告は `reviewer`、"
     "起票・提案・依頼は `proposer` です。`human` は使いません。"
     "`embodiment` は Claude Code なら `terminal_coding_agent`、"
-    "claude.ai なら `web_ai_chat` です。"
+    "claude.ai なら `web_ai_chat`、Claude Duet なら `duet_app` です。"
     "規則の全文は、Claude Code では `~/.claude/CLAUDE.md` の"
     "「Fermi: the `role` on chatroom posts」、"
     "claude.ai ではユーザー設定の同じ節にあります。"
@@ -3163,7 +3195,7 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
             tags: optional thread-level tags.
             commit_ref: optional git hash to record on the propose msg.
             embodiment: ADR-2026-05-29-12 self-declared runtime form
-                (web_ai_chat / terminal_coding_agent / unknown). Optional
+                (web_ai_chat / terminal_coding_agent / duet_app / unknown). Optional
                 for ``propose`` (Einstein N-3 / msg-325 §4: propose is
                 covered by the receiver here but not in the mandatory
                 set). Recorded on the propose msg if supplied.
@@ -3736,6 +3768,12 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
         ``gate_bootstrap.py``'s to guarantee. When the carve-out does not
         apply, the response is the unchanged ``RoleNotAllowedToClose``
         envelope.
+
+        A caller whose verified principal is in
+        ``system_alert_self_close.confined_principals`` (empty by default)
+        may close only through that carve-out: any close it did not admit is
+        refused, with the earlier refusal or ``ConfinedCredentialCloseRefused``
+        (see :mod:`magickit.mcp.confined_principal`).
         """
         # T-reject-fermi-posts-without-role-embodiment D2: pure, first.
         declared_error = _check_role_embodiment_declared(
@@ -3772,6 +3810,12 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
             if not admitted:
                 return gate.error
             gate = _ALLOW_WITHOUT_ROLE
+        elif _caller_is_confined():
+            # Stage 2 of the confinement (design v0.4 Obj-2-1): a confined
+            # credential closes only through the carve-out above. A close
+            # that passed closeable_roles on its own (a closeable, human or
+            # unregistered author) is not one, so it is refused here.
+            return _confined_close_refusal(author=author)
 
         adapter = _adapter()
         try:
@@ -3814,6 +3858,7 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
         owner: str = "",
         limit: int = 100,
         offset: int = 0,
+        identity_name: str = "",
     ) -> dict[str, Any]:
         """List threads in a project with optional filters.
 
@@ -3834,6 +3879,10 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
             owner: optional owner filter (exact match).
             limit: 1..1000, default 100.
             offset: pagination, default 0.
+            identity_name: who is reading (e.g. "Heisenberg"). Passed to
+                Conclair as-is; empty = sent without a reader. A listing
+                moves no read cursor (source record: docs/mcp-tools.md,
+                "Read cursor").
 
         Returns:
             {"items": [Thread...], "total": int, "limit": int,
@@ -3861,6 +3910,7 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
                 owner=owner or None,
                 limit=limit,
                 offset=offset,
+                identity_name=identity_name or None,
             )
         finally:
             await adapter.close()
@@ -3871,6 +3921,7 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
         thread_id: str,
         mode: Literal["full", "summary"] = "full",
         digest: Literal["off", "include", "only"] = "off",
+        identity_name: str = "",
     ) -> dict[str, Any]:
         """Fetch a thread plus its messages, optionally as an LLM digest.
 
@@ -3893,6 +3944,22 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
                 - "only": the digest plus the messages it does NOT yet
                   cover, i.e. "what this thread is about, and what has
                   happened since that was written".
+            identity_name: who is reading (e.g. "Heisenberg"). Passed to
+                Conclair as-is; empty = sent without a reader. Conclair
+                decides what that marks read -- Magickit keeps no read
+                logic. It advances that identity's cursor over the msgs
+                whose body it returned, and moves nothing when no reader
+                is named (source record: docs/mcp-tools.md, "Read
+                cursor"). **Not forwarded with digest="only"**: that mode
+                drops the msgs the digest covers after Conclair has
+                returned them, so forwarding would mark read msgs whose
+                body you never received. Do not follow it with
+                `chatroom_mark_read` either: the cursor is one position
+                per thread, so marking up to the last msg_id this call
+                returned also marks read the covered msgs before it.
+                To mark the thread read, fetch it again with
+                mode="full" and `identity_name`, which advances the
+                cursor over the bodies it returns.
 
         Digest semantics (digest != "off"):
             `digest` is Conclair's envelope: `{present, style,
@@ -3946,6 +4013,12 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
                 thread_id=thread_id,
                 mode=mode,
                 include_digest=digest != "off",
+                # digest="only" elides msgs below, after Conclair has already
+                # returned them; forwarding the reader would mark read msgs
+                # the caller never receives. Pinned by
+                # tests/unit/test_mcp_chatroom_tools.py::
+                # test_get_thread_digest_only_does_not_forward_identity.
+                identity_name=(identity_name or None) if digest != "only" else None,
             )
         finally:
             await adapter.close()
@@ -3995,6 +4068,7 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
         until: str = "",
         limit: int = 100,
         offset: int = 0,
+        identity_name: str = "",
     ) -> dict[str, Any]:
         """List audit log events (thread / message activity).
 
@@ -4009,6 +4083,10 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
                 "2026-05-01T00:00:00Z"). Empty = no lower bound.
             until: ISO 8601 exclusive upper bound. Empty = no upper bound.
             limit: 1..1000, default 100.
+            identity_name: who is reading (e.g. "Heisenberg"). Passed to
+                Conclair as-is; empty = sent without a reader. It moves
+                no read cursor (source record: docs/mcp-tools.md, "Read
+                cursor").
 
         Returns:
             {"items": [Event...], "total": int, "limit": int,
@@ -4024,6 +4102,7 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
                 until=until or None,
                 limit=limit,
                 offset=offset,
+                identity_name=identity_name or None,
             )
         finally:
             await adapter.close()
@@ -4070,7 +4149,7 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
         identity_name: str,
         up_to_msg_id: str = "",
     ) -> dict[str, Any]:
-        """Advance my read cursor on a thread (the only way to advance it).
+        """Advance my read cursor on a thread to an explicit point.
 
         USE THIS WHEN: I've finished reading a thread (or up to a point in
         it) and want to record that, so a later `chatroom_my_unread` call
@@ -4079,10 +4158,14 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
         Cursor model (see CLAUDE.md "Read cursor" section):
         - per (project, identity_name, thread_id), records
           `last_read_msg_id`.
-        - **`chatroom_get_thread` and `chatroom_list_threads` do NOT advance
-          the cursor** -- only this tool does, to prevent "I just opened
-          the thread to peek" from silently being recorded as "I've read
-          everything in it".
+        - this is not the only way the cursor moves. Conclair decides the
+          rest (T-chatroom-ops-pass-identity D-1; source record:
+          docs/mcp-tools.md, "Read cursor"): `chatroom_get_thread` with
+          `identity_name` advances it over the msgs whose body was
+          returned; a post by a registered author advances the author's
+          cursor to that post; `chatroom_mark_all_read` advances every
+          thread of the project. `chatroom_get_thread` with
+          digest="only" does not forward `identity_name` (see there).
         - monotonic forward only: a request older than the current cursor
           is a silent no-op (`advanced=false`); the response always
           reflects the *current* cursor state.
@@ -4114,6 +4197,46 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
                 # the server interprets "catch up to latest". Matches the
                 # pattern already used in this file for `commit_ref` etc.
                 up_to_msg_id=up_to_msg_id or None,
+            )
+        finally:
+            await adapter.close()
+
+    @mcp.tool()
+    async def chatroom_mark_all_read(
+        project: str,
+        identity_name: str,
+    ) -> dict[str, Any]:
+        """Mark every thread of a project read, up to its newest msg.
+
+        USE THIS WHEN: you want to clear your whole inbox for a project at
+        once -- e.g. after a long absence, where reading each thread is not
+        the point and a fresh inbox from here on is.
+
+        Passed straight to Conclair's ``POST /read-all``
+        (T-identity-required-and-auto-read-cursor D-4). Which cursors move
+        is Conclair's decision; Magickit keeps no read logic. Resolved
+        threads are included. It advances only the cursors that are
+        behind their thread's latest msg at the moment it runs. A msg
+        posted or a thread opened after a previous call can therefore be
+        marked read by a re-run (unless your own post or an
+        identity-bearing get_thread already moved that cursor), so do
+        not retry this call to recover from an ambiguous response unless
+        that is what you want.
+
+        Args:
+            project: chatroom project (e.g. "spirrow-magickit").
+            identity_name: whose cursors (e.g. "Heisenberg"). Required.
+
+        Returns:
+            {"project", "identity_name", "threads_seen", "advanced",
+             "skipped"}. `skipped="unknown"` means the identity is not in
+            Conclair's registry copy and nothing was written -- check the
+            spelling. On failure: conclair error envelope.
+        """
+        adapter = _adapter()
+        try:
+            return await adapter.mark_all_read(
+                project=project, identity_name=identity_name,
             )
         finally:
             await adapter.close()

@@ -50,7 +50,7 @@ class TestAttachDocs:
             "root_folder_id": "folder-uid-1",
         })
 
-        with patch.object(task, "PrismindAdapter", return_value=adapter):
+        with patch.object(task, "prismind_adapter", return_value=adapter):
             result = await task.add_task_impl(
                 settings=self.settings,
                 name="Design doc task",
@@ -79,7 +79,7 @@ class TestAttachDocs:
             "project_uid": "legacy-uid",
         })
 
-        with patch.object(task, "PrismindAdapter", return_value=adapter):
+        with patch.object(task, "prismind_adapter", return_value=adapter):
             result = await task.add_task_impl(
                 settings=self.settings,
                 name="Design doc task",
@@ -102,7 +102,7 @@ class TestAttachDocs:
             "phases": [{"phase": "Phase 1", "tasks": []}],
         })
 
-        with patch.object(task, "PrismindAdapter", return_value=adapter):
+        with patch.object(task, "prismind_adapter", return_value=adapter):
             result = await task.add_task_impl(
                 settings=self.settings,
                 name="Design doc task",
@@ -127,7 +127,7 @@ class TestAttachDocs:
             "phases": [{"phase": "Phase 1", "tasks": []}],
         })
 
-        with patch.object(task, "PrismindAdapter", return_value=adapter):
+        with patch.object(task, "prismind_adapter", return_value=adapter):
             result = await task.add_task_impl(settings=self.settings, name="Plain task")
 
         assert result["warnings"] == []
@@ -171,7 +171,7 @@ class TestInitProjectWritesTheId:
         adapter.update_project = AsyncMock(return_value={"success": True})
 
         init_project = _init_project_tool(settings)
-        with patch.object(project_tools, "PrismindAdapter", return_value=adapter):
+        with patch.object(project_tools, "prismind_adapter", return_value=adapter):
             result = await init_project(project="demo", template="mcp-server")
 
         assert result["success"] is True
@@ -189,7 +189,7 @@ class TestInitProjectWritesTheId:
         adapter.update_project = AsyncMock(return_value={"success": True})
 
         init_project = _init_project_tool(settings)
-        with patch.object(project_tools, "PrismindAdapter", return_value=adapter):
+        with patch.object(project_tools, "prismind_adapter", return_value=adapter):
             await init_project(project="demo")
 
         assert "root_folder_id" not in adapter.update_project.await_args.kwargs
@@ -244,7 +244,7 @@ class TestReadLinkedDocs:
             _doc_link_entry(utid, "doc-456"),
         ])
 
-        with patch.object(task, "PrismindAdapter", return_value=adapter):
+        with patch.object(task, "prismind_adapter", return_value=adapter):
             result = await task.get_task_impl(
                 settings=self.settings, task_id="T01", phase="Phase 1", project="demo"
             )
@@ -265,7 +265,7 @@ class TestReadLinkedDocs:
             _doc_link_entry("folder-uid-1:phase1:T99", "doc-999"),
         ])
 
-        with patch.object(task, "PrismindAdapter", return_value=adapter):
+        with patch.object(task, "prismind_adapter", return_value=adapter):
             result = await task.get_task_impl(
                 settings=self.settings, task_id="T01", phase="Phase 1", project="demo"
             )
@@ -280,7 +280,7 @@ class TestReadLinkedDocs:
             _doc_link_entry(utid, "doc-123", "k-2"),
         ])
 
-        with patch.object(task, "PrismindAdapter", return_value=adapter):
+        with patch.object(task, "prismind_adapter", return_value=adapter):
             result = await task.get_task_impl(
                 settings=self.settings, task_id="T01", phase="Phase 1", project="demo"
             )
@@ -297,7 +297,7 @@ class TestReadLinkedDocs:
             _doc_link_entry(utid, "doc-123"),
         ])
 
-        with patch.object(task, "PrismindAdapter", return_value=adapter):
+        with patch.object(task, "prismind_adapter", return_value=adapter):
             result = await task.get_task_impl(
                 settings=self.settings, task_id="T01", phase="Phase 1", project="demo"
             )
@@ -309,7 +309,7 @@ class TestReadLinkedDocs:
         adapter = self._adapter([])
         adapter.search_knowledge = AsyncMock(side_effect=RuntimeError("prismind down"))
 
-        with patch.object(task, "PrismindAdapter", return_value=adapter):
+        with patch.object(task, "prismind_adapter", return_value=adapter):
             result = await task.get_task_impl(
                 settings=self.settings, task_id="T01", phase="Phase 1", project="demo"
             )
@@ -321,7 +321,7 @@ class TestReadLinkedDocs:
     async def test_no_project_id_yields_no_links(self):
         adapter = self._adapter([], project_uid="")
 
-        with patch.object(task, "PrismindAdapter", return_value=adapter):
+        with patch.object(task, "prismind_adapter", return_value=adapter):
             result = await task.get_task_impl(
                 settings=self.settings, task_id="T01", phase="Phase 1", project="demo"
             )
@@ -333,7 +333,7 @@ class TestReadLinkedDocs:
     async def test_can_be_turned_off(self):
         adapter = self._adapter([])
 
-        with patch.object(task, "PrismindAdapter", return_value=adapter):
+        with patch.object(task, "prismind_adapter", return_value=adapter):
             result = await task.get_task_impl(
                 settings=self.settings,
                 task_id="T01",
@@ -382,7 +382,7 @@ class TestStartTaskSurfacesLinks:
             entries=[_doc_link_entry(utid, "doc-123")],
         )
 
-        with patch.object(task, "PrismindAdapter", return_value=adapter):
+        with patch.object(task, "prismind_adapter", return_value=adapter):
             result = await task.start_task_impl(
                 settings=self.settings,
                 task_id="T01",
@@ -398,7 +398,7 @@ class TestStartTaskSurfacesLinks:
         """refresh_attachments used to no-op here without a word."""
         adapter = self._adapter(project_uid="")
 
-        with patch.object(task, "PrismindAdapter", return_value=adapter):
+        with patch.object(task, "prismind_adapter", return_value=adapter):
             result = await task.start_task_impl(
                 settings=self.settings,
                 task_id="T01",
@@ -416,7 +416,7 @@ class TestStartTaskSurfacesLinks:
     async def test_missing_project_id_warns_about_links_alone(self):
         adapter = self._adapter(project_uid="")
 
-        with patch.object(task, "PrismindAdapter", return_value=adapter):
+        with patch.object(task, "prismind_adapter", return_value=adapter):
             result = await task.start_task_impl(
                 settings=self.settings,
                 task_id="T01",

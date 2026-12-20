@@ -12,7 +12,7 @@ from typing import Any
 from fastmcp import FastMCP
 
 from magickit.adapters.cognilens import CognilensAdapter
-from magickit.adapters.prismind import PrismindAdapter
+from magickit.adapters.prismind_factory import prismind_adapter, request_call_auth
 from magickit.adapters.lexora import LexoraAdapter
 from magickit.config import Settings
 from magickit.mcp.tools import task as task_tools
@@ -502,10 +502,7 @@ async def _call_service(
     """Call a specific service action."""
 
     if service == "prismind":
-        adapter = PrismindAdapter(
-            sse_url=settings.prismind_url,
-            timeout=settings.prismind_timeout,
-        )
+        adapter = prismind_adapter(settings, request_call_auth(settings))
 
         if action == "search":
             kwargs: dict[str, Any] = {

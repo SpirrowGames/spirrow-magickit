@@ -22,7 +22,7 @@ class TestSmartUpdateDocument:
     @pytest.mark.asyncio
     async def test_update_content_only(self):
         """Update content with no doc_type change should bypass type resolution."""
-        with patch.object(document, "PrismindAdapter") as mock_adapter_class:
+        with patch.object(document, "prismind_adapter") as mock_adapter_class:
             mock_adapter = AsyncMock()
             mock_adapter.update_document = AsyncMock(
                 return_value={
@@ -55,7 +55,7 @@ class TestSmartUpdateDocument:
     @pytest.mark.asyncio
     async def test_update_with_known_doc_type(self):
         """Known doc_type should pass through without semantic match."""
-        with patch.object(document, "PrismindAdapter") as mock_adapter_class:
+        with patch.object(document, "prismind_adapter") as mock_adapter_class:
             mock_adapter = AsyncMock()
             mock_adapter.list_document_types = AsyncMock(
                 return_value=[{"type_id": "design"}, {"type_id": "api_spec"}]
@@ -86,7 +86,7 @@ class TestSmartUpdateDocument:
     @pytest.mark.asyncio
     async def test_update_with_semantic_match(self):
         """Unknown doc_type should resolve via RAG semantic match."""
-        with patch.object(document, "PrismindAdapter") as mock_adapter_class:
+        with patch.object(document, "prismind_adapter") as mock_adapter_class:
             mock_adapter = AsyncMock()
             mock_adapter.list_document_types = AsyncMock(
                 return_value=[{"type_id": "api_spec"}]
@@ -126,7 +126,7 @@ class TestSmartUpdateDocument:
     @pytest.mark.asyncio
     async def test_update_registers_new_type_when_no_match(self):
         """Unknown doc_type with no semantic match should register a new type."""
-        with patch.object(document, "PrismindAdapter") as mock_adapter_class, \
+        with patch.object(document, "prismind_adapter") as mock_adapter_class, \
              patch.object(document, "LexoraAdapter") as mock_lexora_class, \
              patch.object(
                  document, "_generate_new_type_metadata", new_callable=AsyncMock
@@ -171,7 +171,7 @@ class TestSmartUpdateDocument:
     @pytest.mark.asyncio
     async def test_update_propagates_failure_message(self):
         """update_document failure should be reflected in the response."""
-        with patch.object(document, "PrismindAdapter") as mock_adapter_class:
+        with patch.object(document, "prismind_adapter") as mock_adapter_class:
             mock_adapter = AsyncMock()
             mock_adapter.update_document = AsyncMock(
                 side_effect=RuntimeError("prismind boom")
@@ -190,7 +190,7 @@ class TestSmartUpdateDocument:
     @pytest.mark.asyncio
     async def test_update_skips_type_resolution_when_disabled(self):
         """auto_register_type=False should skip RAG/registration entirely."""
-        with patch.object(document, "PrismindAdapter") as mock_adapter_class:
+        with patch.object(document, "prismind_adapter") as mock_adapter_class:
             mock_adapter = AsyncMock()
             mock_adapter.update_document = AsyncMock(
                 return_value={
@@ -219,7 +219,7 @@ class TestSmartUpdateDocument:
     @pytest.mark.asyncio
     async def test_update_append_mode(self):
         """append=True should be forwarded to the adapter."""
-        with patch.object(document, "PrismindAdapter") as mock_adapter_class:
+        with patch.object(document, "prismind_adapter") as mock_adapter_class:
             mock_adapter = AsyncMock()
             mock_adapter.update_document = AsyncMock(
                 return_value={

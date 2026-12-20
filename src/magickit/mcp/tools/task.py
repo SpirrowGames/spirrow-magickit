@@ -19,12 +19,16 @@ import re
 import weakref
 from collections import Counter, defaultdict
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fastmcp import FastMCP
 
 from magickit.adapters.cognilens import CognilensAdapter, CognilensError
-from magickit.adapters.prismind import PrismindAdapter
+from magickit.adapters.prismind_factory import prismind_adapter, request_call_auth
+
+
+if TYPE_CHECKING:  # annotations only; build adapters with prismind_adapter()
+    from magickit.adapters.prismind import PrismindAdapter
 from magickit.config import Settings
 from magickit.mcp.tools.document import smart_create_document_impl
 from magickit.mcp.tools.project import get_project_uid
@@ -612,10 +616,7 @@ async def add_task_impl(
     # Auto-detect user if not specified
     effective_user = user or get_current_user()
 
-    prismind = PrismindAdapter(
-        sse_url=settings.prismind_url,
-        timeout=settings.prismind_timeout,
-    )
+    prismind = prismind_adapter(settings, request_call_auth(settings))
 
     warnings: list[str] = []
     progress: dict[str, Any] = {}
@@ -884,10 +885,7 @@ async def list_tasks_impl(
     # Auto-detect user if not specified
     effective_user = user or get_current_user()
 
-    prismind = PrismindAdapter(
-        sse_url=settings.prismind_url,
-        timeout=settings.prismind_timeout,
-    )
+    prismind = prismind_adapter(settings, request_call_auth(settings))
 
     try:
         progress = await prismind.get_progress(project=project, phase=phase, user=effective_user)
@@ -1202,10 +1200,7 @@ async def start_task_impl(
     # Auto-detect user if not specified
     effective_user = user or get_current_user()
 
-    prismind = PrismindAdapter(
-        sse_url=settings.prismind_url,
-        timeout=settings.prismind_timeout,
-    )
+    prismind = prismind_adapter(settings, request_call_auth(settings))
 
     # The read -> start_task section holds the task write lock; the slower
     # context / attachment steps after it do not.
@@ -1400,10 +1395,7 @@ async def _complete_task_unlocked(
     # Auto-detect user if not specified
     effective_user = user or get_current_user()
 
-    prismind = PrismindAdapter(
-        sse_url=settings.prismind_url,
-        timeout=settings.prismind_timeout,
-    )
+    prismind = prismind_adapter(settings, request_call_auth(settings))
 
     # Get current progress
     try:
@@ -1565,10 +1557,7 @@ async def _block_task_unlocked(
     # Auto-detect user if not specified
     effective_user = user or get_current_user()
 
-    prismind = PrismindAdapter(
-        sse_url=settings.prismind_url,
-        timeout=settings.prismind_timeout,
-    )
+    prismind = prismind_adapter(settings, request_call_auth(settings))
 
     # Get current progress
     try:
@@ -1744,10 +1733,7 @@ async def get_task_impl(
     """
     effective_user = user or get_current_user()
 
-    prismind = PrismindAdapter(
-        sse_url=settings.prismind_url,
-        timeout=settings.prismind_timeout,
-    )
+    prismind = prismind_adapter(settings, request_call_auth(settings))
 
     # Get task from Prismind
     try:
@@ -1856,10 +1842,7 @@ async def _delete_task_unlocked(
     """
     effective_user = user or get_current_user()
 
-    prismind = PrismindAdapter(
-        sse_url=settings.prismind_url,
-        timeout=settings.prismind_timeout,
-    )
+    prismind = prismind_adapter(settings, request_call_auth(settings))
 
     # Get current progress for impact analysis
     if check_dependencies:
@@ -1942,10 +1925,7 @@ async def _update_task_unlocked(
     """
     effective_user = user or get_current_user()
 
-    prismind = PrismindAdapter(
-        sse_url=settings.prismind_url,
-        timeout=settings.prismind_timeout,
-    )
+    prismind = prismind_adapter(settings, request_call_auth(settings))
 
     # Validate blocked_by if provided
     if blocked_by:
@@ -2056,10 +2036,7 @@ async def complete_task_impl(
             return result
 
         effective_user = user or get_current_user()
-        prismind = PrismindAdapter(
-            sse_url=settings.prismind_url,
-            timeout=settings.prismind_timeout,
-        )
+        prismind = prismind_adapter(settings, request_call_auth(settings))
         try:
             progress = await prismind.get_progress(project=project, user=effective_user)
             all_tasks = _extract_tasks_from_progress(progress)
@@ -2119,10 +2096,7 @@ async def update_task_impl(
                     "error": "project is required for conditional update",
                 }
             effective_user = user or get_current_user()
-            prismind = PrismindAdapter(
-                sse_url=settings.prismind_url,
-                timeout=settings.prismind_timeout,
-            )
+            prismind = prismind_adapter(settings, request_call_auth(settings))
             try:
                 progress = await prismind.get_progress(project=project, user=effective_user)
                 all_tasks = _extract_tasks_from_progress(progress)
@@ -2201,10 +2175,7 @@ async def append_task_notes_impl(
         return {"success": False, "error": "text must not be empty"}
 
     effective_user = user or get_current_user()
-    prismind = PrismindAdapter(
-        sse_url=settings.prismind_url,
-        timeout=settings.prismind_timeout,
-    )
+    prismind = prismind_adapter(settings, request_call_auth(settings))
     async with _get_task_write_lock():
         try:
             progress = await prismind.get_progress(project=project, user=effective_user)
@@ -2400,10 +2371,7 @@ async def release_satisfied_dependencies_impl(
             "error": "project is required for release_satisfied_dependencies",
         }
     effective_user = user or get_current_user()
-    prismind = PrismindAdapter(
-        sse_url=settings.prismind_url,
-        timeout=settings.prismind_timeout,
-    )
+    prismind = prismind_adapter(settings, request_call_auth(settings))
     async with _get_task_write_lock():
         try:
             progress = await prismind.get_progress(project=project, user=effective_user)
@@ -2563,10 +2531,7 @@ async def detect_task_duplicates_impl(
     """
     effective_user = user or get_current_user()
 
-    prismind = PrismindAdapter(
-        sse_url=settings.prismind_url,
-        timeout=settings.prismind_timeout,
-    )
+    prismind = prismind_adapter(settings, request_call_auth(settings))
 
     try:
         progress = await prismind.get_progress(project=project, user=effective_user)

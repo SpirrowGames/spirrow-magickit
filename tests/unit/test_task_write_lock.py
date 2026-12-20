@@ -122,7 +122,7 @@ def settings():
 @pytest.fixture
 def fake():
     f = FakePrismind(base_tasks())
-    with patch.object(task, "PrismindAdapter", return_value=f), \
+    with patch.object(task, "prismind_adapter", return_value=f), \
             patch.object(task, "_refresh_task_attachments", return_value={}), \
             patch.object(task, "_get_linked_documents", return_value=[]):
         yield f

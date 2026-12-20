@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from typing import Any
 from urllib.parse import quote
@@ -12,6 +13,20 @@ from magickit.adapters.base import BaseAdapter
 from magickit.utils.logging import get_logger
 
 logger = get_logger(__name__)
+
+
+_UUID_RE = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+)
+
+
+def is_session_uuid(value: Any) -> bool:
+    """True only for a hyphenated hex UUID string (no path segment can pass).
+
+    Pinned by tests/unit/test_session_operator_end_relay.py::test_non_uuid_session_id_sends_nothing.
+    """
+    return isinstance(value, str) and _UUID_RE.fullmatch(value) is not None
+
 
 
 class PrincipalSurfaceUnavailable(RuntimeError):
@@ -156,6 +171,54 @@ class ChatroomAdapter(BaseAdapter):
                     "details": {"text": response.text[:500]},
                 }
         return response.json()
+
+    async def _request_json_with_status(
+        self,
+        method: str,
+        path: str,
+        *,
+        client: httpx.AsyncClient,
+        **kwargs: Any,
+    ) -> tuple[int, Any, str | None]:
+        """Send one request and keep the HTTP status next to the body.
+
+        Returns ``(status_code, parsed_json_or_None, content_type)``. Unlike
+        :meth:`_request_json` it never reshapes the body, never logs (neither
+        the path nor a non-JSON body), and lets transport exceptions
+        propagate, so the caller can tell "an answer" from "no answer".
+        A body that is not JSON comes back as None; its text is dropped here.
+        Pinned by tests/unit/test_session_operator_end_relay.py::test_non_json_body_is_dropped.
+        """
+        response = await client.request(method, path, **kwargs)
+        try:
+            payload: Any = response.json()
+        except ValueError:
+            payload = None
+        return response.status_code, payload, response.headers.get("content-type")
+
+    async def operator_end(
+        self, cc_session_uuid: str, content: bytes
+    ) -> tuple[int, Any, str | None]:
+        """``POST /v1/agent_sessions/{uuid}/operator_end`` over the UDS only.
+
+        ``content`` is the already-serialized JSON body, sent byte for byte.
+        Raises ``PrincipalSurfaceUnavailable`` before any I/O when no socket
+        is configured; there is no TCP path for this route.
+        Pinned by tests/unit/test_session_operator_end_relay.py::test_no_socket_sends_nothing.
+        A ``cc_session_uuid`` that is not a hyphenated hex UUID raises
+        ``ValueError`` before any I/O, so no dot segment can redirect the POST
+        (tests/unit/test_session_operator_end_relay.py::test_adapter_refuses_non_uuid).
+        """
+        if not is_session_uuid(cc_session_uuid):
+            raise ValueError("cc_session_uuid must be a hyphenated hex UUID")
+        client = self._principal_http()
+        return await self._request_json_with_status(
+            "POST",
+            f"/v1/agent_sessions/{quote(cc_session_uuid, safe='')}/operator_end",
+            client=client,
+            content=content,
+            headers={"content-type": "application/json"},
+        )
 
     # --- write endpoints ------------------------------------------------
 
@@ -407,6 +470,7 @@ class ChatroomAdapter(BaseAdapter):
         owner: str | None = None,
         limit: int = 100,
         offset: int = 0,
+        identity_name: str | None = None,
     ) -> dict[str, Any]:
         params: list[tuple[str, str | int]] = [("limit", limit), ("offset", offset)]
         if status_filter:
@@ -414,6 +478,10 @@ class ChatroomAdapter(BaseAdapter):
                 params.append(("status", s))
         if owner:
             params.append(("owner", owner))
+        if identity_name:
+            # Self-declared reader, passed through as-is (T-chatroom-ops-pass-
+            # identity D-1). Conclair only counts it; a listing moves no cursor.
+            params.append(("identity_name", identity_name))
         return await self._request_json(
             "GET", f"/v1/projects/{project}/threads", params=params
         )
@@ -435,6 +503,7 @@ class ChatroomAdapter(BaseAdapter):
         thread_id: str,
         mode: str = "full",
         include_digest: bool = False,
+        identity_name: str | None = None,
     ) -> dict[str, Any]:
         params: dict[str, Any] = {"mode": mode}
         if include_digest:
@@ -443,6 +512,14 @@ class ChatroomAdapter(BaseAdapter):
             # object. Only sent when asked, so nothing changes for the
             # callers that do not read it.
             params["include_digest"] = "true"
+        if identity_name:
+            # Self-declared reader, passed through as-is (T-chatroom-ops-pass-
+            # identity D-1). Conclair advances this identity's cursor over the
+            # msgs whose body it returns; which ones is Conclair's call, not
+            # this adapter's. Empty or None sends no identity_name at all.
+            # Pinned by tests/unit/test_chatroom_adapter.py::
+            # test_read_paths_forward_identity_name_only_when_given.
+            params["identity_name"] = identity_name
         return await self._request_json(
             "GET",
             f"/v1/projects/{project}/threads/{thread_id}",
@@ -590,10 +667,14 @@ class ChatroomAdapter(BaseAdapter):
         until: datetime | str | None = None,
         limit: int = 100,
         offset: int = 0,
+        identity_name: str | None = None,
     ) -> dict[str, Any]:
         params: list[tuple[str, str | int]] = [("limit", limit), ("offset", offset)]
         if thread_id:
             params.append(("thread_id", thread_id))
+        if identity_name:
+            # Passed through as-is (D-1); Conclair only counts it.
+            params.append(("identity_name", identity_name))
         if action:
             params.append(("action", action))
         if since is not None:
@@ -612,6 +693,28 @@ class ChatroomAdapter(BaseAdapter):
         return await self._request_json(
             "GET", f"/v1/projects/{project}/integrity"
         )
+
+    # --- identity registry copy (T-chatroom-ops-pass-identity PR-A1) -----
+
+    async def put_identities(
+        self, *, generation: int, names: list[str]
+    ) -> dict[str, Any]:
+        """``PUT /v1/identities``: replace Conclair's registry copy.
+
+        Thin wrapper. ``{"applied", "generation", "count"}`` on 2xx (a stale or
+        repeated generation is a 2xx with ``applied=False``); Conclair's error
+        envelope on >= 400 (``error_type="RegistryGenerationConflict"`` for a
+        409). The only caller is ``core.identity_registry_sender``.
+        """
+        return await self._request_json(
+            "PUT",
+            "/v1/identities",
+            json={"generation": generation, "names": list(names)},
+        )
+
+    async def get_identities(self) -> dict[str, Any]:
+        """``GET /v1/identities``: the copy as stored, with its generation."""
+        return await self._request_json("GET", "/v1/identities")
 
     # --- read cursor (per-identity inbox / mark_read) -------------------
 
@@ -642,6 +745,22 @@ class ChatroomAdapter(BaseAdapter):
             "POST",
             f"/v1/projects/{project}/threads/{thread_id}/read",
             json=body,
+        )
+
+    async def mark_all_read(
+        self, *, project: str, identity_name: str
+    ) -> dict[str, Any]:
+        """``POST /v1/projects/{project}/read-all``: every thread read (D-4).
+
+        Thin wrapper. Conclair answers ``{"project", "identity_name",
+        "threads_seen", "advanced", "skipped"}``; ``skipped="unknown"`` means
+        the identity is not in Conclair's registry copy and nothing was
+        written. Which cursors move is Conclair's decision, not this adapter's.
+        """
+        return await self._request_json(
+            "POST",
+            f"/v1/projects/{project}/read-all",
+            json={"identity_name": identity_name},
         )
 
     async def list_unread(
