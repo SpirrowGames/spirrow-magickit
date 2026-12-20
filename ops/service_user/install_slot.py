@@ -541,7 +541,7 @@ def install(
     for w in manifest["wheels"]:
         read[w["filename"]] = read_wheel(wheels / w["filename"], w["sha256"])
 
-    if not (src / Path(*IMPORT_ROOT.parts) / "magickit" / "__init__.py").is_file():
+    if not (staging / Path(*IMPORT_ROOT.parts) / "magickit" / "__init__.py").is_file():
         raise Refused("the tree has no src/magickit package")
     # The .pth names the *published* path: the staging name never reaches
     # the slot's configuration.
