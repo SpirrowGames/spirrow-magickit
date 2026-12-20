@@ -1,9 +1,8 @@
 """Manifest generator checks (T-magickit-runs-as-dedicated-service-user r8 §E6, r9 §E7).
 
-The installer and the tests that hold it to the same shared cases arrive in a
-follow-up PR (the original PR #207 was split for size); the shared cases in
-``tests/data/service_user/package_set_cases.json`` are checked here against
-the generator alone.
+The shared cases in ``tests/data/service_user/package_set_cases.json`` are
+checked here against the generator; ``test_service_user_installer.py`` runs
+the same cases through the installer.
 """
 
 from __future__ import annotations
