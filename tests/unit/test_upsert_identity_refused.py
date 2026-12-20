@@ -223,8 +223,13 @@ def test_refusal_body_is_unconditional() -> None:
     func = log.value.func
     assert isinstance(func, ast.Attribute) and func.attr == "warning"
     assert isinstance(func.value, ast.Name) and func.value.id == "logger"
+    # The only name the log call may read is the tool's own ``identity_name``
+    # argument: any other name (``_settings``, a module global) would be a
+    # read the refusal does not need.
     for arg in [*log.value.args, *(k.value for k in log.value.keywords)]:
-        assert isinstance(arg, (ast.Constant, ast.Name)), ast.dump(arg)
+        assert isinstance(arg, ast.Constant) or (
+            isinstance(arg, ast.Name) and arg.id == "identity_name"
+        ), ast.dump(arg)
 
     assert isinstance(ret, ast.Return) and isinstance(ret.value, ast.Dict)
     allowed = {"IDENTITY_WRITE_REFUSAL_MESSAGE", "IDENTITY_WRITE_REFUSAL_ERROR_TYPE"}
