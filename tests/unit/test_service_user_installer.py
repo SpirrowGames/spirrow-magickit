@@ -19,7 +19,7 @@ import subprocess
 import sys
 import tomllib
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 
 import pytest
@@ -71,11 +71,6 @@ def test_installer_on_the_shared_identity_cases(case):
 
 def test_installer_uses_the_generator_code_from_its_own_directory():
     assert Path(gen.__file__).resolve() == (OPS / "gen_manifest.py").resolve()
-
-
-def test_installer_and_generator_agree_on_the_real_lockfile():
-    lock = tomllib.loads((REPO / "uv.lock").read_text(encoding="utf-8"))
-    assert set(inst.lock_package_set(lock, TARGET)) == set(gen.runtime_packages(lock, TARGET))
 
 
 # --- manifest against lockfile (r8 §E6 3) -------------------------------------
@@ -137,6 +132,19 @@ def test_interpreter_must_match_the_target():
                      ("glibc", "2.40"), ("glibc", "2.35")]:
         with pytest.raises(inst.Refused, match=key):
             inst.check_interpreter(TARGET, {**good, key: bad})
+
+
+def test_running_abi_carries_the_abi_flags(monkeypatch):
+    """PR #212 finding 5: a debug build (abiflags "d") is cp3XYd, not cp3XY."""
+    v = sys.version_info
+    plain = f"cp{v.major}{v.minor}"
+    monkeypatch.setattr(inst.sys, "abiflags", "", raising=False)
+    assert inst._running_identity()["abi"] == plain
+    target = inst._running_identity()
+    monkeypatch.setattr(inst.sys, "abiflags", "d", raising=False)
+    assert inst._running_identity()["abi"] == plain + "d"
+    with pytest.raises(inst.Refused, match="abi"):
+        inst.check_interpreter(target)
 
 
 # --- wheel acceptance, collisions, re-verification ----------------------------
@@ -264,6 +272,29 @@ def test_relative_paths_are_refused(value):
         inst._absolute(value, "slots")
 
 
+@pytest.mark.parametrize(
+    "path",
+    ["/srv/Magickit Slots/x", "/srv/a%n/x", "/srv/a\nExecStartPre=/bin/sh", "/srv/$HOME/x",
+     "/srv/a\"b/x", "/srv/a'b/x", "/srv/a\\b/x", "/srv/a;b/x", "/srv/a\tb/x", "relative/x"],
+)
+def test_slot_paths_systemd_would_misread_are_refused(path):
+    """PR #212 finding 4: the slot path goes unquoted into the drop-in and the .pth."""
+    with pytest.raises(inst.Refused, match="slot path"):
+        inst.check_unit_safe_path(PurePosixPath(path))
+
+
+@pytest.mark.parametrize("path", [f"/opt/spirrow-magickit/slots/{SHA}", f"/srv/magickit-ci/slots/{SHA}",
+                                  "/tmp/pytest-of-runner/pytest-0/test_x0/slots/a.b_c@d+e-f"])
+def test_plain_slot_paths_are_accepted(path):
+    inst.check_unit_safe_path(PurePosixPath(path))
+
+
+@pytest.mark.parametrize("name", ["", "u g", "u\nExecStart=/bin/sh", "Root", "1u", "u%n", "a" * 33])
+def test_unit_account_names_must_be_plain(name):
+    with pytest.raises(inst.Refused, match="plain account name"):
+        inst.check_unit_name(name, "user")
+
+
 @POSIX
 def test_untrusted_directory_chains_are_refused(tmp_path):
     uid = os.getuid()
@@ -327,11 +358,39 @@ def test_dropin_names_the_slot_interpreter_in_isolated_mode():
 
 
 def _complete_slot(slots: Path, sha: str = SHA) -> Path:
+    """Only the two markers (enough for ``verify``'s drop-in reading)."""
     slot = slots / sha
     slot.mkdir(mode=0o755)
     (slot / "REVISION").write_text(sha + "\n")
     (slot / inst.RECORD_NAME).write_text(json.dumps({"sha": sha}))
     return slot
+
+
+BASE = Path(os.path.realpath(sys.executable))
+
+
+def _published_slot(slots: Path, sha: str = SHA) -> Path:
+    """A slot shaped like ``install`` publishes it: markers, a source file, the
+    interpreter symlink, and an INSTALL-RECORD.json inventory of every file."""
+    slot = slots / sha
+    for d in (slot, slot / "src", slot / "venv", slot / "venv" / "bin"):
+        d.mkdir(mode=0o755)
+        os.chmod(d, 0o755)
+    for rel, data in (("REVISION", sha + "\n"), ("src/app.py", "x = 1\n")):
+        (slot / rel).write_text(data)
+        os.chmod(slot / rel, 0o644)
+    os.symlink(BASE, slot / "venv" / "bin" / "python")
+    digests = inst.check_final_slot(slot, BASE, os.getuid())
+    (slot / inst.RECORD_NAME).write_text(json.dumps({"sha": sha, "file_sha256": digests}))
+    os.chmod(slot / inst.RECORD_NAME, 0o644)
+    return slot
+
+
+def _switch(tmp_path, slots, **over):
+    kw = dict(sha=SHA, slots=slots, dropin=tmp_path / "d.conf", unit="m.service", user="u",
+              group="g", base_python=BASE, owner_uid=os.getuid(), chain_from=tmp_path)
+    kw.update(over)
+    return inst.switch(**kw)
 
 
 class _Systemctl:
@@ -353,11 +412,10 @@ def test_switch_writes_the_dropin_then_reloads_and_restarts(tmp_path, monkeypatc
     slots, etc = tmp_path / "slots", tmp_path / "etc"
     slots.mkdir(mode=0o755)
     etc.mkdir(mode=0o755)
-    slot = _complete_slot(slots)
+    slot = _published_slot(slots)
     sc = _Systemctl()
     monkeypatch.setattr(inst, "_run", sc)
-    inst.switch(sha=SHA, slots=slots, dropin=etc / "20-slot.conf", unit="m.service",
-                user="u", group="g", owner_uid=os.getuid(), chain_from=tmp_path)
+    _switch(tmp_path, slots, dropin=etc / "20-slot.conf")
     assert f"WorkingDirectory={slot}" in (etc / "20-slot.conf").read_text()
     assert sc.calls == [["systemctl", "daemon-reload"], ["systemctl", "restart", "m.service"]]
     assert sorted(p.name for p in etc.iterdir()) == ["20-slot.conf"]
@@ -368,11 +426,10 @@ def test_switch_writes_the_dropin_then_reloads_and_restarts(tmp_path, monkeypatc
 def test_switch_refuses_when_systemctl_fails(tmp_path, monkeypatch, fail):
     slots = tmp_path / "slots"
     slots.mkdir(mode=0o755)
-    _complete_slot(slots)
+    _published_slot(slots)
     monkeypatch.setattr(inst, "_run", _Systemctl(fail=fail))
     with pytest.raises(inst.Refused, match=fail):
-        inst.switch(sha=SHA, slots=slots, dropin=tmp_path / "d.conf", unit="m.service",
-                    user="u", group="g", owner_uid=os.getuid(), chain_from=tmp_path)
+        _switch(tmp_path, slots)
 
 
 @POSIX
@@ -380,12 +437,79 @@ def test_switch_refuses_when_systemctl_fails(tmp_path, monkeypatch, fail):
 def test_switch_refuses_an_incomplete_slot(tmp_path, monkeypatch, missing):
     slots = tmp_path / "slots"
     slots.mkdir(mode=0o755)
-    (_complete_slot(slots) / missing).unlink()
+    (_published_slot(slots) / missing).unlink()
     sc = _Systemctl()
     monkeypatch.setattr(inst, "_run", sc)
     with pytest.raises(inst.Refused, match="did not complete"):
-        inst.switch(sha=SHA, slots=slots, dropin=tmp_path / "d.conf", unit="m.service",
-                    user="u", group="g", owner_uid=os.getuid(), chain_from=tmp_path)
+        _switch(tmp_path, slots)
+    assert sc.calls == [] and not (tmp_path / "d.conf").exists()
+
+
+def _make_writable(slot):
+    os.chmod(slot / "venv" / "bin", 0o775)
+
+
+def _replace_interpreter(slot):
+    (slot / "venv" / "bin" / "python").unlink()
+    (slot / "venv" / "bin" / "python").write_text("#!/bin/sh\n")
+    os.chmod(slot / "venv" / "bin" / "python", 0o755)
+
+
+def _repoint_interpreter(slot):
+    (slot / "venv" / "bin" / "python").unlink()
+    os.symlink("/bin/sh", slot / "venv" / "bin" / "python")
+
+
+def _edit_file(slot):
+    (slot / "src" / "app.py").write_text("x = 2\n")
+
+
+def _add_file(slot):
+    (slot / "src" / "extra.py").write_text("")
+    os.chmod(slot / "src" / "extra.py", 0o644)
+
+
+def _remove_file(slot):
+    (slot / "src" / "app.py").unlink()
+
+
+def _unreadable_dir(slot):
+    os.chmod(slot / "src", 0o750)
+
+
+@POSIX
+@pytest.mark.parametrize(
+    ("change", "match"),
+    [(_make_writable, "writable"), (_replace_interpreter, "venv/bin/python"),
+     (_repoint_interpreter, "symlink"), (_edit_file, "differs"), (_add_file, "differs"),
+     (_remove_file, "differs"), (_unreadable_dir, "traversable")],
+    ids=["writable-bin", "interpreter-replaced", "interpreter-repointed", "file-edited",
+         "file-added", "file-removed", "dir-not-traversable"],
+)
+def test_switch_refuses_a_slot_changed_after_install(tmp_path, monkeypatch, change, match):
+    """PR #212 finding 1: switch re-checks the slot, not only its two markers."""
+    slots = tmp_path / "slots"
+    slots.mkdir(mode=0o755)
+    slot = _published_slot(slots)
+    inst.check_installed_slot(slot, SHA, BASE, os.getuid())
+    change(slot)
+    sc = _Systemctl()
+    monkeypatch.setattr(inst, "_run", sc)
+    with pytest.raises(inst.Refused, match=match):
+        _switch(tmp_path, slots)
+    assert sc.calls == [] and not (tmp_path / "d.conf").exists()
+
+
+@POSIX
+@pytest.mark.parametrize("over", [{"user": "u\nExecStartPre=/bin/sh"}, {"group": "g g"}])
+def test_switch_refuses_account_names_systemd_would_misread(tmp_path, monkeypatch, over):
+    slots = tmp_path / "slots"
+    slots.mkdir(mode=0o755)
+    _published_slot(slots)
+    sc = _Systemctl()
+    monkeypatch.setattr(inst, "_run", sc)
+    with pytest.raises(inst.Refused, match="plain account name"):
+        _switch(tmp_path, slots, **over)
     assert sc.calls == [] and not (tmp_path / "d.conf").exists()
 
 
@@ -393,11 +517,10 @@ def test_switch_refuses_an_incomplete_slot(tmp_path, monkeypatch, missing):
 def test_switch_refuses_a_staging_directory(tmp_path, monkeypatch):
     slots = tmp_path / "slots"
     slots.mkdir(mode=0o755)
-    _complete_slot(slots, f"{inst.STAGING_PREFIX}{SHA}-0")
+    _published_slot(slots, f"{inst.STAGING_PREFIX}{SHA}-0")
     monkeypatch.setattr(inst, "_run", _Systemctl())
     with pytest.raises(inst.Refused):
-        inst.switch(sha=SHA, slots=slots, dropin=tmp_path / "d.conf", unit="m.service",
-                    user="u", group="g", owner_uid=os.getuid(), chain_from=tmp_path)
+        _switch(tmp_path, slots)
 
 
 def _verify_env(tmp_path, monkeypatch, *, pids=(10,), starts=("1", "1"), health=None):
@@ -447,11 +570,11 @@ def test_verify_fails_when_another_revision_answers(tmp_path, monkeypatch):
 # --- install end to end (POSIX + git; the CI workflow repeats it as root) ------
 
 
-def _repo_with_one_dep(tmp_path):
+def _repo_with_one_dep(tmp_path, *, app_init="", dep_files=None):
     src = tmp_path / "work"
     (src / "src" / "magickit").mkdir(parents=True)
-    (src / "src" / "magickit" / "__init__.py").write_text("")
-    wheel = make_wheel({"dep/__init__.py": b"V = 1\n"}, dist="dep-1")
+    (src / "src" / "magickit" / "__init__.py").write_text(app_init)
+    wheel = make_wheel(dep_files or {"dep/__init__.py": b"V = 1\n"}, dist="dep-1")
     lock = (
         'version = 1\nrequires-python = ">=3.11"\n\n[[package]]\nname = "app"\nversion = "0"\n'
         'source = { editable = "." }\ndependencies = [{ name = "dep" }]\n\n[[package]]\n'
@@ -514,6 +637,68 @@ def test_install_end_to_end_without_running_slot_code(tmp_path, monkeypatch):
 
 
 @E2E
+def test_install_runs_no_code_from_the_slot(tmp_path, monkeypatch):
+    """PR #212 finding 6 (r6 §E4 1): installing runs none of the slot's code.
+
+    The dependency carries a startup-hook ``.pth`` and an import side effect,
+    and the application package an import side effect; each would write a
+    sentinel. None exists after ``install``, and every process the
+    installer started was ``git``. Starting the slot's interpreter afterwards
+    does fire the hook, so the sentinel check can see execution.
+    """
+    pth_ran, dep_ran, app_ran = tmp_path / "pth-ran", tmp_path / "dep-ran", tmp_path / "app-ran"
+    sha, mirror, wheels, slots = _repo_with_one_dep(
+        tmp_path,
+        app_init=f"open({str(app_ran)!r}, 'w').close()\n",
+        dep_files={
+            "dep/__init__.py": f"open({str(dep_ran)!r}, 'w').close()\n".encode(),
+            "dep_hook.pth": f"import os; open({str(pth_ran)!r}, 'w').close()\n".encode(),
+        },
+    )
+    monkeypatch.chdir(tmp_path)
+    started: list[list[str]] = []
+    real_popen = subprocess.Popen
+
+    class RecordingPopen(real_popen):
+        def __init__(self, args, *a, **k):
+            started.append([str(x) for x in ([args] if isinstance(args, (str, bytes)) else args)])
+            super().__init__(args, *a, **k)
+
+    monkeypatch.setattr(subprocess, "Popen", RecordingPopen)
+    out = inst.install(sha=sha, mirror=mirror, slots=slots, wheels=wheels,
+                       base_python=Path(sys.executable), owner_uid=os.getuid(), chain_from=tmp_path)
+    monkeypatch.setattr(subprocess, "Popen", real_popen)
+    assert out["wheel_pth_files"] == ["dep_hook.pth"]
+    assert not pth_ran.exists() and not dep_ran.exists() and not app_ran.exists()
+    assert started and all(cmd[0] == "git" for cmd in started), started
+    slot = slots / sha
+    subprocess.run([str(slot / "venv" / "bin" / "python"), "-c", "pass"], check=True, cwd=tmp_path)
+    assert pth_ran.exists()
+
+
+@E2E
+def test_a_restrictive_umask_still_publishes_a_usable_slot(tmp_path, monkeypatch):
+    """PR #212 finding 3: under root's umask 0077 every directory of the slot is
+    still other-traversable and every file other-readable; the umask is restored."""
+    sha, mirror, wheels, slots = _repo_with_one_dep(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    old = os.umask(0o077)
+    try:
+        inst.install(sha=sha, mirror=mirror, slots=slots, wheels=wheels,
+                     base_python=Path(sys.executable), owner_uid=os.getuid(), chain_from=tmp_path)
+        assert os.umask(0o077) == 0o077
+    finally:
+        os.umask(old)
+    slot = slots / sha
+    for dirpath, dirnames, filenames in os.walk(slot):
+        assert os.stat(dirpath).st_mode & 0o005 == 0o005, dirpath
+        for name in filenames:
+            if not os.path.islink(Path(dirpath, name)):
+                assert os.stat(Path(dirpath, name)).st_mode & 0o004, Path(dirpath, name)
+    inst.check_installed_slot(slot, sha, Path(sys.executable), os.getuid())
+
+
+@E2E
 def test_a_refused_install_publishes_nothing(tmp_path, monkeypatch):
     """PR #207 finding 8: a failure after extraction leaves no ``<sha>`` slot,
     and the same sha installs once the cause is fixed."""
@@ -540,6 +725,47 @@ def test_a_mirror_with_replacement_refs_is_refused(tmp_path):
     subprocess.run(["git", f"--git-dir={mirror}", "update-ref", f"refs/replace/{sha}", sha],
                    check=True, capture_output=True)
     with pytest.raises(inst.Refused, match="refs/replace"):
+        inst.check_mirror(mirror, os.getuid(), tmp_path)
+
+
+def _chmod_ref_storage(mirror):
+    packed = mirror / "packed-refs"
+    os.chmod(packed if packed.exists() else mirror / "refs" / "heads" / "main", 0o666)
+
+
+def _chmod_an_object(mirror):
+    obj = next(p for p in (mirror / "objects").rglob("*") if p.is_file())
+    os.chmod(obj, 0o664)
+
+
+def _put(mirror, rel, text="x\n"):
+    (mirror / rel).parent.mkdir(parents=True, exist_ok=True)
+    (mirror / rel).write_text(text)
+
+
+@E2E
+@pytest.mark.parametrize(
+    ("change", "match"),
+    [
+        (lambda m: os.chmod(m / "refs" / "heads", 0o777), "writable"),
+        (_chmod_ref_storage, "writable"),
+        (_chmod_an_object, "writable"),
+        (lambda m: os.symlink(m / "HEAD", m / "refs" / "heads" / "evil"), "symlink"),
+        (lambda m: _put(m, "objects/info/alternates", "/elsewhere/objects\n"), "alternates"),
+        (lambda m: _put(m, "info/grafts"), "grafts"),
+        (lambda m: _put(m, "shallow"), "shallow"),
+        (lambda m: _put(m, "commondir", "/elsewhere\n"), "commondir"),
+    ],
+    ids=["writable-refs-heads", "writable-ref-storage", "writable-object", "symlinked-ref",
+         "alternates", "grafts", "shallow", "commondir"],
+)
+def test_an_untrusted_mirror_is_refused(tmp_path, change, match):
+    """PR #212 finding 2: the check covers refs and objects themselves, not only
+    their top directories, and refuses indirections to other storage."""
+    _, mirror, _, _ = _repo_with_one_dep(tmp_path)
+    inst.check_mirror(mirror, os.getuid(), tmp_path)
+    change(mirror)
+    with pytest.raises(inst.Refused, match=match):
         inst.check_mirror(mirror, os.getuid(), tmp_path)
 
 

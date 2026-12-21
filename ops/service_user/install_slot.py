@@ -118,6 +118,10 @@ def _wrap(fn, *args):
         raise Refused(str(exc)) from exc
 
 
+# ``lock_package_set`` and ``wheel_is_for`` are not on the install path (which
+# regenerates the whole manifest in ``check_manifest``). They stay as the
+# installer's entry points for the shared fixture's package-set and identity
+# cases, which msg-3414 requires the installer to run.
 def lock_package_set(lock: dict, target: dict) -> dict[str, dict]:
     """The runtime package set for ``target`` -- the generator's rule."""
     return _wrap(gen().runtime_packages, lock, target)
@@ -166,7 +170,10 @@ def _running_identity() -> dict:
     return {
         "implementation": sys.implementation.name,
         "python_full_version": f"{v.major}.{v.minor}.{v.micro}",
-        "abi": f"cp{v.major}{v.minor}",
+        # The ABI flags are part of the ABI: a debug build is cp312d, not cp312
+        # (PR #212 finding 5). Pinned by
+        # tests/unit/test_service_user_installer.py::test_running_abi_carries_the_abi_flags.
+        "abi": f"cp{v.major}{v.minor}{getattr(sys, 'abiflags', '')}",
         "machine": platform.machine(),
         "sys_platform": sys.platform,
         "glibc": (glibc or "").replace("glibc ", ""),
@@ -229,6 +236,26 @@ def check_trusted_file(path: Path, owner_uid: int = ROOT_UID) -> None:
     st = path.lstat()
     if not stat.S_ISREG(st.st_mode) or st.st_uid != owner_uid or st.st_mode & 0o022:
         raise Refused(f"{path} is not a regular file owned by uid {owner_uid} without group/other write")
+
+
+# Characters a slot path may contain. It is written unquoted into the unit's
+# WorkingDirectory= and ExecStart= and into the .pth file, so whitespace,
+# ``%`` (systemd specifiers), ``$`` (variable expansion), quotes, backslashes
+# and line breaks are refused (PR #212 finding 4).
+UNIT_SAFE_PATH = re.compile(r"/[A-Za-z0-9._@+/-]*")
+UNIT_SAFE_NAME = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
+
+
+def check_unit_safe_path(path: Path) -> None:
+    """Pinned by ``tests/unit/test_service_user_installer.py::test_slot_paths_systemd_would_misread_are_refused``."""
+    text = path.as_posix()
+    if not UNIT_SAFE_PATH.fullmatch(text):
+        raise Refused(f"{text!r}: a slot path may contain only A-Z a-z 0-9 . _ @ + - and /")
+
+
+def check_unit_name(value: str, what: str) -> None:
+    if not UNIT_SAFE_NAME.fullmatch(value):
+        raise Refused(f"--{what} {value!r} is not a plain account name")
 
 
 def _absolute(value: str, what: str) -> Path:
@@ -385,13 +412,47 @@ def _git_out(mirror: Path, *args: str) -> bytes:
     return out.stdout
 
 
+# Files that would make git read objects, history or the repository itself
+# from somewhere the walk below does not cover (PR #212 finding 2).
+MIRROR_INDIRECTIONS = (
+    "objects/info/alternates",
+    "objects/info/http-alternates",
+    "info/grafts",
+    "shallow",
+    "commondir",
+    "gitdir",
+)
+
+
 def check_mirror(mirror: Path, owner_uid: int = ROOT_UID, chain_from: Path = Path("/")) -> None:
-    """The mirror is a trust anchor (PR #207 finding 6): it, its parents and its
-    config must be owner-controlled, and it may carry no replacement refs."""
+    """The mirror is a trust anchor (PR #207 finding 6, PR #212 finding 2).
+
+    ``refs/heads/main`` in it decides which commits may be installed, so
+    the whole repository is checked, not only its top directories: the
+    mirror's parents, and every directory and file in it (loose and packed
+    refs, the object database, config, HEAD), must be owned by
+    ``owner_uid``, not group- or other-writable, and not symlinks. A
+    mirror with alternates, grafts, a shallow file, a ``commondir`` or
+    replacement refs is refused. Pinned by
+    ``tests/unit/test_service_user_installer.py::test_an_untrusted_mirror_is_refused``.
+    """
     check_trusted_dir(mirror, owner_uid, chain_from)
-    for sub in ("objects", "refs"):
-        check_trusted_dir(mirror / sub, owner_uid, chain_from)
     check_trusted_file(mirror / "config", owner_uid)
+    for dirpath, dirnames, filenames in os.walk(mirror):
+        for name in [*dirnames, *filenames]:
+            full = Path(dirpath, name)
+            st = full.lstat()
+            if stat.S_ISLNK(st.st_mode):
+                raise Refused(f"symlink in the mirror: {full}")
+            if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
+                raise Refused(f"{full} in the mirror is not a file or directory")
+            if st.st_uid != owner_uid:
+                raise Refused(f"{full} in the mirror is owned by uid {st.st_uid}, not {owner_uid}")
+            if st.st_mode & 0o022:
+                raise Refused(f"{full} in the mirror is group- or other-writable")
+    for rel in MIRROR_INDIRECTIONS:
+        if os.path.lexists(mirror / rel):
+            raise Refused(f"the mirror has {rel}; indirections are refused")
     if _git_out(mirror, "for-each-ref", "refs/replace/").strip():
         raise Refused("the mirror carries refs/replace/; replacement objects are refused")
 
@@ -466,26 +527,42 @@ def make_venv(venv: Path, base_python: Path, full_version: str) -> Path:
     return site
 
 
+VENV_PYTHON = PurePosixPath("venv/bin/python")
+
+
 def check_final_slot(slot: Path, base_python: Path, owner_uid: int) -> dict[str, str]:
-    """Owner, no group/other write, symlinks only into the slot or base python."""
-    slot_real = Path(os.path.realpath(slot))
-    base_real = Path(os.path.realpath(base_python))
+    """Every entry in the slot is owned by ``owner_uid`` and not group- or
+    other-writable; every directory is other-traversable and every file
+    other-readable, so the dedicated user can run it (PR #212 finding 3);
+    the only symlink is ``venv/bin/python``, pointing at the base python.
+    Returns the sha256 of every regular file, keyed by slot-relative path.
+    """
+    base_real = str(Path(os.path.realpath(base_python)))
     digests: dict[str, str] = {}
     for dirpath, dirnames, filenames in os.walk(slot):
         for name in [*dirnames, *filenames, ""]:
             full = Path(dirpath, name) if name else Path(dirpath)
+            rel = full.relative_to(slot).as_posix()
             st = full.lstat()
             if st.st_uid != owner_uid:
                 raise Refused(f"{full} is not owned by uid {owner_uid}")
             if stat.S_ISLNK(st.st_mode):
-                real = Path(os.path.realpath(full))
-                if real != base_real and slot_real not in real.parents:
-                    raise Refused(f"symlink {full} leaves the slot")
+                if rel != VENV_PYTHON.as_posix() or os.readlink(full) != base_real:
+                    raise Refused(f"symlink {full} is not venv/bin/python -> {base_real}")
                 continue
             if st.st_mode & 0o022:
                 raise Refused(f"{full} is group- or other-writable")
-            if name and name in filenames:
-                digests[full.relative_to(slot).as_posix()] = hashlib.sha256(full.read_bytes()).hexdigest()
+            if stat.S_ISDIR(st.st_mode):
+                if st.st_mode & 0o005 != 0o005:
+                    raise Refused(f"{full} is not readable and traversable by other users")
+            elif stat.S_ISREG(st.st_mode):
+                if not st.st_mode & 0o004:
+                    raise Refused(f"{full} is not readable by other users")
+                digests[rel] = hashlib.sha256(full.read_bytes()).hexdigest()
+            else:
+                raise Refused(f"{full} is not a file, directory or the interpreter symlink")
+    if VENV_PYTHON.as_posix() in digests or not os.path.islink(slot / Path(*VENV_PYTHON.parts)):
+        raise Refused(f"{slot} has no venv/bin/python symlink")
     return digests
 
 
@@ -522,8 +599,23 @@ def install(
 
     check_sha_on_main(mirror, sha)
     final = slots / sha
+    check_unit_safe_path(final)
     if final.exists() or final.is_symlink():
         raise Refused(f"{final} already exists; slots are never rewritten")
+    # Directory modes below are exact only under this umask; the caller's
+    # (root's 0077, say) would publish a slot the service user cannot reach
+    # (PR #212 finding 3). Restored on every exit. Pinned by
+    # tests/unit/test_service_user_installer.py::test_a_restrictive_umask_still_publishes_a_usable_slot.
+    old_umask = os.umask(0o022)
+    try:
+        return _build(sha=sha, mirror=mirror, slots=slots, wheels=wheels,
+                      base_python=base_python, owner_uid=owner_uid, final=final)
+    finally:
+        os.umask(old_umask)
+
+
+def _build(*, sha: str, mirror: Path, slots: Path, wheels: Path, base_python: Path,
+           owner_uid: int, final: Path) -> dict:
     staging = slots / f"{STAGING_PREFIX}{sha}-{secrets.token_hex(8)}"
     staging.mkdir(mode=0o700)  # exclusive: fails if the name exists
 
@@ -577,6 +669,24 @@ def check_complete_slot(slot: Path, sha: str, owner_uid: int = ROOT_UID) -> None
         raise Refused(f"slot {RECORD_NAME} does not match --sha")
 
 
+def check_installed_slot(slot: Path, sha: str, base_python: Path, owner_uid: int = ROOT_UID) -> None:
+    """``switch`` re-establishes trust in the slot it is about to start
+    (PR #212 finding 1): the markers, then every entry's owner and mode,
+    the interpreter symlink, and the file inventory recorded at install,
+    byte for byte. A slot changed since it was published is refused.
+    Pinned by
+    ``tests/unit/test_service_user_installer.py::test_switch_refuses_a_slot_changed_after_install``.
+    """
+    check_complete_slot(slot, sha, owner_uid)
+    digests = check_final_slot(slot, base_python, owner_uid)
+    digests.pop(RECORD_NAME, None)
+    recorded = json.loads((slot / RECORD_NAME).read_text(encoding="utf-8")).get("file_sha256")
+    if not isinstance(recorded, dict) or digests != recorded:
+        changed = sorted(set(digests) ^ set(recorded or {})) or sorted(
+            k for k in digests if digests[k] != (recorded or {}).get(k))
+        raise Refused(f"{slot} differs from its {RECORD_NAME}: {changed[:5]}")
+
+
 def dropin_text(slot: Path, user: str, group: str) -> str:
     """The only place the deployed slot is named (r5 Obj-4-10: no active symlink)."""
     py = slot / "venv" / "bin" / "python"
@@ -597,7 +707,7 @@ def _run(cmd: list[str]) -> subprocess.CompletedProcess:
 
 def switch(
     *, sha: str, slots: Path, dropin: Path, unit: str, user: str, group: str,
-    owner_uid: int = ROOT_UID, chain_from: Path = Path("/"),
+    base_python: Path, owner_uid: int = ROOT_UID, chain_from: Path = Path("/"),
 ) -> dict:
     """Point the drop-in at a completed slot, then daemon-reload and restart.
 
@@ -605,10 +715,13 @@ def switch(
     the drop-in's own directory, after that directory's chain is checked,
     and renamed over the drop-in (PR #207 finding 7).
     """
+    check_unit_name(user, "user")
+    check_unit_name(group, "group")
     check_trusted_dir(slots, owner_uid, chain_from)
     check_trusted_dir(dropin.parent, owner_uid, chain_from)
     slot = slots / sha
-    check_complete_slot(slot, sha, owner_uid)
+    check_unit_safe_path(slot)
+    check_installed_slot(slot, sha, base_python, owner_uid)
     tmp = dropin.parent / f".{dropin.name}.{secrets.token_hex(8)}.tmp"
     _create(tmp, dropin_text(slot, user, group).encode("ascii"), 0o644)
     os.replace(tmp, dropin)
@@ -728,6 +841,7 @@ def main(argv: list[str] | None = None) -> int:
                 sha=args.sha, slots=_absolute(args.slots, "slots"),
                 dropin=_absolute(args.dropin, "dropin"), unit=args.unit,
                 user=args.user, group=args.group or args.user,
+                base_python=Path(sys.executable),
             )
         else:
             result = verify(sha=args.sha, dropin=_absolute(args.dropin, "dropin"),

@@ -82,7 +82,13 @@ jobs:
           sudo install -d -o root -g root -m 755 "$INSTALLER_DIR" "$(dirname "$MIRROR")" "$SLOTS" "$WHEELS"
           sudo install -o root -g root -m 644 ops/service_user/install_slot.py ops/service_user/gen_manifest.py "$INSTALLER_DIR/"
           sudo install -o root -g root -m 644 "$RUNNER_TEMP"/wheels/*.whl "$WHEELS/"
-          sudo git -c safe.directory='*' clone -q --bare "$GITHUB_WORKSPACE" "$MIRROR"
+          # --no-local: a local clone may hard-link the runner-owned object files
+          # into the mirror, which then is not root-owned (PR #212 advisory 8)
+          # and fails the installer's mirror check. A --no-local clone copies
+          # only refs/heads/*, so the checked-out commit gets a branch first.
+          git update-ref refs/heads/ci-slot-head "$sha"
+          sudo git -c safe.directory='*' clone -q --no-local --bare "$GITHUB_WORKSPACE" "$MIRROR"
+          test -z "$(sudo find "$MIRROR" ! -user root)"
           sudo git --git-dir="$MIRROR" update-ref refs/heads/main "$sha"
 
       - name: Install a slot as root (-I -S)
