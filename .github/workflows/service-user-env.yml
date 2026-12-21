@@ -131,12 +131,18 @@ jobs:
       - name: Verify independently of the installer
         run: |
           pid=$(systemctl show -p MainPID --value "$UNIT")
+          echo "MainPID=$pid"
           test "$pid" -gt 0
           # The process systemd runs is the slot interpreter, as the dedicated user.
+          # /proc/<pid>/cwd of another user's process is readable only by root,
+          # so it is read under sudo; each value is printed before it is compared.
           cmdline=$(tr '\0' ' ' < "/proc/$pid/cmdline")
+          owner=$(stat -c %U "/proc/$pid")
+          cwd=$(sudo readlink "/proc/$pid/cwd")
+          printf 'cmdline=%s\nowner=%s\ncwd=%s\n' "$cmdline" "$owner" "$cwd"
           test "$cmdline" = "$SLOT/venv/bin/python -I -m magickit.main "
-          test "$(stat -c %U "/proc/$pid")" = "$SVC_USER"
-          test "$(readlink "/proc/$pid/cwd")" = "$SLOT"
+          test "$owner" = "$SVC_USER"
+          test "$cwd" = "$SLOT"
           curl -fsS "$HEALTH_URL" -o "$RUNNER_TEMP/health2.json"
           "$BASE" -I -c "
           import json,sys
