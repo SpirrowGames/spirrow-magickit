@@ -12,7 +12,7 @@ from fastmcp import FastMCP
 
 from magickit.config import get_settings
 from magickit.identity_claim import tools as identity_claim_tools
-from magickit.mcp import principal_allowlist
+from magickit.mcp import confined_principal, principal_allowlist
 
 # Import tool modules (will be registered via decorators)
 from magickit.mcp.tools import (
@@ -164,6 +164,11 @@ rather than calling individual services separately.""",
     # instance is unchanged: its trust boundary is the tailnet.
     if not auth_disabled():
         principal_allowlist.install(mcp, settings)
+        # T-system-alert-self-close-carve-out v0.4: a principal in
+        # ``system_alert_self_close.confined_principals`` may call
+        # chatroom_close_thread and nothing else (see
+        # magickit.mcp.confined_principal).
+        confined_principal.install(mcp, settings)
 
     # Q-1 (r1 §3-6): ``prismind/*`` in an inbound ``_meta`` is refused.
     mcp.add_middleware(PrismindReservedMetaMiddleware())
