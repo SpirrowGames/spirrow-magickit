@@ -1,7 +1,8 @@
 # System-alert self-close: confining the sweeper credential
 
 Thread: spirrow-magickit / T-system-alert-self-close-carve-out
-(design v0.4 msg-3328, v0.5 msg-3330; naysayer go msg-3331).
+(design v0.4 msg-3328, v0.5 msg-3330; naysayer go msg-3331;
+emergency rollback exception: ruling msg-3490, design v0.7 msg-3507, go msg-3508).
 
 > This runbook describes code that ships **inert**. Nothing in it is done yet:
 > issuing the sweeper credential, adding it to the OAuth allowlist, binding it
@@ -53,12 +54,32 @@ including the human override path). That is what the rules below are for.
 
 ## The invariant
 
-While the sweeper principal can authenticate, it is listed in
-`confined_principals`, and the running binary reads that setting.
+### Normal operation
+
+While the sweeper principal can authenticate, both of these hold:
+
+- it is listed in `confined_principals`;
+- the running binary has the confinement (`2364463` or later) and reads that
+  setting.
 
 "Can authenticate" includes the time after its line is removed from the
-OAuth allowlist during which an already issued token is still accepted (see
-"Revoking" below).
+OAuth allowlist during which an already issued token is still accepted at
+the OAuth layer (see "Revoking" below).
+
+### Emergency exception (approved by Takahito, 2026-12-22, msg-3490)
+
+A rollback to a release without the confinement is allowed only as an
+emergency exception, and only under all of these conditions (details in
+"Recovery and rollback" below):
+
+1. Before the rollback, the principal is removed from the OAuth allowlist and
+   its token is confirmed refused.
+2. For the whole time the rollback target runs, the allowlist keeps refusing
+   that token. During the exception the allowlist is the **only** thing that
+   stops the token, so a rollback target that cannot keep refusing it is not
+   covered by the exception.
+3. After the exception has been used, the principal is not added back to the
+   allowlist by this runbook at all (see "After the exception").
 
 ## Order to add (step 3, only after the `security` decision)
 
@@ -80,14 +101,19 @@ The only way to disable the carve-out is `enabled: false` **with
 
 ## Recovery and rollback
 
-While the sweeper principal can authenticate, do **not**:
+In normal operation, while the sweeper principal can authenticate, do **not**:
 
 - restore a config in which `confined_principals` is missing or does not list
   it (an incident restore keeps the `system_alert_self_close` block with
   `confined_principals` in it);
-- roll the binary back to a release without the confinement.
+- roll the binary back to a release without the confinement (older than
+  `2364463`).
 
-If a rollback of that kind is unavoidable, in this order:
+### Emergency rollback to a release without the confinement
+
+This is the emergency exception above. Allowed targets: releases that
+contain `1c77a3c` (the OAuth allowlist release) and do not contain
+`2364463`. Follow this order:
 
 1. Remove the principal from the OAuth allowlist (`principal-offboarding.md`,
    Procedure A).
@@ -101,8 +127,8 @@ If a rollback of that kind is unavoidable, in this order:
 4. Before the rollback target serves traffic, check **its** effective
    allowlist, not the one checked in step 2:
    - before starting it: the target commit contains the allowlist release
-     (`git merge-base --is-ancestor 1c77a3c <target>` exits 0; otherwise this
-     rollback is forbidden, see below); the target's unit environment
+     (`git merge-base --is-ancestor 1c77a3c <target>` exits 0; otherwise the
+     exception does not apply, see below); the target's unit environment
      (`Environment=` / `EnvironmentFile=` as installed for the restart) sets
      `MAGICKIT_OAUTH_PRINCIPALS_FILE=/etc/magickit/oauth-principals` and
      nothing else for that variable; and `--assert-absent` for the sweeper
@@ -111,20 +137,34 @@ If a rollback of that kind is unavoidable, in this order:
      invocation (2a, 2b and `--assert-absent`). If any check fails, stop the
      service at once.
 
-Step 2 alone is not enough: it describes the deployment that is about to be
-replaced. Removing the line does not revoke the token at the OAuth layer
-(see "Revoking" below), so a rollback that brings back an allowlist listing
-the sweeper — a restored file, or a config pointing at another file — would
-accept that token again with no confinement. Steps 3 and 4 close that.
-While the rollback target runs, do not add the sweeper principal back to the
-allowlist: it would be an ordinary credential there.
+Step 2 alone is not enough: it is run on the deployment that is about to be
+replaced, so it passes whatever the rollback target is. Removing the line
+does not revoke the token at the OAuth layer (see "Revoking" below), so a
+rollback that brings back an allowlist listing the sweeper — a restored
+file, or a config pointing at another file — would accept that token again
+with no confinement. Steps 3 and 4 make sure the allowlist keeps refusing
+the token for the whole time the rollback target runs (condition 2 of the
+exception).
 
-This order works only for a rollback to a release that **has** the OAuth
-allowlist (T-oauth-principal-allowlist, #196, in production from `1c77a3c`).
-A release older than that has no allowlist, so step 1 does nothing there and
-any token still valid at the OAuth layer is accepted. Rolling back below the
-allowlist release while the sweeper credential exists is **forbidden** by this
-runbook: no way to invalidate already issued tokens has been verified for it.
+**Releases older than `1c77a3c` are outside the exception.** Such a release
+has no OAuth allowlist (T-oauth-principal-allowlist, #196, in production
+from `1c77a3c`), so after the rollback nothing keeps refusing a token still
+valid at the OAuth layer, and condition 2 cannot hold. Step 2 would still
+pass there, because it runs on the process being replaced; that is why the
+target check in step 4 is required. No way to invalidate already issued
+tokens has been verified, so there is no route to such a release while the
+sweeper credential exists.
+
+### After the exception
+
+Once the exception has been used, **do not add the principal back to the
+OAuth allowlist** (do not run Procedure A for it) — not after returning to
+a release with the confinement either. This runbook has no re-registration
+procedure: re-registering that principal, or issuing a new principal to
+replace it (which would be a second confined principal), needs a new
+`security` decision by a human. Reason: the approval (msg-3490) is read in
+two ways about when the ban ends, and no way to confirm that already
+issued tokens have expired has been verified (design v0.7, msg-3507).
 
 ## Revoking (what step 1 of the design found)
 
