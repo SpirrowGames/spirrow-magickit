@@ -976,7 +976,7 @@ def test_scope_line_stays_at_the_bottom(client, monkeypatch):
 # --- ownership notices (T-pr-page-ownership-command-not-wired, stage A) ------
 
 
-def _dr(n: int, ownership: str) -> develop_prs.DevelopRead:
+def _dr(n: int, ownership: develop_prs.OwnershipState) -> develop_prs.DevelopRead:
     return develop_prs.DevelopRead(
         _key("r", n), "develop",
         dpc.Classification(dpc.KIND_HOLD, (dpc.R_READ_FAILED,)), ownership,
