@@ -154,14 +154,15 @@ contain `1c77a3c` (the OAuth allowlist release) and do not contain
      - a restore that cannot be staged and checked that way (a filesystem
        or volume snapshot, a restore that writes the live file directly),
        and every restore of a config or unit environment, is done with the
-       service stopped. Before starting it again, complete step 4 (before
-       starting and after starting);
+       service stopped. Repeat step 4: complete its pre-start checks before
+       starting the service, and its post-start checks before it serves
+       traffic;
      - after every change and restore, also run `--assert-absent` for the
        sweeper principal (Procedure B step 3) on the live file, as an
        extra check. If it does not exit 0, stop the service at once;
    - before every later restart, redeploy or replacement serves traffic,
-     repeat the checks of step 4 (before starting and after starting) for
-     that invocation. If any check fails, stop the service at once.
+     repeat step 4 for that invocation: its pre-start checks before
+     starting it, and its post-start checks before it serves traffic. If any check fails, stop the service at once.
 
 Step 2 alone is not enough: it is run on the deployment that is about to be
 replaced, so it passes whatever the rollback target is. Removing the line
