@@ -36,6 +36,11 @@
 #   - an unmatched closer followed by more URL characters stays in the URL (Obj-3-2);
 #   - whole URLs are replaced before any rule that inserts ``<REDACTED>`` (Obj-3-3);
 #   - the kept auth scheme names are a short list (Obj-3-4).
+# LOCAL CHANGES from the PR #201 gate round 4 (same carry-back duty):
+#   - protected spans are re-measured on the not-yet-consumed text after each embedded JSON
+#     value, so a span from a walked object cannot shield a later one (Obj-4-1);
+#   - the Authorization rule runs before URLs, so a URL cannot swallow the header name (Obj-4-2);
+#   - a run of unmatched URL closers is scanned once, not once per closer (Obj-4-3).
 # When a redaction rule is fixed, check that the fix was applied in BOTH spirrow-mindwire and
 # magickit (msg-3082 Obj-6-3).
 """Read-time redaction for the role read-only Magickit tools (ADR-2026-12-06-26).
@@ -186,11 +191,14 @@ _URL_PAIRS = {")": "(", "]": "[", "}": "{"}
 _URL_TRAIL = frozenset(")]}.,;:!?")
 
 
-def _url_trails_off(text: str, i: int) -> bool:
-    """True if only closers / sentence punctuation stand between ``i`` and the candidate's end."""
+def _url_trail_end(text: str, i: int) -> tuple[int, bool]:
+    """Skip the closers / sentence punctuation from ``i``: ``(index after them, trails off)``.
+
+    It trails off when the candidate ends right after the run.
+    """
     while i < len(text) and text[i] in _URL_TRAIL:
         i += 1
-    return i == len(text) or text[i] in _URL_STOP or text[i].isspace()
+    return i, (i == len(text) or text[i] in _URL_STOP or text[i].isspace())
 
 
 def _url_spans(text: str) -> list[tuple[int, int]]:
@@ -203,6 +211,11 @@ def _url_spans(text: str) -> list[tuple[int, int]]:
             return spans
         i = match.end()
         stack: list[str] = []
+        # End of a punctuation run already found to continue into more URL: an unmatched closer
+        # before it continues too, so the run is scanned once, not once per closer (PR #201 gate
+        # round 4, Obj-4-3;
+        # tests/unit/test_readonly_redact.py::test_long_closer_run_inside_a_url_scans_linearly).
+        continues_until = -1
         while i < len(text):
             c = text[i]
             if c in _URL_STOP or c.isspace():
@@ -212,8 +225,11 @@ def _url_spans(text: str) -> list[tuple[int, int]]:
             elif c in _URL_PAIRS:
                 if stack and stack[-1] == _URL_PAIRS[c]:
                     stack.pop()
-                elif _url_trails_off(text, i):
-                    break  # a trailing unmatched closer belongs to the text around the URL
+                elif i >= continues_until:
+                    run_end, trails_off = _url_trail_end(text, i)
+                    if trails_off:
+                        break  # a trailing unmatched closer belongs to the text around the URL
+                    continues_until = run_end
             i += 1
         if i > match.end():
             spans.append((match.start(), i))
@@ -427,16 +443,21 @@ class Redactor:
     def text(self, value: str) -> str:
         """Apply every pattern rule to one string."""
         out = _PEM.sub(REDACTED, value)
+        # The Authorization rule goes before URLs: a URL can swallow the header name
+        # (``https://svc/Authorization: Digest nonce="..."``), and the value after it would then
+        # have no trigger left. Run first, it takes the header through the line end; a URL in
+        # front of the header is cut at the inserted ``<``, and its part before that still goes to
+        # the URL rule, so the two are redacted as their union. A URL cannot cross a line, so no
+        # URL tail survives past the header's replacement (PR #201 gate round 4, Obj-4-2;
+        # tests/unit/test_readonly_redact.py::test_url_swallowing_the_authorization_name_is_redacted).
+        out = _AUTH_HEADER.sub(lambda m: f"{m.group(1)}{REDACTED}", out)
         # Whole URLs go before any rule that inserts ``<REDACTED>``: the inserted ``<`` is a URL
         # terminator, so a token shape inside a URL would otherwise cut it and leave its tail out
         # of the URL rule. It also keeps the URL spans here equal to the spans the embedded-JSON
         # scanner protected on the same text (PR #201 gate round 3, Obj-3-3;
         # tests/unit/test_readonly_redact.py::test_token_inside_a_url_does_not_cut_it).
-        # The Authorization rule after it still takes the whole rest of its line, a URL
-        # placeholder included.
         out = self._urls(out)
         out = _TOKEN_SHAPES.sub(REDACTED, out)
-        out = _AUTH_HEADER.sub(lambda m: f"{m.group(1)}{REDACTED}", out)
         out = _BEARER.sub(lambda m: f"{m.group(1)} {REDACTED}", out)
         out = _TOKEN_WORD.sub(lambda m: f"{m.group(1)} {REDACTED}", out)
         out = _SECRET_ASSIGNMENT.sub(lambda m: f"{m.group(1)}{m.group(2)}{REDACTED}", out)
@@ -563,14 +584,20 @@ class Redactor:
         # whole span (PR #201 gate round 1, Obj-1-8; round 2, Obj-2-3;
         # tests/unit/test_readonly_redact.py::test_json_inside_a_url_does_not_split_it,
         # tests/unit/test_readonly_redact.py::test_json_inside_a_quoted_path_does_not_split_it).
-        protected = _url_spans(value) + [m.span() for m in _QUOTED_HOST_PATH.finditer(value)]
+        #
+        # Every protected span is measured on the text not yet consumed (``value[plain_from:]``),
+        # the same text the plain-text rules will see. A span measured on the whole string can
+        # start inside a JSON object already walked and stretch over a later one, which would
+        # then be skipped as "inside the span" with no trigger left in the plain text to remove
+        # it (PR #201 gate round 4, Obj-4-1;
+        # tests/unit/test_readonly_redact.py::test_authorization_in_one_object_does_not_hide_the_next).
+        protected, auth_values = _protected_spans(value, 0)
         # An Authorization value runs to the end of its line. JSON that starts inside it is part
         # of it (``username="a[1]"``): wholly inside, the header rule replaces it with the rest
         # of the line; running past the line end, it fails closed. JSON that starts before the
         # header holds the header inside one of its strings, where the walk's text rules apply
         # (PR #201 gate round 3, Obj-3-1;
         # tests/unit/test_readonly_redact.py::test_json_inside_an_authorization_value_does_not_split_it).
-        auth_values = [m.span(2) for m in _AUTH_HEADER.finditer(value)]
         pieces: list[str] = []
         plain_from = 0
         pos = 0
@@ -618,8 +645,23 @@ class Redactor:
             # function of inspected values only. Cost: embedded JSON loses its original layout.
             pieces.append(json.dumps(redacted, ensure_ascii=False, allow_nan=False))
             plain_from = pos = end
+            protected, auth_values = _protected_spans(value, plain_from)
         pieces.append(self.text(value[plain_from:]))
         return "".join(pieces)
+
+
+def _protected_spans(
+    value: str, offset: int
+) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+    """URL / quoted-path spans and Authorization value spans of ``value[offset:]``, in ``value``.
+
+    Measured on the slice, as the plain-text rules see it after ``offset``.
+    """
+    rest = value[offset:]
+    protected = [(a + offset, b + offset) for a, b in _url_spans(rest)]
+    protected += [(m.start() + offset, m.end() + offset) for m in _QUOTED_HOST_PATH.finditer(rest)]
+    auth_values = [(m.start(2) + offset, m.end(2) + offset) for m in _AUTH_HEADER.finditer(rest)]
+    return protected, auth_values
 
 
 def redact_result(value: Any, *, redactor_factory: Callable[[], Redactor] = Redactor) -> Any:

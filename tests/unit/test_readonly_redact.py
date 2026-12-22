@@ -6,7 +6,7 @@
 #     value: non-finite embedded numbers now fail closed (PR #201 gate round 1, Obj-1-10), and
 #     test_non_finite_embedded_number_fails_closed covers them instead;
 #   - every test after the "local changes" markers below is local, not upstream (PR #197 gate
-#     round 1 and PR #201 gate rounds 1 and 2).
+#     round 1 and PR #201 gate rounds 1 to 4).
 """Read-time redaction of the role read-only Magickit tools (ADR-2026-12-06-26).
 
 Every value here is fake: documentation address ranges (192.0.2.0/24, 2001:db8::/32), the
@@ -787,3 +787,61 @@ def test_token_inside_a_url_does_not_cut_it(raw: str) -> None:
     assert _text(raw) == "<ENDPOINT_1>"
     out = redact_result({"text": f"cfg {raw}?ids=[1,2]&t=x end"})["text"]
     assert out == "cfg <ENDPOINT_1> end"
+
+
+# --- PR #201 gate round 4 (local) ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        'cfg {"headers":"Authorization: Bearer abc"} {"host":"privatebox"}',
+        'cfg {"headers":"Authorization: Bearer abc"} then {"host":"privatebox"} end',
+        'cfg ["Authorization: Digest nonce=1"] [{"host":"privatebox"}]',
+    ],
+)
+def test_authorization_in_one_object_does_not_hide_the_next(raw: str) -> None:
+    """Obj-4-1: an Authorization span from a walked object does not shield a later object."""
+    out = redact_result({"text": raw})["text"]
+    assert "privatebox" not in out
+    assert "abc" not in out
+    assert "nonce=1" not in out
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        'https://svc.example.invalid/Authorization: Digest username="alice", nonce="abc123", '
+        'response="abcdef"',
+        "see https://svc.example.invalid/x?Authorization=Bearer abc123 /tenant/opaqueCredential",
+        'cfg {"a":1} https://svc.example.invalid/Authorization: Digest nonce="abc123"',
+    ],
+)
+def test_url_swallowing_the_authorization_name_is_redacted(raw: str) -> None:
+    """Obj-4-2: a URL that takes in the header name does not leave the header value behind."""
+    out = redact_result({"text": raw})["text"]
+    for leak in ("alice", "abc123", "abcdef", "svc.example", "opaqueCredential"):
+        assert leak not in out
+    assert REDACTED in out
+
+
+def test_url_before_an_authorization_header_is_still_an_endpoint() -> None:
+    out = _text("GET https://svc.example.invalid/tenant Authorization: Bearer abc")
+    assert out == f"GET <ENDPOINT_1> Authorization: Bearer {REDACTED}"
+
+
+def test_long_closer_run_inside_a_url_scans_linearly() -> None:
+    """Obj-4-3: a long run of unmatched closers inside a URL is scanned once, not per closer."""
+    import time
+
+    from magickit.redact.readonly_redact import _url_spans
+
+    n = 200_000
+    text = "https://svc.example.invalid/a" + ")" * n + "/x end"
+    started = time.perf_counter()
+    spans = _url_spans(text)
+    elapsed = time.perf_counter() - started
+    assert spans == [(0, len(text) - len(" end"))]
+    # Quadratic scanning of 200k closers takes minutes; a linear scan takes well under a second.
+    assert elapsed < 5.0
+    assert _text(text) == "<ENDPOINT_1> end"
