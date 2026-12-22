@@ -118,6 +118,20 @@ def _bindings(body_owner: ast.AST, params: dict[str, str] | None = None) -> dict
     return out
 
 
+def _target_names(target: ast.AST) -> list[str]:
+    """Names an assignment target binds: through Name, Tuple, List and Starred
+    only. An Attribute or Subscript binds no name, and the expressions inside
+    it (visited separately) are never bindings (#218 r4 objection 1).
+    """
+    if isinstance(target, ast.Name):
+        return [target.id]
+    if isinstance(target, ast.Starred):
+        return _target_names(target.value)
+    if isinstance(target, (ast.Tuple, ast.List)):
+        return [n for elt in target.elts for n in _target_names(elt)]
+    return []
+
+
 def _walrus_targets(node: ast.AST) -> list[str]:
     """Names a walrus inside a comprehension binds in the enclosing scope.
 
@@ -232,11 +246,12 @@ def call_sites_in(source: str, rel: str) -> Counter:
             self.visit(gens[0].iter)
             binds: dict[str, set] = {}
             for g in gens:
-                # Only Store names are bound: ``subprocess.result`` or
-                # ``values[...]`` as a target binds nothing (#218 r3 objection 2).
-                for sub in ast.walk(g.target):
-                    if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
-                        binds.setdefault(sub.id, set()).add(None)
+                # Only the target's own names are bound: ``subprocess.result``
+                # or ``values[...]`` binds nothing (#218 r3 objection 2), and a
+                # comprehension nested inside a subscript binds only in its own
+                # scope (r4 objection 1).
+                for name in _target_names(g.target):
+                    binds.setdefault(name, set()).add(None)
             push("<comp>", binds, "comp")
             for i, g in enumerate(gens):
                 if i:
@@ -374,6 +389,15 @@ def test_a_call_inside_a_comprehension_counts_for_the_enclosing_function():
      "    return [x for values[subprocess.run(['true']).returncode] in [1] for x in [1]]\n"),
     ("import subprocess\ndef f():\n"
      "    return [subprocess.run(['true']) for subprocess.result in [1]]\n"),
+    # r4 objection 1: a comprehension nested in a subscript target binds only
+    # in its own scope.
+    ("import subprocess\ndef f():\n    values = {}\n"
+     "    return [subprocess.run(['true'])\n"
+     "            for values[tuple(subprocess for subprocess in [0])] in [1]]\n"),
+    # a tuple/starred target still binds its names.
+    ("import subprocess\ndef f():\n"
+     "    [subprocess for (a, *subprocess) in [(1, 2)]]\n"
+     "    subprocess.run(['true'])\n"),
     # objection 3: a walrus inside a lambda binds in the lambda only.
     ("import subprocess\ndef f():\n"
      "    values = [(lambda: (subprocess := 1))() for _ in range(1)]\n"
