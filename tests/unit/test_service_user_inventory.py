@@ -213,7 +213,7 @@ def test_incomplete_status_is_unknown(tmp_path, status):
 # These run as root on the `inventory-as-root` job of
 # .github/workflows/service-user-inventory.yml, which sets
 # INVENTORY_REQUIRE_ROOT=1: there, not being root fails instead of skipping,
-# and the job also fails unless all four tests report "passed".
+# and the job fails unless every selected test passed and none was skipped.
 
 
 def _require_root():
@@ -273,4 +273,11 @@ def test_root_judgement_does_not_block_on_a_fifo(nobody_process, shared_dir):
     fifo = shared_dir / "fifo"
     os.mkfifo(fifo, 0o644)
     assert _inventory_module().judge(Path("/proc"), nobody_process, str(fifo)) == {
+        "verdict": "unknown", "reason": "special-file"}
+
+
+def test_root_judgement_calls_a_device_unknown(nobody_process):
+    # #218 r1 objection 10: a device's type comes from an O_PATH handle and
+    # the device is reported unknown rather than probed.
+    assert _inventory_module().judge(Path("/proc"), nobody_process, "/dev/null") == {
         "verdict": "unknown", "reason": "special-file"}

@@ -10,6 +10,7 @@ by ``test_the_guard_catches_every_spelling``.
 from __future__ import annotations
 
 import ast
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -25,6 +26,7 @@ _OS_SPAWNERS = {
 SPAWNERS: dict[str, set[str] | None] = {
     "subprocess": None,  # every public callable: run, Popen, call, getoutput, ...
     "asyncio": {"create_subprocess_exec", "create_subprocess_shell"},
+    "asyncio.subprocess": {"create_subprocess_exec", "create_subprocess_shell"},
     "os": _OS_SPAWNERS,
     "pty": {"spawn", "fork"},
     "multiprocessing": None,
@@ -37,67 +39,177 @@ NOT_SPAWNING = {"PIPE", "DEVNULL", "STDOUT", "CalledProcessError", "TimeoutExpir
                 "SubprocessError", "CompletedProcess"}
 
 
-def _spawns(module: str, name: str) -> bool:
-    if module not in SPAWNERS:
-        return False
-    names = SPAWNERS[module]
-    if names is None:
-        return not name.startswith("_") and name not in NOT_SPAWNING
-    return name in names
+def _spawns_qualname(qual: str) -> bool:
+    """Whether a fully qualified name (``concurrent.futures.ProcessPoolExecutor``) starts a child."""
+    parts = qual.split(".")
+    for cut in range(len(parts) - 1, 0, -1):
+        module, rest = ".".join(parts[:cut]), parts[cut:]
+        if module not in SPAWNERS:
+            continue
+        names = SPAWNERS[module]
+        if names is None:
+            return not any(r.startswith("_") for r in rest) and rest[-1] not in NOT_SPAWNING
+        return len(rest) == 1 and rest[0] in names
+    return False
 
 
-def call_sites_in(source: str, rel: str) -> set[tuple[str, str]]:
-    tree = ast.parse(source)
-    found: set[tuple[str, str]] = set()
-    modules: dict[str, str] = {}  # local name -> spawner module
-    functions: set[str] = set()  # local names bound to a spawner function
-    for node in ast.walk(tree):
+def _chain(node: ast.AST) -> list[str] | None:
+    """``a.b.c`` as ``["a", "b", "c"]``; None when the base is not a plain name."""
+    parts = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if not isinstance(node, ast.Name):
+        return None
+    return [node.id, *reversed(parts)]
+
+
+def _bindings(body_owner: ast.AST) -> dict[str, str | None]:
+    """Names bound directly in one scope: an import maps to its qualified
+    target, any other binding (parameter, assignment, def, ...) to None."""
+    out: dict[str, str | None] = {}
+    if isinstance(body_owner, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+        a = body_owner.args
+        for arg in (*a.posonlyargs, *a.args, *a.kwonlyargs, a.vararg, a.kwarg):
+            if arg is not None:
+                out[arg.arg] = None
+    todo = list(ast.iter_child_nodes(body_owner))
+    while todo:
+        node = todo.pop()
         if isinstance(node, ast.Import):
             for a in node.names:
-                if a.name in SPAWNERS:
-                    modules[a.asname or a.name.split(".")[0]] = a.name
-        elif isinstance(node, ast.ImportFrom) and node.module:
+                if a.asname:
+                    out[a.asname] = a.name
+                else:  # ``import concurrent.futures`` binds ``concurrent``
+                    out[a.name.split(".")[0]] = a.name.split(".")[0]
+        elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
             for a in node.names:
-                if node.module in SPAWNERS and _spawns(node.module, a.name):
-                    functions.add(a.asname or a.name)
-                elif f"{node.module}.{a.name}" in SPAWNERS:
-                    modules[a.asname or a.name] = f"{node.module}.{a.name}"
-    stack: list[str] = []
+                out[a.asname or a.name] = f"{node.module}.{a.name}"
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            out[node.name] = None
+            continue  # a nested scope's own bindings are not this scope's
+        elif isinstance(node, ast.Lambda):
+            continue
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            out[node.id] = None
+        elif isinstance(node, ast.alias):
+            continue
+        todo.extend(ast.iter_child_nodes(node))
+    return out
+
+
+def call_sites_in(source: str, rel: str) -> Counter:
+    """Spawning calls per ``(rel, qualified enclosing scope)``, counted.
+
+    Names resolve through the scope chain, innermost first, so a local
+    binding shadows an import (#218 r1 objection 13), and attribute chains
+    resolve through the import that binds their base (objection 11). A
+    spawner that is referenced but not called is counted under the key
+    ``(rel, "<reference> scope")``: the allow-list never lists such a key,
+    so an escape fails the guard instead of passing as a call site.
+    """
+    tree = ast.parse(source)
+    found: Counter = Counter()
+    scopes: list[tuple[str, dict[str, str | None], bool]] = [("", _bindings(tree), False)]
+
+    def resolve(node: ast.AST) -> str | None:
+        chain = _chain(node)
+        if chain is None:
+            return None
+        # Class bodies are not visible from functions nested in them.
+        for i in range(len(scopes) - 1, -1, -1):
+            name, binds, is_class = scopes[i]
+            if is_class and i != len(scopes) - 1:
+                continue
+            if chain[0] in binds:
+                target = binds[chain[0]]
+                if target is None:
+                    return None
+                return ".".join([target, *chain[1:]])
+        return None
+
+    def scope_name() -> str:
+        names = [n for n, _, _ in scopes[1:]]
+        return ".".join(names) if names else "<module>"
 
     class Visitor(ast.NodeVisitor):
-        def _scope(self, node):
-            stack.append(node.name)
+        def _scope(self, node, is_class=False):
+            for d in node.decorator_list:
+                self.visit(d)
+            scopes.append((node.name, _bindings(node), is_class))
+            for child in node.body:
+                self.visit(child)
+            scopes.pop()
+
+        def visit_FunctionDef(self, node):
+            # A spawner given as a parameter default is that function's call
+            # site (``spawn=asyncio.create_subprocess_exec`` in
+            # web/develop_prs.py::run_ownership): the call itself goes
+            # through the parameter, which resolves to nothing.
+            for default in (*node.args.defaults, *node.args.kw_defaults):
+                if default is None:
+                    continue
+                qual = resolve(default)
+                if qual is not None and _spawns_qualname(qual):
+                    outer = scope_name()
+                    key = node.name if outer == "<module>" else f"{outer}.{node.name}"
+                    found[(rel, key)] += 1
+                else:
+                    self.visit(default)
+            self._scope(node)
+
+        visit_AsyncFunctionDef = visit_FunctionDef
+
+        def visit_ClassDef(self, node):
+            for b in (*node.bases, *node.keywords):
+                self.visit(b)
+            self._scope(node, is_class=True)
+
+        def visit_Call(self, node):
+            qual = resolve(node.func)
+            if qual is not None and _spawns_qualname(qual):
+                found[(rel, scope_name())] += 1
+                callee = node.func
+                # Visit the receiver's parts (not the callee itself) and the arguments.
+                while isinstance(callee, ast.Attribute):
+                    callee = callee.value
+                for arg in (*node.args, *node.keywords):
+                    self.visit(arg)
+                return
             self.generic_visit(node)
-            stack.pop()
 
-        visit_FunctionDef = visit_AsyncFunctionDef = _scope
-
-        def _hit(self):
-            found.add((rel, stack[-1] if stack else "<module>"))
+        def _maybe_reference(self, node):
+            qual = resolve(node)
+            if qual is not None and _spawns_qualname(qual):
+                found[(rel, f"<reference> {scope_name()}")] += 1
+                return True
+            return False
 
         def visit_Attribute(self, node):
-            if isinstance(node.value, ast.Name) and node.value.id in modules \
-                    and _spawns(modules[node.value.id], node.attr):
-                self._hit()
-            self.generic_visit(node)
+            if not self._maybe_reference(node):
+                self.generic_visit(node)
 
         def visit_Name(self, node):
-            if node.id in functions:
-                self._hit()
+            if isinstance(node.ctx, ast.Load):
+                self._maybe_reference(node)
 
     Visitor().visit(tree)
     return found
 
 
-def _call_sites() -> set[tuple[str, str]]:
-    found: set[tuple[str, str]] = set()
+def _call_sites() -> Counter:
+    found: Counter = Counter()
     for path in PKG.rglob("*.py"):
-        found |= call_sites_in(path.read_text(encoding="utf-8"), path.relative_to(PKG).as_posix())
+        found += call_sites_in(path.read_text(encoding="utf-8"), path.relative_to(PKG).as_posix())
     return found
 
 
 def test_every_call_site_is_listed():
-    sites = _call_sites()
+    counts = _call_sites()
+    # One spawning call per listed scope (#218 r1 objection 12): a second
+    # call in a listed function is a new, undescribed child.
+    assert {k: n for k, n in counts.items() if n != 1} == {}, "more than one call per scope"
+    sites = set(counts)
     assert sites - set(SUBPROCESS_CALL_SITES) == set(), "unlisted child-process call sites"
     assert set(SUBPROCESS_CALL_SITES) - sites == set(), "listed call sites that no longer exist"
 
@@ -116,13 +228,47 @@ def test_every_call_site_is_listed():
     "import multiprocessing\ndef f():\n    multiprocessing.Process(target=print).start()\n",
     "from concurrent.futures import ProcessPoolExecutor\ndef f():\n    ProcessPoolExecutor()\n",
     "from concurrent import futures\ndef f():\n    futures.ProcessPoolExecutor()\n",
+    # #218 r1 objection 11: qualified chains through a dotted import.
+    "import concurrent.futures\ndef f():\n    concurrent.futures.ProcessPoolExecutor()\n",
+    "import asyncio\nasync def f():\n    await asyncio.subprocess.create_subprocess_exec('x')\n",
+    "import asyncio.subprocess\nasync def f():\n    await asyncio.subprocess.create_subprocess_shell('x')\n",
+    "def f():\n    import subprocess\n    subprocess.run(['x'])\n",
 ])
 def test_the_guard_catches_every_spelling(source):
-    assert call_sites_in(source, "x.py") == {("x.py", "f")}
+    assert call_sites_in(source, "x.py") == {("x.py", "f"): 1}
+
+
+def test_a_second_call_in_a_listed_scope_is_counted():
+    # #218 r1 objection 12: two calls in one function are two, and methods
+    # of the same name in different classes are different scopes.
+    source = ("import subprocess\nclass A:\n    def r(self):\n        subprocess.run(['a'])\n"
+              "        subprocess.run(['b'])\nclass B:\n    def r(self):\n"
+              "        subprocess.run(['c'])\n")
+    assert call_sites_in(source, "x.py") == {("x.py", "A.r"): 2, ("x.py", "B.r"): 1}
+
+
+def test_a_reference_is_an_escape_not_a_call_site():
+    # #218 r1 objection 13: a spawner returned, not called, is its own key,
+    # which the allow-list never lists.
+    source = "from subprocess import run\ndef f():\n    return run\n"
+    assert call_sites_in(source, "x.py") == {("x.py", "<reference> f"): 1}
+
+
+def test_a_spawner_default_is_the_functions_call_site():
+    source = ("import asyncio\nasync def f(spawn=asyncio.create_subprocess_exec):\n"
+              "    await spawn('x')\n")
+    assert call_sites_in(source, "x.py") == {("x.py", "f"): 1}
+
+
+def test_a_local_binding_shadows_the_import():
+    # #218 r1 objection 13: an unrelated local ``run`` is not subprocess.run.
+    source = ("from subprocess import run\ndef f(run):\n    run()\n"
+              "def g():\n    run = print\n    run('x')\n")
+    assert call_sites_in(source, "x.py") == {}
 
 
 def test_the_guard_ignores_non_spawning_calls():
     source = ("import os\nimport subprocess\ndef f():\n    os.path.join('a')\n"
               "    subprocess._private\n    try:\n        pass\n"
               "    except subprocess.CalledProcessError:\n        subprocess.PIPE\n")
-    assert call_sites_in(source, "x.py") == set()
+    assert call_sites_in(source, "x.py") == {}

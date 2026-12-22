@@ -42,6 +42,8 @@ import json
 import os
 import pwd
 import re
+import select
+import signal
 import stat
 import sys
 from pathlib import Path
@@ -329,6 +331,49 @@ def _plain(proc: Path, pid: int, me: dict) -> tuple[dict | None, str]:
     return st, ""
 
 
+PROBE_TIMEOUT_S = 10.0
+
+
+def _probe(path: str) -> int:
+    """0 allowed, 1 denied, 4 not a regular file or directory.
+
+    The type is read from an ``O_PATH`` handle, which opens nothing, so a
+    device, FIFO or socket is never opened at all (#218 r1 objection 10).
+    The real open goes through ``/proc/self/fd`` of that handle, so it is
+    the verified object that gets opened, and its device and inode are
+    checked again. The unknown verdict for a FIFO and a device is pinned by
+    ``tests/unit/test_service_user_inventory.py::test_root_judgement_does_not_block_on_a_fifo``
+    and ``::test_root_judgement_calls_a_device_unknown``.
+    """
+    try:
+        handle = os.open(path, os.O_PATH | os.O_NOFOLLOW)
+    except PermissionError:
+        return 1
+    try:
+        seen = os.fstat(handle)
+        if stat.S_ISREG(seen.st_mode):
+            flags = os.O_RDONLY | os.O_NONBLOCK
+        elif stat.S_ISDIR(seen.st_mode):
+            flags = os.O_RDONLY | os.O_DIRECTORY
+        else:  # FIFO, socket, device, symlink: never opened
+            return 4
+        try:
+            fd = os.open(f"/proc/self/fd/{handle}", flags)
+        except PermissionError:
+            return 1
+        try:
+            now = os.fstat(fd)
+            if (now.st_dev, now.st_ino) != (seen.st_dev, seen.st_ino):
+                return 2
+            if stat.S_ISREG(seen.st_mode):
+                os.read(fd, 1)
+            return 0
+        finally:
+            os.close(fd)
+    finally:
+        os.close(handle)
+
+
 def judge(proc: Path, pid: int, path: str, starttime: str | None = None) -> dict:
     # A real credential transition is never judged against a substitute
     # process tree (#218 r1 objection 9); a relative path would resolve in
@@ -369,31 +414,22 @@ def judge(proc: Path, pid: int, path: str, starttime: str | None = None) -> dict
                     sorted(mine.get("Groups", [])) != sorted(st.get("Groups", [])):
                 code = 3
             else:
-                try:
-                    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-                    try:
-                        kind = os.fstat(fd).st_mode
-                        if stat.S_ISREG(kind):
-                            os.read(fd, 1)
-                            code = 0
-                        elif stat.S_ISDIR(kind):
-                            code = 0
-                        else:  # FIFO, socket, device: opening proved access; never read
-                            code = 4
-                    finally:
-                        os.close(fd)
-                except PermissionError:
-                    code = 1
-                except IsADirectoryError:
-                    code = 0
+                code = _probe(path)
         except Exception:
             code = 2
         os.write(w, bytes([code]))
         os._exit(0)
     os.close(w)
-    data = os.read(r, 1)
+    # The parent never waits on the child without a bound (#218 r1
+    # objection 10): a probe that has not answered in time is killed.
+    ready, _, _ = select.select([r], [], [], PROBE_TIMEOUT_S)
+    data = os.read(r, 1) if ready else b""
     os.close(r)
+    if not ready:
+        os.kill(child, signal.SIGKILL)
     os.waitpid(child, 0)
+    if not ready:
+        return {"verdict": "unknown", "reason": "probe-timeout"}
     try:
         after = _starttime(proc, pid)
     except OSError:
