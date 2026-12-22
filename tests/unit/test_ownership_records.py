@@ -614,15 +614,17 @@ async def test_diagnose_keeps_one_generation_when_a_snapshot_commits_mid_report(
             )
         return found
 
-    monkeypatch.setattr(store, "_read_records", read_then_commit_newer)
-    report = await store.diagnose([(P, T, "msg-1")])
+    # Scoped patch: leaving the context restores only _read_records, not
+    # the fixture's web._get_ownership_store patch (round 3 advisory).
+    with monkeypatch.context() as m:
+        m.setattr(store, "_read_records", read_then_commit_newer)
+        report = await store.diagnose([(P, T, "msg-1")])
     assert fired == [1]
     assert report["last_scan"]["scan_started_at"] == _at(10)
     assert report["stored_record_count"] == 1
     assert report["unread_count"] == 0
     assert report["missing_count"] == 0
 
-    monkeypatch.undo()
     later = await store.diagnose([(P, T, "msg-1")])
     assert later["last_scan"]["scan_started_at"] == _at(20)
     assert later["stored_record_count"] == 2
