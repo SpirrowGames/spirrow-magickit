@@ -31,6 +31,11 @@
 #   - the URL end tracks balanced ``()`` / ``[]`` / ``{}`` at any depth (Obj-2-4);
 #   - a float literal whose value changes on the round trip (``1e-400``, ``2**53 + 1``) fails
 #     closed (Obj-2-5).
+# LOCAL CHANGES from the PR #201 gate round 3 (same carry-back duty):
+#   - embedded JSON is never split out of an ``Authorization:`` value (Obj-3-1);
+#   - an unmatched closer followed by more URL characters stays in the URL (Obj-3-2);
+#   - whole URLs are replaced before any rule that inserts ``<REDACTED>`` (Obj-3-3);
+#   - the kept auth scheme names are a short list (Obj-3-4).
 # When a redaction rule is fixed, check that the fix was applied in BOTH spirrow-mindwire and
 # magickit (msg-3082 Obj-6-3).
 """Read-time redaction for the role read-only Magickit tools (ADR-2026-12-06-26).
