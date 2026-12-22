@@ -175,6 +175,19 @@ def test_a_substitute_proc_tree_is_never_judged(tmp_path):
     assert json.loads(proc.stdout)["access"][0]["reason"] == "proc-overridden"
 
 
+def test_process_rows_carry_the_discovery_starttime(tmp_path):
+    # #218 r1 objection 6: the identity judged is tied to discovery.
+    report = json.loads(_run(tmp_path, {}).stdout)
+    assert next(r for r in report["processes"] if r["pid"] == 4242)["starttime"] == "777"
+
+
+def test_root_judgement_refuses_a_pid_reused_since_discovery():
+    if os.geteuid() != 0:
+        pytest.skip("judge reaches the starttime check only as root")
+    assert _inventory_module().judge(Path("/proc"), os.getpid(), "/etc/hostname", "0") == {
+        "verdict": "unknown", "reason": "pid-reused"}
+
+
 def test_a_relative_path_is_unknown():
     # #218 r1 objection 5.
     assert _inventory_module().judge(Path("/proc"), os.getpid(), "config/key") == {
@@ -200,7 +213,7 @@ def test_incomplete_status_is_unknown(tmp_path, status):
 # These run as root on the `inventory-as-root` job of
 # .github/workflows/service-user-inventory.yml, which sets
 # INVENTORY_REQUIRE_ROOT=1: there, not being root fails instead of skipping,
-# and the job also fails unless both tests report "passed".
+# and the job also fails unless all four tests report "passed".
 
 
 def _require_root():

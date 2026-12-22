@@ -107,6 +107,7 @@ def processes(proc: Path, uids: set[int] | None) -> list[dict]:
                 "unit": _unit(proc, entry.name),
                 "cgroup": _cgroup(proc, entry.name),
                 "exe": exe,
+                "starttime": _starttime(proc, entry.name),
             })
         except (OSError, KeyError, ValueError):
             continue
@@ -328,7 +329,7 @@ def _plain(proc: Path, pid: int, me: dict) -> tuple[dict | None, str]:
     return st, ""
 
 
-def judge(proc: Path, pid: int, path: str) -> dict:
+def judge(proc: Path, pid: int, path: str, starttime: str | None = None) -> dict:
     # A real credential transition is never judged against a substitute
     # process tree (#218 r1 objection 9); a relative path would resolve in
     # the inspector's directory, not the target's (objection 5).
@@ -345,6 +346,10 @@ def judge(proc: Path, pid: int, path: str) -> dict:
         before = _starttime(proc, pid)
     except OSError:
         return {"verdict": "unknown", "reason": "process-gone"}
+    # The process found at discovery must be the one judged: a pid reused
+    # between discovery and here is unknown (#218 r1 objection 6).
+    if starttime is not None and before != starttime:
+        return {"verdict": "unknown", "reason": "pid-reused"}
     st, why = _plain(proc, pid, me)
     if st is None:
         return {"verdict": "unknown", "reason": why}
@@ -395,6 +400,14 @@ def judge(proc: Path, pid: int, path: str) -> dict:
         return {"verdict": "unknown", "reason": "process-gone"}
     if before != after:
         return {"verdict": "unknown", "reason": "pid-reused"}
+    # Same pid and starttime is not the same credentials: a target that
+    # changed ids, groups, capabilities, namespaces, root or label during
+    # the probe is unknown (#218 r1 objection 7).
+    st_after, why = _plain(proc, pid, me)
+    if st_after is None:
+        return {"verdict": "unknown", "reason": why}
+    if st_after != st:
+        return {"verdict": "unknown", "reason": "credentials-changed"}
     code = data[0] if data else 2
     return {0: {"verdict": "allowed"}, 1: {"verdict": "denied"},
             3: {"verdict": "unknown", "reason": "inspector-credentials-differ"},
@@ -427,8 +440,9 @@ def run(config: dict, proc: Path = PROC, etc: Path = Path("/etc")) -> tuple[dict
     if unresolved or any("error" in row for row in (*report["paths"], *report["sudoers"])):
         exit_code = 3
     for pair in config.get("access", []):
-        pids = [pair["pid"]] if "pid" in pair else [
-            p["pid"] for p in report["processes"] if p["unit"] == pair.get("unit")
+        pids = [(pair["pid"], None)] if "pid" in pair else [
+            (p["pid"], p["starttime"]) for p in report["processes"]
+            if p["unit"] == pair.get("unit")
         ]
         if not pids:
             row = {"pid": None, "unit": pair.get("unit"), "path": pair["path"],
@@ -438,8 +452,8 @@ def run(config: dict, proc: Path = PROC, etc: Path = Path("/etc")) -> tuple[dict
             if row["boundary"]:
                 exit_code = 3
             continue
-        for pid in pids:
-            verdict = judge(proc, pid, pair["path"])
+        for pid, starttime in pids:
+            verdict = judge(proc, pid, pair["path"], starttime)
             row = {"pid": pid, "path": pair["path"], **verdict,
                    "boundary": pair.get("boundary", True)}
             report["access"].append(row)
