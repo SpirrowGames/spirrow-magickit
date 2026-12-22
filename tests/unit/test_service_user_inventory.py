@@ -21,7 +21,7 @@ def _fake_proc(root: Path) -> Path:
     p = proc / "4242"
     (p / "ns").mkdir(parents=True)
     (p / "status").write_text(
-        "Name:\tx\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\n"
+        "Name:\tx\nPPid:\t1\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\n"
         "Groups:\t27 1000\nCapEff:\t0000000000000000\n"
     )
     (p / "stat").write_text("4242 (x) S " + " ".join(["0"] * 18) + " 777 0 0\n")
@@ -83,3 +83,19 @@ def test_a_non_boundary_unknown_does_not_stop(tmp_path):
         pytest.skip("runs as root")
     proc = _run(tmp_path, {"access": [{"pid": 4242, "path": "/etc/hostname", "boundary": False}]})
     assert proc.returncode == 0
+
+
+def test_a_boundary_pair_with_no_process_fails_instead_of_being_skipped(tmp_path):
+    # #207 round 1 finding 2: a missing unit must not let P1 pass silently.
+    proc = _run(tmp_path, {"access": [{"unit": "no-such.service", "path": "/etc/hostname"}]})
+    assert proc.returncode == 3
+    row = json.loads(proc.stdout)["access"][0]
+    assert row["verdict"] == "unknown" and row["reason"] == "no-process-for-pair"
+
+
+def test_process_rows_carry_the_cgroup_path(tmp_path):
+    # #207 round 1 finding 17: enough to rebuild the process tree.
+    report = json.loads(_run(tmp_path, {}).stdout)
+    row = next(r for r in report["processes"] if r["pid"] == 4242)
+    assert row["cgroup"] == "/system.slice/spirrow-magickit.service"
+    assert row["ppid"] == 1

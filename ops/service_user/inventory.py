@@ -52,7 +52,7 @@ def _status(proc: Path, pid: int | str) -> dict[str, list[str]]:
     out: dict[str, list[str]] = {}
     for line in (proc / str(pid) / "status").read_text().splitlines():
         key, _, value = line.partition(":")
-        if key in ("Uid", "Gid", "Groups", "CapEff"):
+        if key in ("Uid", "Gid", "Groups", "CapEff", "PPid"):
             out[key] = value.split()
     return out
 
@@ -61,15 +61,26 @@ def _starttime(proc: Path, pid: int | str) -> str:
     return (proc / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()[19]
 
 
-def _unit(proc: Path, pid: int | str) -> str | None:
+def _cgroup(proc: Path, pid: int | str) -> str | None:
+    """The unified (v2) cgroup path, or the first hierarchy's path."""
     try:
-        for line in (proc / str(pid) / "cgroup").read_text().splitlines():
-            path = line.split(":", 2)[-1]
-            for part in reversed(path.split("/")):
-                if part.endswith((".service", ".scope")):
-                    return part
+        lines = (proc / str(pid) / "cgroup").read_text().splitlines()
     except OSError:
         return None
+    paths = [line.split(":", 2) for line in lines if line.count(":") >= 2]
+    for hid, _, path in paths:
+        if hid == "0":
+            return path
+    return paths[0][2] if paths else None
+
+
+def _unit(proc: Path, pid: int | str) -> str | None:
+    path = _cgroup(proc, pid)
+    if path is None:
+        return None
+    for part in reversed(path.split("/")):
+        if part.endswith((".service", ".scope")):
+            return part
     return None
 
 
@@ -88,10 +99,12 @@ def processes(proc: Path, uids: set[int] | None) -> list[dict]:
                 exe = None
             rows.append({
                 "pid": int(entry.name),
+                "ppid": int(st["PPid"][0]) if st.get("PPid") else None,
                 "uid": [int(x) for x in st["Uid"]],
                 "gid": [int(x) for x in st["Gid"]],
                 "groups": [int(x) for x in st.get("Groups", [])],
                 "unit": _unit(proc, entry.name),
+                "cgroup": _cgroup(proc, entry.name),
                 "exe": exe,
             })
         except (OSError, KeyError, ValueError):
@@ -195,7 +208,8 @@ def _plain(proc: Path, pid: int, me: dict) -> tuple[dict | None, str]:
     try:
         label = (proc / str(pid) / "attr" / "current").read_text().strip("\0\n ")
     except OSError:
-        label = "unconfined"
+        # Unreadable LSM state is unknown, never "unconfined" (#207 r1 finding 3).
+        return None, "lsm-unreadable"
     if label not in ("unconfined", ""):
         return None, "lsm-confined"
     return st, ""
@@ -229,12 +243,18 @@ def judge(proc: Path, pid: int, path: str) -> dict:
                 code = 3
             else:
                 try:
-                    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+                    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
                     try:
-                        os.read(fd, 1)
+                        kind = os.fstat(fd).st_mode
+                        if stat.S_ISREG(kind):
+                            os.read(fd, 1)
+                            code = 0
+                        elif stat.S_ISDIR(kind):
+                            code = 0
+                        else:  # FIFO, socket, device: opening proved access; never read
+                            code = 4
                     finally:
                         os.close(fd)
-                    code = 0
                 except PermissionError:
                     code = 1
                 except IsADirectoryError:
@@ -255,7 +275,8 @@ def judge(proc: Path, pid: int, path: str) -> dict:
         return {"verdict": "unknown", "reason": "pid-reused"}
     code = data[0] if data else 2
     return {0: {"verdict": "allowed"}, 1: {"verdict": "denied"},
-            3: {"verdict": "unknown", "reason": "inspector-credentials-differ"}}.get(
+            3: {"verdict": "unknown", "reason": "inspector-credentials-differ"},
+            4: {"verdict": "unknown", "reason": "special-file"}}.get(
         code, {"verdict": "unknown", "reason": "check-failed"})
 
 
@@ -277,6 +298,14 @@ def run(config: dict, proc: Path = PROC, etc: Path = Path("/etc")) -> tuple[dict
         pids = [pair["pid"]] if "pid" in pair else [
             p["pid"] for p in report["processes"] if p["unit"] == pair.get("unit")
         ]
+        if not pids:
+            row = {"pid": None, "unit": pair.get("unit"), "path": pair["path"],
+                   "verdict": "unknown", "reason": "no-process-for-pair",
+                   "boundary": pair.get("boundary", True)}
+            report["access"].append(row)
+            if row["boundary"]:
+                exit_code = 3
+            continue
         for pid in pids:
             verdict = judge(proc, pid, pair["path"])
             row = {"pid": pid, "path": pair["path"], **verdict,
