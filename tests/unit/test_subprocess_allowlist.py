@@ -64,38 +64,67 @@ def _chain(node: ast.AST) -> list[str] | None:
     return [node.id, *reversed(parts)]
 
 
-def _bindings(body_owner: ast.AST) -> dict[str, str | None]:
-    """Names bound directly in one scope: an import maps to its qualified
-    target, any other binding (parameter, assignment, def, ...) to None."""
-    out: dict[str, str | None] = {}
+_COMPS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+
+
+def _bindings(body_owner: ast.AST, params: dict[str, str] | None = None) -> dict[str, set]:
+    """Names bound directly in one scope, each with every value it is bound to.
+
+    An import maps to its qualified target; a parameter whose default is a
+    spawner maps to that spawner (``params``); any other binding (parameter,
+    assignment, def, ...) to None. All values are kept, in no order, so a
+    scope that binds one name both to a spawner and to something else is a
+    conflict (#218 r2 objection 7). A comprehension's targets belong to the
+    comprehension's own scope, not this one; only a walrus inside it binds
+    here (objection 6).
+    """
+    params = params or {}
+    out: dict[str, set] = {}
+
+    def add(name: str, value: str | None) -> None:
+        out.setdefault(name, set()).add(value)
+
     if isinstance(body_owner, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
         a = body_owner.args
         for arg in (*a.posonlyargs, *a.args, *a.kwonlyargs, a.vararg, a.kwarg):
             if arg is not None:
-                out[arg.arg] = None
+                add(arg.arg, params.get(arg.arg))
     todo = list(ast.iter_child_nodes(body_owner))
     while todo:
         node = todo.pop()
         if isinstance(node, ast.Import):
             for a in node.names:
                 if a.asname:
-                    out[a.asname] = a.name
+                    add(a.asname, a.name)
                 else:  # ``import concurrent.futures`` binds ``concurrent``
-                    out[a.name.split(".")[0]] = a.name.split(".")[0]
+                    add(a.name.split(".")[0], a.name.split(".")[0])
         elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
             for a in node.names:
-                out[a.asname or a.name] = f"{node.module}.{a.name}"
+                add(a.asname or a.name, f"{node.module}.{a.name}")
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            out[node.name] = None
+            add(node.name, None)
             continue  # a nested scope's own bindings are not this scope's
         elif isinstance(node, ast.Lambda):
             continue
+        elif isinstance(node, _COMPS):
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.NamedExpr) and isinstance(sub.target, ast.Name):
+                    add(sub.target.id, None)
+            continue
         elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
-            out[node.id] = None
+            add(node.id, None)
         elif isinstance(node, ast.alias):
             continue
         todo.extend(ast.iter_child_nodes(node))
     return out
+
+
+def _involves_spawner(value: str | None) -> bool:
+    """Whether a bound value is a spawner or a module a spawner is reached through."""
+    if value is None:
+        return False
+    return _spawns_qualname(value) or any(
+        m == value or m.startswith(value + ".") for m in SPAWNERS)
 
 
 def call_sites_in(source: str, rel: str) -> Counter:
@@ -104,75 +133,108 @@ def call_sites_in(source: str, rel: str) -> Counter:
     Names resolve through the scope chain, innermost first, so a local
     binding shadows an import (#218 r1 objection 13), and attribute chains
     resolve through the import that binds their base (objection 11). A
-    spawner that is referenced but not called is counted under the key
-    ``(rel, "<reference> scope")``: the allow-list never lists such a key,
-    so an escape fails the guard instead of passing as a call site.
+    parameter whose default is a spawner is bound to that spawner, so each
+    call through it counts and the default alone counts nothing (r2
+    objection 5). Two keys the allow-list never lists make the guard fail
+    instead of guessing: ``<reference> scope`` for a spawner referenced but
+    not called, and ``<conflict> scope:name`` for a name a scope binds both
+    to a spawner and to something else (r2 objection 7).
     """
     tree = ast.parse(source)
     found: Counter = Counter()
-    scopes: list[tuple[str, dict[str, str | None], bool]] = [("", _bindings(tree), False)]
+    # (name, bindings, kind) with kind "module", "function", "class" or "comp".
+    scopes: list[tuple[str, dict[str, set], str]] = []
+
+    def scope_name() -> str:
+        names = [n for n, _, kind in scopes[1:] if kind != "comp"]
+        return ".".join(names) if names else "<module>"
+
+    def push(name: str, binds: dict[str, set], kind: str) -> None:
+        scopes.append((name, binds, kind))
+        for bound, values in binds.items():
+            if len(values) > 1 and any(_involves_spawner(v) for v in values):
+                found[(rel, f"<conflict> {scope_name()}:{bound}")] += 1
 
     def resolve(node: ast.AST) -> str | None:
         chain = _chain(node)
         if chain is None:
             return None
-        # Class bodies are not visible from functions nested in them.
+        # Class bodies are not visible from scopes nested in them.
         for i in range(len(scopes) - 1, -1, -1):
-            name, binds, is_class = scopes[i]
-            if is_class and i != len(scopes) - 1:
+            _, binds, kind = scopes[i]
+            if kind == "class" and i != len(scopes) - 1:
                 continue
             if chain[0] in binds:
-                target = binds[chain[0]]
+                values = binds[chain[0]]
+                if len(values) != 1:
+                    return None  # a conflict, already counted at push
+                target = next(iter(values))
                 if target is None:
                     return None
                 return ".".join([target, *chain[1:]])
         return None
 
-    def scope_name() -> str:
-        names = [n for n, _, _ in scopes[1:]]
-        return ".".join(names) if names else "<module>"
+    push("", _bindings(tree), "module")
 
     class Visitor(ast.NodeVisitor):
-        def _scope(self, node, is_class=False):
+        def visit_FunctionDef(self, node):
             for d in node.decorator_list:
                 self.visit(d)
-            scopes.append((node.name, _bindings(node), is_class))
+            a = node.args
+            positional = [*a.posonlyargs, *a.args]
+            pairs = list(zip(positional[len(positional) - len(a.defaults):], a.defaults))
+            pairs += [(arg, d) for arg, d in zip(a.kwonlyargs, a.kw_defaults) if d is not None]
+            params: dict[str, str] = {}
+            for arg, default in pairs:
+                qual = resolve(default)
+                if qual is not None and _spawns_qualname(qual):
+                    params[arg.arg] = qual
+                else:
+                    self.visit(default)
+            push(node.name, _bindings(node, params), "function")
             for child in node.body:
                 self.visit(child)
             scopes.pop()
 
-        def visit_FunctionDef(self, node):
-            # A spawner given as a parameter default is that function's call
-            # site (``spawn=asyncio.create_subprocess_exec`` in
-            # web/develop_prs.py::run_ownership): the call itself goes
-            # through the parameter, which resolves to nothing.
-            for default in (*node.args.defaults, *node.args.kw_defaults):
-                if default is None:
-                    continue
-                qual = resolve(default)
-                if qual is not None and _spawns_qualname(qual):
-                    outer = scope_name()
-                    key = node.name if outer == "<module>" else f"{outer}.{node.name}"
-                    found[(rel, key)] += 1
-                else:
-                    self.visit(default)
-            self._scope(node)
-
         visit_AsyncFunctionDef = visit_FunctionDef
 
         def visit_ClassDef(self, node):
+            for d in node.decorator_list:
+                self.visit(d)
             for b in (*node.bases, *node.keywords):
                 self.visit(b)
-            self._scope(node, is_class=True)
+            push(node.name, _bindings(node), "class")
+            for child in node.body:
+                self.visit(child)
+            scopes.pop()
+
+        def _comprehension(self, node):
+            gens = node.generators
+            # The outermost iterable is evaluated in the enclosing scope.
+            self.visit(gens[0].iter)
+            binds: dict[str, set] = {}
+            for g in gens:
+                for sub in ast.walk(g.target):
+                    if isinstance(sub, ast.Name):
+                        binds.setdefault(sub.id, set()).add(None)
+            push("<comp>", binds, "comp")
+            for i, g in enumerate(gens):
+                if i:
+                    self.visit(g.iter)
+                for cond in g.ifs:
+                    self.visit(cond)
+            for part in ("elt", "key", "value"):
+                if hasattr(node, part):
+                    self.visit(getattr(node, part))
+            scopes.pop()
+
+        visit_ListComp = visit_SetComp = visit_DictComp = visit_GeneratorExp = _comprehension
 
         def visit_Call(self, node):
             qual = resolve(node.func)
             if qual is not None and _spawns_qualname(qual):
                 found[(rel, scope_name())] += 1
-                callee = node.func
-                # Visit the receiver's parts (not the callee itself) and the arguments.
-                while isinstance(callee, ast.Attribute):
-                    callee = callee.value
+                # The callee is the spawner itself; only the arguments remain.
                 for arg in (*node.args, *node.keywords):
                     self.visit(arg)
                 return
@@ -254,10 +316,36 @@ def test_a_reference_is_an_escape_not_a_call_site():
     assert call_sites_in(source, "x.py") == {("x.py", "<reference> f"): 1}
 
 
-def test_a_spawner_default_is_the_functions_call_site():
+@pytest.mark.parametrize("calls", [0, 1, 2])
+def test_calls_through_a_spawner_default_are_counted(calls):
+    # #218 r2 objection 5: the default alone is no call site; each call
+    # through the parameter is one.
     source = ("import asyncio\nasync def f(spawn=asyncio.create_subprocess_exec):\n"
-              "    await spawn('x')\n")
+              "    pass\n" + "    await spawn('x')\n" * calls)
+    expected = {("x.py", "f"): calls} if calls else {}
+    assert call_sites_in(source, "x.py") == expected
+
+
+def test_a_comprehension_target_does_not_shadow_the_enclosing_import():
+    # #218 r2 objection 6: the comprehension's target is its own scope.
+    source = ("import subprocess\ndef f():\n"
+              "    values = [subprocess for subprocess in range(3)]\n"
+              "    subprocess.run(['x'])\n")
     assert call_sites_in(source, "x.py") == {("x.py", "f"): 1}
+
+
+def test_a_call_inside_a_comprehension_counts_for_the_enclosing_function():
+    source = "import subprocess\ndef f():\n    [subprocess.run([x]) for x in 'ab']\n"
+    assert call_sites_in(source, "x.py") == {("x.py", "f"): 1}
+
+
+@pytest.mark.parametrize("body", [
+    "    run = print\n    from subprocess import run\n    run(['x'])\n",
+    "    from subprocess import run\n    run = print\n    run(['x'])\n",
+])
+def test_a_name_bound_to_a_spawner_and_to_something_else_is_a_conflict(body):
+    # #218 r2 objection 7: either order is reported, never resolved by guess.
+    assert call_sites_in("def f():\n" + body, "x.py") == {("x.py", "<conflict> f:run"): 1}
 
 
 def test_a_local_binding_shadows_the_import():

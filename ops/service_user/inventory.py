@@ -46,6 +46,7 @@ import select
 import signal
 import stat
 import sys
+import time
 from pathlib import Path
 
 PROC = Path("/proc")
@@ -93,6 +94,9 @@ def processes(proc: Path, uids: set[int] | None) -> list[dict]:
         if not entry.name.isdigit():
             continue
         try:
+            # Discovery is one process only if its starttime is the same
+            # before and after the fields are read (#218 r2 objection 2).
+            first = _starttime(proc, entry.name)
             st = _status(proc, entry.name)
             if uids is not None and int(st["Uid"][0]) not in uids:
                 continue
@@ -109,8 +113,11 @@ def processes(proc: Path, uids: set[int] | None) -> list[dict]:
                 "unit": _unit(proc, entry.name),
                 "cgroup": _cgroup(proc, entry.name),
                 "exe": exe,
-                "starttime": _starttime(proc, entry.name),
+                "starttime": first,
             })
+            if _starttime(proc, entry.name) != first:
+                rows[-1]["starttime"] = None
+                rows[-1]["snapshot"] = "inconsistent"
         except (OSError, KeyError, ValueError):
             continue
     return rows
@@ -179,11 +186,16 @@ def _user_spec(raw: str) -> tuple[str, str]:
     supported: either would make the split below wrong, so the line becomes
     an error row instead of names (#218 r1 objections 1, 2).
     """
-    if "\\" in raw:
+    # A comment starts at a ``#`` that is not a numeric id, so comment text
+    # (``# ticket #1234``, a backslash) is never validated as policy (#218 r2
+    # objection 4). ``#1234 ...`` stays an id, and so an error row.
+    boundary = re.search(r"#(?!-?[0-9])", raw)
+    policy = raw[:boundary.start()] if boundary else raw
+    if "\\" in policy:
         return "", "unsupported-escape"
-    if re.search(r"#-?[0-9]", raw):
+    if re.search(r"#-?[0-9]", policy):
         return "", "unsupported-numeric-id"
-    return raw.split("#", 1)[0].strip(), ""
+    return policy.strip(), ""
 
 
 def sudoers_summary(files: list[Path], covered_dirs: set[str]) -> list[dict]:
@@ -334,6 +346,23 @@ def _plain(proc: Path, pid: int, me: dict) -> tuple[dict | None, str]:
 
 
 PROBE_TIMEOUT_S = 10.0
+REAP_TIMEOUT_S = 2.0
+
+
+def _reap(child: int, timeout: float) -> bool:
+    """Reap ``child`` without blocking past ``timeout``; False if it is still there.
+
+    Pinned by
+    ``tests/unit/test_service_user_inventory.py::test_reaping_gives_up_on_a_child_that_never_exits``.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        pid, _ = os.waitpid(child, os.WNOHANG)
+        if pid == child:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
 
 
 def _probe(path: str) -> int:
@@ -380,6 +409,10 @@ def judge(proc: Path, pid: int, path: str, starttime: str | None = None) -> dict
     # A real credential transition is never judged against a substitute
     # process tree (#218 r1 objection 9); a relative path would resolve in
     # the inspector's directory, not the target's (objection 5).
+    # A configured pid is a positive int, never a string a path join could
+    # turn into "/tmp/fabricated" or "../x" (#218 r2 objection 1).
+    if type(pid) is not int or pid <= 0:
+        return {"verdict": "unknown", "reason": "invalid-pid"}
     if proc != PROC:
         return {"verdict": "unknown", "reason": "proc-overridden"}
     if not os.path.isabs(path):
@@ -429,7 +462,10 @@ def judge(proc: Path, pid: int, path: str, starttime: str | None = None) -> dict
     os.close(r)
     if not ready:
         os.kill(child, signal.SIGKILL)
-    os.waitpid(child, 0)
+    # Reaping is bounded too (#218 r2 objection 3): a child stuck in
+    # uninterruptible I/O with SIGKILL pending is left behind, not waited on.
+    if not _reap(child, REAP_TIMEOUT_S):
+        return {"verdict": "unknown", "reason": "probe-unreaped"}
     if not ready:
         return {"verdict": "unknown", "reason": "probe-timeout"}
     try:
@@ -444,7 +480,9 @@ def judge(proc: Path, pid: int, path: str, starttime: str | None = None) -> dict
     st_after, why = _plain(proc, pid, me)
     if st_after is None:
         return {"verdict": "unknown", "reason": why}
-    if st_after != st:
+    # Only the access-relevant fields: a reparented target (PPid) is not
+    # a credential change (#218 r2 advisory 8).
+    if any(st_after.get(k) != st.get(k) for k in ("Uid", "Gid", "Groups", "CapEff")):
         return {"verdict": "unknown", "reason": "credentials-changed"}
     code = data[0] if data else 2
     return {0: {"verdict": "allowed"}, 1: {"verdict": "denied"},
@@ -491,7 +529,10 @@ def run(config: dict, proc: Path = PROC, etc: Path = Path("/etc")) -> tuple[dict
                 exit_code = 3
             continue
         for pid, starttime in pids:
-            verdict = judge(proc, pid, pair["path"], starttime)
+            if "pid" not in pair and starttime is None:
+                verdict = {"verdict": "unknown", "reason": "discovery-inconsistent"}
+            else:
+                verdict = judge(proc, pid, pair["path"], starttime)
             row = {"pid": pid, "path": pair["path"], **verdict,
                    "boundary": pair.get("boundary", True)}
             report["access"].append(row)

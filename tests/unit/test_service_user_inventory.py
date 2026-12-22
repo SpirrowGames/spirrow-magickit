@@ -208,6 +208,48 @@ def test_incomplete_status_is_unknown(tmp_path, status):
     assert st is None and why == "status-incomplete"
 
 
+@pytest.mark.parametrize("body", [
+    # #218 r2 objection 4: comment text is not policy.
+    "ops ALL=/usr/bin/id # approved in ticket #1234\n",
+    "ops ALL=/usr/bin/id # see C:\\notes\n",
+    "# standalone comment with #1234 and a \\ backslash\nops ALL=/usr/bin/id\n",
+])
+def test_comments_do_not_turn_a_valid_spec_into_an_error(tmp_path, body):
+    proc, rows = _sudoers_rows(tmp_path, body)
+    assert len(rows) == 1 and "error" not in rows[0], rows
+    assert proc.returncode == 0
+
+
+@pytest.mark.parametrize("pid", ["/tmp/fabricated-process", "../../tmp/x", "4242", True, 0, -1])
+def test_a_configured_pid_must_be_a_positive_int(pid):
+    # #218 r2 objection 1: a string pid could replace the /proc prefix.
+    assert _inventory_module().judge(Path("/proc"), pid, "/etc/hostname") == {
+        "verdict": "unknown", "reason": "invalid-pid"}
+
+
+def test_a_discovery_snapshot_spanning_a_pid_reuse_is_not_judged(tmp_path, monkeypatch):
+    # #218 r2 objection 2: starttime changes while the discovery fields are read.
+    mod = _inventory_module()
+    proc = _fake_proc(tmp_path)
+    seen = iter(["777", "778"])
+    monkeypatch.setattr(mod, "_starttime", lambda _proc, _pid: next(seen))
+    monkeypatch.setattr(mod, "judge", lambda *a: pytest.fail("judged an inconsistent snapshot"))
+    report, code = mod.run(
+        {"access": [{"unit": "spirrow-magickit.service", "path": "/etc/hostname"}]},
+        proc, _fake_etc(tmp_path))
+    row = next(r for r in report["processes"] if r["pid"] == 4242)
+    assert row["starttime"] is None and row["snapshot"] == "inconsistent"
+    assert report["access"][0]["reason"] == "discovery-inconsistent"
+    assert code == 3
+
+
+def test_reaping_gives_up_on_a_child_that_never_exits(monkeypatch):
+    # #218 r2 objection 3: a child that stays unreaped does not block the parent.
+    mod = _inventory_module()
+    monkeypatch.setattr(mod.os, "waitpid", lambda pid, flags: (0, 0))
+    assert mod._reap(12345, 0.2) is False
+
+
 # --- the privileged access judgement (#207 round 1 finding 19) -------------
 #
 # These run as root on the `inventory-as-root` job of
