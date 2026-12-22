@@ -394,10 +394,11 @@ def test_a_call_inside_a_comprehension_counts_for_the_enclosing_function():
     ("import subprocess\ndef f():\n    values = {}\n"
      "    return [subprocess.run(['true'])\n"
      "            for values[tuple(subprocess for subprocess in [0])] in [1]]\n"),
-    # a tuple/starred target still binds its names.
-    ("import subprocess\ndef f():\n"
-     "    [subprocess for (a, *subprocess) in [(1, 2)]]\n"
-     "    subprocess.run(['true'])\n"),
+    # a tuple/starred target still binds its names: without that binding the
+    # element ``run`` would be an unexpected ``<reference> f`` key (r5 obj 1).
+    ("from subprocess import run\ndef f():\n"
+     "    [run for (a, *run) in [(1, 2)]]\n"
+     "    run(['true'])\n"),
     # objection 3: a walrus inside a lambda binds in the lambda only.
     ("import subprocess\ndef f():\n"
      "    values = [(lambda: (subprocess := 1))() for _ in range(1)]\n"
