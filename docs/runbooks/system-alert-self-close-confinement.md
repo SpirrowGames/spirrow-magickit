@@ -136,15 +136,28 @@ contain `1c77a3c` (the OAuth allowlist release) and do not contain
    - after starting it: run Procedure B steps 2–3 again against the new
      invocation (2a, 2b and `--assert-absent`). If any check fails, stop the
      service at once.
+5. For as long as the rollback target (or any other release without the
+   confinement) runs, keep the exclusion in place through every later change:
+   - every change to the allowlist file, and every restore of it or of a
+     config or unit environment from a backup or snapshot, keeps the sweeper
+     principal out. The file is read on every request (see "Revoking"
+     below), so a change to it takes effect at once: run `--assert-absent`
+     for the sweeper principal (Procedure B step 3) right after each change
+     and restore, and if it does not exit 0, stop the service at once;
+   - before every later restart, redeploy or replacement serves traffic,
+     repeat the checks of step 4 (before starting and after starting) for
+     that invocation. If any check fails, stop the service at once.
 
 Step 2 alone is not enough: it is run on the deployment that is about to be
 replaced, so it passes whatever the rollback target is. Removing the line
 does not revoke the token at the OAuth layer (see "Revoking" below), so a
 rollback that brings back an allowlist listing the sweeper — a restored
 file, or a config pointing at another file — would accept that token again
-with no confinement. Steps 3 and 4 make sure the allowlist keeps refusing
-the token for the whole time the rollback target runs (condition 2 of the
-exception).
+with no confinement. Steps 3 and 4 establish that the allowlist refuses the
+token when the rollback target starts and on its first invocation; they say
+nothing about later restarts, redeploys or restores. Condition 2 of the
+exception (refusal for the whole time the rollback target runs) holds only
+if step 5 is followed for every one of those as well.
 
 **Releases older than `1c77a3c` are outside the exception.** Such a release
 has no OAuth allowlist (T-oauth-principal-allowlist, #196, in production
