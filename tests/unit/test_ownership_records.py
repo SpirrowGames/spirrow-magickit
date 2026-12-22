@@ -577,3 +577,53 @@ async def test_diagnose_reads_everything_through_one_connection(store, monkeypat
     assert report["last_scan"]["scan_started_at"] == _at(10)
     assert report["stored_record_count"] == 1
     assert report["missing_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_diagnose_keeps_one_generation_when_a_snapshot_commits_mid_report(
+    store, monkeypatch
+):
+    """A newer snapshot committed by another connection after the records
+    are read must not leak into the same report's total or last_scan
+    (PR #216 gate round 2 Obj-1). WAL lets the writer commit while the
+    reader's transaction is open, so without BEGIN/COMMIT in diagnose()
+    the later reads would see the new generation and this test fails."""
+    import aiosqlite
+
+    async with aiosqlite.connect(store.db_path) as conn:
+        mode = await (await conn.execute("PRAGMA journal_mode=WAL")).fetchone()
+    assert mode[0].lower() == "wal"
+
+    await store.apply_snapshot(_at(10), [_snap_rec(P, "msg-1", "none", _at(10, 1))])
+
+    real_read = OwnershipRecordStore._read_records
+    fired = []
+
+    async def read_then_commit_newer(conn, wanted):
+        found = await real_read(conn, wanted)
+        if not fired:
+            fired.append(1)
+            # A separate store object opens its own connection.
+            other = OwnershipRecordStore(db_path=store.db_path)
+            await other.apply_snapshot(
+                _at(20),
+                [
+                    _snap_rec(P, "msg-1", "unread", _at(20, 1)),
+                    _snap_rec(P, "msg-2", "none", _at(20, 1)),
+                ],
+            )
+        return found
+
+    monkeypatch.setattr(store, "_read_records", read_then_commit_newer)
+    report = await store.diagnose([(P, T, "msg-1")])
+    assert fired == [1]
+    assert report["last_scan"]["scan_started_at"] == _at(10)
+    assert report["stored_record_count"] == 1
+    assert report["unread_count"] == 0
+    assert report["missing_count"] == 0
+
+    monkeypatch.undo()
+    later = await store.diagnose([(P, T, "msg-1")])
+    assert later["last_scan"]["scan_started_at"] == _at(20)
+    assert later["stored_record_count"] == 2
+    assert later["unread_count"] == 1

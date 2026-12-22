@@ -359,7 +359,11 @@ class OwnershipRecordStore:
         古い世代の記録を組み合わせた、存在しなかった状態を報告し得る
         (PR #216 gate round 1 Obj-4)。1 connection であることは
         ``tests/unit/test_ownership_records.py::
-        test_diagnose_reads_everything_through_one_connection`` が固定する。
+        test_diagnose_reads_everything_through_one_connection`` が、記録を
+        読んだ後に別 connection が新しい世代を commit しても報告が元の世代の
+        ままであることは ``tests/unit/test_ownership_records.py::
+        test_diagnose_keeps_one_generation_when_a_snapshot_commits_mid_report``
+        が固定する (PR #216 gate round 2 Obj-1)。
         """
         keys = list(dict.fromkeys(open_threads))
         async with self._connect() as conn:
