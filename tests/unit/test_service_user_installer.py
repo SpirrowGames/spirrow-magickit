@@ -480,14 +480,26 @@ def _unreadable_dir(slot):
     os.chmod(slot / "src", 0o750)
 
 
+def _dir_closed_to_group(slot):
+    # Other may traverse, the owning group may not (PR #212 round 4).
+    os.chmod(slot / "src", 0o705)
+
+
+def _file_closed_to_group(slot):
+    # Other may read, the owning group may not; the digest is unchanged.
+    os.chmod(slot / "src" / "app.py", 0o604)
+
+
 @POSIX
 @pytest.mark.parametrize(
     ("change", "match"),
     [(_make_writable, "writable"), (_replace_interpreter, "venv/bin/python"),
      (_repoint_interpreter, "symlink"), (_edit_file, "differs"), (_add_file, "differs"),
-     (_remove_file, "differs"), (_unreadable_dir, "traversable")],
+     (_remove_file, "differs"), (_unreadable_dir, "traversable"),
+     (_dir_closed_to_group, "traversable by group and other"),
+     (_file_closed_to_group, "readable by group and other")],
     ids=["writable-bin", "interpreter-replaced", "interpreter-repointed", "file-edited",
-         "file-added", "file-removed", "dir-not-traversable"],
+         "file-added", "file-removed", "dir-not-traversable", "dir-0705", "file-0604"],
 )
 def test_switch_refuses_a_slot_changed_after_install(tmp_path, monkeypatch, change, match):
     """PR #212 finding 1: switch re-checks the slot, not only its two markers."""
