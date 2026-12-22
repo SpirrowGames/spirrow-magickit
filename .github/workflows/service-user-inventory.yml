@@ -1,0 +1,45 @@
+name: service-user inventory
+
+# T-magickit-runs-as-dedicated-service-user, part 3: #207 round 1 finding 19
+# (credential half) and round 11 advisory 3 (msg-3543). The P1 access
+# judgement forks, drops to the target's credentials and opens the path; that
+# path needs root, so the gate skips it. This job runs those tests as root on
+# a Linux runner and fails if they are skipped or did not run: green CI alone
+# did not show that POSIX tests ran (msg-3502).
+on:
+  pull_request:
+    paths:
+      - ops/service_user/inventory.py
+      - tests/unit/test_service_user_inventory.py
+      - .github/workflows/service-user-inventory.yml
+
+jobs:
+  inventory-as-root:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: pytest for the root interpreter
+        run: python -m pip install pytest
+
+      - name: Privileged judgement tests, as root
+        run: |
+          set -euo pipefail
+          py="$(command -v python)"
+          # -c /dev/null and --noconftest: only pytest, no project plugins.
+          sudo env INVENTORY_REQUIRE_ROOT=1 "$py" -m pytest -c /dev/null --rootdir=. --noconftest \
+            -p no:cacheprovider -rA tests/unit/test_service_user_inventory.py \
+            -k root_judgement 2>&1 | tee inventory-root.log
+          # Exactly the three root tests, all passed, none skipped.
+          grep -Eq '(^|[^0-9])3 passed' inventory-root.log
+          if grep -Eq 'skipped|SKIPPED|failed|error' inventory-root.log; then
+            echo "root judgement tests were skipped or failed" >&2
+            exit 1
+          fi
+          for t in allows_a_readable_file denies_an_unreadable_file does_not_block_on_a_fifo; do
+            grep -q "PASSED .*test_root_judgement_${t}" inventory-root.log
+          done

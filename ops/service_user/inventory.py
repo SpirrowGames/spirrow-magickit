@@ -41,6 +41,7 @@ import grp
 import json
 import os
 import pwd
+import re
 import stat
 import sys
 from pathlib import Path
@@ -130,33 +131,88 @@ def path_facts(paths: list[str]) -> list[dict]:
     return rows
 
 
-def sudoers_summary(files: list[Path]) -> list[dict]:
-    """User and command paths per user spec. Never the raw line or arguments."""
+_RUNAS = re.compile(r"^\([^)]*\)\s*")
+_TAGS = re.compile(r"^(?:[A-Z_]+:\s*)+")
+_DIGEST = re.compile(r"^(?:sha224|sha256|sha384|sha512):\S+\s+")
+_COMMAND_NAME = re.compile(r"^!?(?:/[^\s,]*|[A-Z][A-Z0-9_]*)$")
+
+
+def _command_name(cmd: str) -> str:
+    """The command's path or alias name, never an argument (#207 r1 finding 1).
+
+    Strips a Runas spec, tags (``NOPASSWD:`` with or without a space) and a
+    digest, then keeps only the first word, and only if it is a path, an alias
+    name or ``ALL``. Anything else is ``unparsed`` rather than echoed. Pinned by
+    ``tests/unit/test_service_user_inventory.py::test_sudoers_summary_never_echoes_arguments``.
+    """
+    cmd = cmd.strip()
+    for pattern in (_RUNAS, _TAGS, _DIGEST, _TAGS):
+        cmd = pattern.sub("", cmd, count=1)
+    word = cmd.split()[0] if cmd.split() else ""
+    return word if _COMMAND_NAME.match(word) else "unparsed"
+
+
+def _logical_lines(text: str) -> list[str]:
+    out, cur = [], ""
+    for raw in text.splitlines():
+        cur += raw
+        if cur.endswith("\\"):
+            cur = cur[:-1] + " "
+            continue
+        out.append(cur)
+        cur = ""
+    if cur:
+        out.append(cur)
+    return out
+
+
+def sudoers_summary(files: list[Path], covered_dirs: set[str]) -> list[dict]:
+    """User and command names per user spec. Never the raw line or arguments.
+
+    An include this summary does not follow is an ``error`` row, so P1 cannot
+    pass with part of the sudo policy unread.
+    """
     rows = []
     for f in files:
         try:
-            lines = f.read_text().splitlines()
+            text = f.read_text()
         except OSError as exc:
             rows.append({"file": str(f), "error": type(exc).__name__})
             continue
-        for raw in lines:
+        for raw in _logical_lines(text):
+            stripped = raw.strip()
+            if stripped.startswith(("@include", "#include")):
+                parts = stripped.split()
+                if not (parts[0] in ("@includedir", "#includedir") and len(parts) == 2
+                        and parts[1] in covered_dirs):
+                    rows.append({"file": str(f), "error": "include-not-followed"})
+                continue
             line = raw.split("#", 1)[0].strip()
             if not line or line.startswith(("Defaults", "Cmnd_Alias", "User_Alias",
-                                             "Host_Alias", "Runas_Alias", "@", "#")):
+                                             "Host_Alias", "Runas_Alias")):
                 continue
             if "=" not in line:
                 continue
             who = line.split()[0]
             commands = line.split("=", 1)[1]
-            if ")" in commands:
-                commands = commands.split(")", 1)[1]
-            paths = []
-            for cmd in commands.split(","):
-                words = [w for w in cmd.split() if not w.endswith(":")]
-                if words:
-                    paths.append(words[0])
-            rows.append({"file": str(f), "user": who, "command_paths": paths})
+            names = [_command_name(cmd) for cmd in commands.split(",") if cmd.strip()]
+            rows.append({"file": str(f), "user": who, "command_paths": names})
     return rows
+
+
+def _sudoers_files(etc: Path) -> tuple[list[Path], list[dict]]:
+    """``sudoers`` and the ``sudoers.d`` entries; a listing failure is an error row."""
+    files, errors = [etc / "sudoers"], []
+    d = etc / "sudoers.d"
+    try:
+        names = sorted(os.listdir(d))
+    except FileNotFoundError:
+        return files, errors
+    except OSError as exc:
+        return files, [{"file": str(d), "error": type(exc).__name__}]
+    # sudo skips names ending in "~" or containing "."; so does this summary.
+    files += [d / n for n in names if not n.endswith("~") and "." not in n]
+    return files, errors
 
 
 def nsswitch_lines(path: Path) -> dict[str, str | None]:
@@ -205,6 +261,15 @@ def _plain(proc: Path, pid: int, me: dict) -> tuple[dict | None, str]:
                 return None, f"namespace-{ns}"
         except OSError:
             return None, f"namespace-{ns}-unreadable"
+    # The same mount namespace is not the same view: a chroot changes the
+    # root (#207 r1 finding 4, round 11 advisory 1).
+    try:
+        root = proc / str(pid) / "root"
+        target_root = os.stat(root)
+        if os.readlink(root) != "/" or (target_root.st_dev, target_root.st_ino) != me["root"]:
+            return None, "filesystem-root-differs"
+    except OSError:
+        return None, "filesystem-root-unreadable"
     try:
         label = (proc / str(pid) / "attr" / "current").read_text().strip("\0\n ")
     except OSError:
@@ -218,7 +283,9 @@ def _plain(proc: Path, pid: int, me: dict) -> tuple[dict | None, str]:
 def judge(proc: Path, pid: int, path: str) -> dict:
     if os.geteuid() != 0:
         return {"verdict": "unknown", "reason": "inspector-not-root"}
-    me = {ns: os.readlink(f"/proc/self/ns/{ns}") for ns in ("user", "pid", "mnt")}
+    me: dict = {ns: os.readlink(f"/proc/self/ns/{ns}") for ns in ("user", "pid", "mnt")}
+    own_root = os.stat("/")
+    me["root"] = (own_root.st_dev, own_root.st_ino)
     try:
         before = _starttime(proc, pid)
     except OSError:
@@ -282,18 +349,21 @@ def judge(proc: Path, pid: int, path: str) -> dict:
 
 def run(config: dict, proc: Path = PROC, etc: Path = Path("/etc")) -> tuple[dict, int]:
     uids = {pwd.getpwnam(u).pw_uid for u in config.get("users", []) if _has_user(u)}
+    sudoers_files, sudoers_errors = _sudoers_files(etc)
     report = {
         "processes": processes(proc, uids or None),
         "paths": path_facts(config.get("paths", [])),
-        "sudoers": sudoers_summary(
-            [etc / "sudoers", *sorted((etc / "sudoers.d").glob("*"))]
-            if (etc / "sudoers.d").is_dir() else [etc / "sudoers"]
-        ),
+        "sudoers": sudoers_errors + sudoers_summary(
+            sudoers_files, {"/etc/sudoers.d", str(etc / "sudoers.d")}),
         "nsswitch": nsswitch_lines(etc / "nsswitch.conf"),
         "groups": group_facts(config.get("groups", ["prismind-principal", "conclair-principal"])),
         "access": [],
     }
     exit_code = 0
+    # A failed inspection stays visible and blocks a passing P1 (round 11
+    # advisory 2): an unreadable path or sudoers file is not "nothing there".
+    if any("error" in row for row in (*report["paths"], *report["sudoers"])):
+        exit_code = 3
     for pair in config.get("access", []):
         pids = [pair["pid"]] if "pid" in pair else [
             p["pid"] for p in report["processes"] if p["unit"] == pair.get("unit")
