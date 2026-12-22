@@ -2435,11 +2435,11 @@ def _next_participant_unknown_error(*, name: str) -> dict[str, Any]:
     """A supplied handoff target does not resolve to a registered identity.
 
     Fail-fast rejection per msg-072 §3. The remedy is either to name a
-    registered identity or to register the intended actor first with
-    ``upsert_identity`` -- the latter is what closes the "``claude-code`` has
-    no record" gap msg-072 §3 called out as a precondition of this policy.
-    Since Q-2b, ``upsert_identity`` is refused on Magickit's MCP entry points,
-    so the message asks the human to record a registration request instead.
+    registered identity or to ask the human to record a request to register
+    the intended actor (``upsert_identity`` is refused on Magickit's MCP entry
+    points since Q-2b). Registering the actor is what closes the
+    "``claude-code`` has no record" gap msg-072 §3 called out as a
+    precondition of this policy.
 
     Distinct ``error_type`` from every other envelope in this module so a
     caller can branch on it without parsing the human message. Includes an

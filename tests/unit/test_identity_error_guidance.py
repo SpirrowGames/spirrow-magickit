@@ -137,5 +137,6 @@ async def test_identity_error_asks_for_a_request_not_upsert_identity(
     assert result["error_type"] == error_type
     assert "upsert_identity" not in result["error"]
     assert "record a request" in result["error"]
+    assert "ask the human" in result["error"]
     chat.post_message.assert_not_awaited()
     chat.open_thread.assert_not_awaited()
