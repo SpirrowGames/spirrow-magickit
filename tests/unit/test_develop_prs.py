@@ -427,3 +427,49 @@ async def test_read_all_counts_unreadable_and_survives_one_error() -> None:
     assert (items, unread) == ([], 1)
     items, unread = await d.read_all([("o", "r", 1, "")], readers=ok, protected=_PROT)
     assert len(items) == 1 and unread == 0
+
+
+# --- ownership read state (T-pr-page-ownership-command-not-wired, stage A) ---
+
+
+async def test_unconfigured_ownership_is_marked_unconfigured() -> None:
+    got = await d.read_one("o", "r", 1, "",
+                           readers=_readers(prs=[_pr()], ownership_ready=False),
+                           protected=_PROT)
+    assert got.ownership == d.OWNERSHIP_UNCONFIGURED
+
+
+async def _spawn_fails(*_a: Any, **_k: Any) -> Any:
+    raise FileNotFoundError("mindwire")
+
+
+@pytest.mark.parametrize(
+    "spawn,timeout",
+    [
+        (_spawn_fails, 10.0),                                   # does not start
+        (_spawner(FakeProc(out=_OK, rc=1)), 10.0),              # non-zero exit
+        (_spawner(FakeProc(out=b"not json")), 10.0),            # not JSON
+        (_spawner(FakeProc(hang=True)), 0.01),                  # timeout
+    ],
+    ids=["no-start", "exit-code", "not-json", "timeout"],
+)
+async def test_configured_ownership_failure_is_marked_failed(spawn: Any, timeout: float) -> None:
+    async def ownership(slug: str) -> Read[Ownership]:
+        return await d.run_ownership(["m"], slug, ["a"], timeout=timeout, spawn=spawn)
+
+    base = _readers(prs=[_pr(), _pr()])
+    readers = d.Readers(base.get_pr, base.get_reviews, base.get_rollup, base.ledger, ownership)
+    got = await d.read_one("o", "r", 1, "", readers=readers, protected=_PROT)
+    assert got.ownership == d.OWNERSHIP_FAILED
+    assert got.classification == c.Classification(c.KIND_HOLD, (c.R_READ_FAILED,))
+
+
+@pytest.mark.parametrize("out", [_OK, b"{}"], ids=["evidence", "contract-unread"])
+async def test_ownership_read_is_ok_even_when_the_answer_is_unread(out: bytes) -> None:
+    async def ownership(slug: str) -> Read[Ownership]:
+        return await d.run_ownership(["m"], slug, ["a"], spawn=_spawner(FakeProc(out=out)))
+
+    base = _readers(prs=[_pr(), _pr()])
+    readers = d.Readers(base.get_pr, base.get_reviews, base.get_rollup, base.ledger, ownership)
+    got = await d.read_one("o", "r", 1, "", readers=readers, protected=_PROT)
+    assert got.ownership == d.OWNERSHIP_OK
