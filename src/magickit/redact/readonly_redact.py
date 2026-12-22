@@ -12,6 +12,17 @@
 #     it is the last segment of a path (``src/x.py:12``); a bare ``service.zip:8443`` is a host
 #     (Obj-1-8);
 #   - dict keys go through ``Redactor.string`` (embedded-JSON inspection), not ``text`` (Obj-1-9).
+# LOCAL CHANGES from the PR #201 gate round 1 (same carry-back duty):
+#   - ``Basic`` / ``Bearer`` credentials of any length, and the whole ``Authorization:`` value
+#     (Obj-1-1); a sensitive key's category is inherited by every container under it (Obj-1-2);
+#   - bracketed IPv6 URL authorities and bracketed query parts stay inside the URL (Obj-1-3),
+#     and embedded JSON is never split out of a URL (Obj-1-8);
+#   - IPv6 candidates take eight colons (Obj-1-4) and a dotted IPv4 tail (Obj-1-5);
+#   - one-digit ports, and ``//host.ext:port`` network paths, are hosts (Obj-1-6);
+#   - a quoted absolute host path is replaced through its closing quote (Obj-1-7);
+#   - only ``JSONDecodeError`` means "not JSON"; any other decoder failure, and a number that
+#     does not survive the round trip (``1e400``, ``NaN``), fails closed (Obj-1-9, Obj-1-10);
+#   - ``RedactionError`` is raised ``from None`` so a traceback carries no raw value (Obj-1-11).
 # When a redaction rule is fixed, check that the fix was applied in BOTH spirrow-mindwire and
 # magickit (msg-3082 Obj-6-3).
 """Read-time redaction for the role read-only Magickit tools (ADR-2026-12-06-26).
@@ -56,6 +67,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import math
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -105,8 +117,18 @@ _TOKEN_SHAPES = re.compile(
     r")"
 )
 
-# ``Authorization: Bearer x`` / ``Bearer x``.
-_BEARER = re.compile(r"(?i)\b(Bearer|Basic|token)\s+([A-Za-z0-9._~+/=-]{12,})", re.ASCII)
+# ``Authorization: [scheme] <credential>``: the credential goes, whatever the scheme and however
+# short
+# (PR #201 gate round 1, Obj-1-1;
+# tests/unit/test_readonly_redact.py::test_short_authorization_credentials_are_redacted).
+_AUTH_HEADER = re.compile(
+    r"(?i)\b(Authorization\s*[:=]\s*(?:[A-Za-z]+[ \t]+)?)([^\s\"']+)", re.ASCII
+)
+# ``Basic x`` / ``Bearer x`` written as the HTTP scheme (capitalised): any non-empty credential.
+# Lower-case ``basic`` / ``bearer`` / ``token`` are ordinary words too, so they keep the 12-char
+# threshold.
+_BEARER = re.compile(r"\b(Bearer|Basic)\s+([A-Za-z0-9._~+/=-]+)", re.ASCII)
+_TOKEN_WORD = re.compile(r"(?i)\b(Bearer|Basic|token)\s+([A-Za-z0-9._~+/=-]{12,})", re.ASCII)
 
 # ``password=x`` / ``api_key: x`` / ``"secret": "x"`` in free text: keep the name, drop the value.
 _SECRET_ASSIGNMENT = re.compile(
@@ -121,7 +143,15 @@ _SECRET_ASSIGNMENT = re.compile(
 
 # Any ``scheme://...`` — the whole thing, so a host cannot survive inside a path or query.
 # ``chatroom://<project>/<thread>`` is mindwire's own thread locator (no host in it) and is kept.
-_URL = re.compile(r"(?i)\b(?!chatroom://)[a-z][a-z0-9+.-]{1,15}://[^\s\"'<>`)\]}]+", re.ASCII)
+# A bracketed part (an IPv6 authority ``[2001:db8::1]``, a query ``?ids=[1,2]``) and a
+# parenthesised part are consumed whole, so the URL does not stop at their closing bracket
+# (PR #201 gate round 1, Obj-1-3;
+# tests/unit/test_readonly_redact.py::test_bracketed_parts_stay_inside_the_url).
+_URL = re.compile(
+    r"(?i)\b(?!chatroom://)[a-z][a-z0-9+.-]{1,15}://"
+    r"(?:\[[^\s\"'<>`\[\]]*\]|\([^\s\"'<>`()]*\)|[^\s\"'<>`)\]}])+",
+    re.ASCII,
+)
 
 _EMAIL = re.compile(r"(?i)(?<![\w.+-])[\w.+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+\b", re.ASCII)
 
@@ -136,10 +166,23 @@ _POSIX_HOST_PATH = re.compile(
     re.ASCII,
 )
 
+# A quoted absolute host path may hold spaces: everything up to the matching quote is the path
+# (PR #201 gate round 1, Obj-1-7;
+# tests/unit/test_readonly_redact.py::test_quoted_paths_with_spaces_are_replaced_whole).
+_QUOTED_HOST_PATH = re.compile(
+    r"([\"'])((?:[A-Za-z]:[\\/]|\\\\|~/|/(?:home|Users|root|srv|opt|var|etc|mnt|media|data|tmp|"
+    r"private|usr/local)(?=[/\"'\s]))[^\r\n]*?)\1",
+    re.ASCII,
+)
+
 _IPV4 = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?:/\d{1,2})?(?!\w|\.\d)", re.ASCII)
 # Candidates only; each is confirmed with :mod:`ipaddress`, so ``12:34:56`` or ``std::x`` stay.
+# Up to eight colons (``2001:db8:1:2:3:4:5::``, Obj-1-4) and an optional dotted IPv4 tail
+# (``::ffff:192.0.2.10``, Obj-1-5), so a valid address is never cut short (PR #201 gate round 1;
+# tests/unit/test_readonly_redact.py::test_long_and_mapped_ipv6_are_replaced_whole).
 _IPV6 = re.compile(
-    r"(?<![\w:.])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?:%[\w.]+)?(?:/\d{1,3})?(?![\w:])",
+    r"(?<![\w:.])(?:[0-9A-Fa-f]{0,4}:){2,8}(?:(?:\d{1,3}\.){3}\d{1,3}|[0-9A-Fa-f]{0,4})"
+    r"(?:%[\w.]+)?(?:/\d{1,3})?(?![\w:]|\.\d)",
     re.ASCII,
 )
 
@@ -188,10 +231,10 @@ FILE_EXTENSIONS: frozenset[str] = frozenset(
 
 _DOTTED_NAME = re.compile(
     r"(?i)(?<![\w.@-])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+([a-z][a-z0-9-]{0,62})"
-    r"(?::\d{2,5})?(?![\w-])(?!\.\w)",
+    r"(?::\d{1,5})?(?![\w-])(?!\.\w)",
     re.ASCII,
 )
-_LOCALHOST = re.compile(r"(?i)(?<![\w.-])localhost(?::\d{2,5})?\b", re.ASCII)
+_LOCALHOST = re.compile(r"(?i)(?<![\w.-])localhost(?::\d{1,5})?\b", re.ASCII)
 
 # Bounds on JSON found inside strings (an MCP text envelope, a message body holding a config).
 # Exceeding any of them FAILS CLOSED with RedactionError — never a raw pass-through.
@@ -219,7 +262,28 @@ def _refuse_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return out
 
 
-_DECODER = json.JSONDecoder(object_pairs_hook=_refuse_duplicate_keys)
+class _NotFinite:
+    """What the decoder yields for a number that is not a finite float (``1e400``, ``NaN``).
+
+    It is not a JSON type, so :meth:`Redactor.walk` refuses it: re-serialising it would change the
+    value or produce invalid JSON (PR #201 gate round 1, Obj-1-10;
+    tests/unit/test_readonly_redact.py::test_non_finite_embedded_number_fails_closed).
+    """
+
+
+_NOT_FINITE = _NotFinite()
+
+
+def _parse_float(raw: str) -> float | _NotFinite:
+    number = float(raw)
+    return number if math.isfinite(number) else _NOT_FINITE
+
+
+_DECODER = json.JSONDecoder(
+    object_pairs_hook=_refuse_duplicate_keys,
+    parse_float=_parse_float,
+    parse_constant=lambda _raw: _NOT_FINITE,
+)
 
 # --- keys -----------------------------------------------------------------------------------------
 
@@ -253,6 +317,14 @@ def _key_category(key: str) -> str | None:
     return None
 
 
+def _inherit(parent: str | None, key: str) -> str | None:
+    """The category for a value under ``key`` inside a container whose category is ``parent``."""
+    own = _key_category(key)
+    if parent == "SECRET" or own == "SECRET":
+        return "SECRET"
+    return own if own is not None else parent
+
+
 @dataclass
 class Redactor:
     """One call's redaction state: raw value → placeholder, numbered per category."""
@@ -280,9 +352,14 @@ class Redactor:
         """Apply every pattern rule to one string."""
         out = _PEM.sub(REDACTED, value)
         out = _TOKEN_SHAPES.sub(REDACTED, out)
+        out = _AUTH_HEADER.sub(lambda m: f"{m.group(1)}{REDACTED}", out)
         out = _BEARER.sub(lambda m: f"{m.group(1)} {REDACTED}", out)
+        out = _TOKEN_WORD.sub(lambda m: f"{m.group(1)} {REDACTED}", out)
         out = _URL.sub(lambda m: self._url(m.group(0)), out)
         out = _SECRET_ASSIGNMENT.sub(lambda m: f"{m.group(1)}{m.group(2)}{REDACTED}", out)
+        out = _QUOTED_HOST_PATH.sub(
+            lambda m: f"{m.group(1)}{self.placeholder('PATH', m.group(2))}{m.group(1)}", out
+        )
         out = self._sub(_EMAIL, "EMAIL", out)
         out = self._sub(_WINDOWS_PATH, "PATH", out)
         out = self._sub(_UNC_PATH, "PATH", out)
@@ -302,10 +379,14 @@ class Redactor:
             # last segment of a path (``src/x.py:12``, a line reference); a bare
             # ``service.zip:8443`` is a host and port (PR #197 gate round 1, Obj-1-8;
             # tests/unit/test_readonly_redact.py::test_filename_exemption_refused_with_port).
+            # ``//name.ext:port`` is a network-path authority, not a repository file
+            # (PR #201 gate round 1, Obj-1-6;
+            # tests/unit/test_readonly_redact.py::test_filename_exemption_refused_with_port).
             if ":" not in raw:
                 return raw
             start = match.start()
-            if start > 0 and match.string[start - 1] == "/":
+            before = match.string[max(0, start - 2) : start]
+            if before.endswith("/") and before != "//":
                 return raw
         return self.placeholder("HOST", raw)
 
@@ -333,19 +414,28 @@ class Redactor:
             return raw
         return self.placeholder("IP", raw)
 
-    def walk(self, value: Any, *, under: str | None = None, depth: int = 0, embed: int = 0) -> Any:
-        """Return a redacted copy of a JSON tree; raise :class:`RedactionError` on anything else."""
+    def walk(
+        self, value: Any, *, category: str | None = None, depth: int = 0, embed: int = 0
+    ) -> Any:
+        """Return a redacted copy of a JSON tree; raise :class:`RedactionError` on anything else.
+
+        ``category`` is the one the nearest sensitive key above ``value`` named. It is inherited
+        through nested lists AND dicts, so ``{"host": {"primary": "x"}}`` loses ``x``; a secret
+        category wins over any other (PR #201 gate round 1, Obj-1-2;
+        tests/unit/test_readonly_redact.py::test_sensitive_category_is_inherited_by_nested_dicts).
+        """
         if depth > MAX_DEPTH:
             raise RedactionError("result nests deeper than the redaction bound")
         if isinstance(value, str):
-            category = None if under is None else _key_category(under)
             if category is not None and value:
                 return self.placeholder(category, value)
             return self.string(value, embed=embed, depth=depth)
         if value is None or isinstance(value, bool | int | float):
             return value
         if isinstance(value, list):
-            return [self.walk(item, under=under, depth=depth + 1, embed=embed) for item in value]
+            return [
+                self.walk(item, category=category, depth=depth + 1, embed=embed) for item in value
+            ]
         if isinstance(value, dict):
             out: dict[str, Any] = {}
             for key, item in value.items():
@@ -357,7 +447,9 @@ class Redactor:
                 new_key = self.string(key, embed=embed, depth=depth)
                 if new_key in out:
                     raise RedactionError("two keys collapsed to one placeholder")
-                out[new_key] = self.walk(item, under=key, depth=depth + 1, embed=embed)
+                out[new_key] = self.walk(
+                    item, category=_inherit(category, key), depth=depth + 1, embed=embed
+                )
             return out
         raise RedactionError(f"result holds a {type(value).__name__}, not JSON")
 
@@ -373,6 +465,10 @@ class Redactor:
             return self.text(value)
         if embed >= MAX_EMBED_LEVELS:
             raise RedactionError("JSON is embedded in strings deeper than the redaction bound")
+        # JSON found inside a URL is part of the URL: splitting it out would leave the URL's tail
+        # (``&ticket=...``) outside the URL rule (PR #201 gate round 1, Obj-1-8;
+        # tests/unit/test_readonly_redact.py::test_json_inside_a_url_does_not_split_it).
+        url_spans = [m.span() for m in _URL.finditer(value)]
         pieces: list[str] = []
         plain_from = 0
         pos = 0
@@ -387,14 +483,26 @@ class Redactor:
                 raise RedactionError("too many JSON candidates in one string")
             try:
                 parsed, end = _DECODER.raw_decode(value, start)
-            except ValueError:
+            except json.JSONDecodeError:
                 pos = start + 1
                 continue
-            except RecursionError as exc:
-                raise RedactionError("embedded JSON nests deeper than the parser allows") from exc
+            except RecursionError:
+                raise RedactionError("embedded JSON nests deeper than the parser allows") from None
+            except ValueError:
+                # Valid syntax the decoder still could not convert (an integer past the int
+                # string-conversion limit): it is JSON we cannot inspect, not prose (PR #201 gate
+                # round 1, Obj-1-9;
+                # tests/unit/test_readonly_redact.py::test_decoder_limit_failure_fails_closed).
+                raise RedactionError("embedded JSON could not be decoded") from None
             if not isinstance(parsed, dict | list):
                 pos = start + 1
                 continue
+            url = next((span for span in url_spans if span[0] <= start < span[1]), None)
+            if url is not None:
+                if end <= url[1]:
+                    pos = start + 1
+                    continue  # wholly inside the URL: the URL rule replaces it with the URL
+                raise RedactionError("embedded JSON overlaps a URL")
             redacted = self.walk(parsed, depth=depth + 1, embed=embed + 1)
             pieces.append(self.text(value[plain_from:start]))
             # ALWAYS the re-serialised inspected value, never ``value[start:end]`` (PR #661 gate,
@@ -402,7 +510,7 @@ class Redactor:
             # read, and it does lose things: an earlier duplicate key's value, number spellings,
             # escape sequences, whitespace. Serialising what was walked makes the output a
             # function of inspected values only. Cost: embedded JSON loses its original layout.
-            pieces.append(json.dumps(redacted, ensure_ascii=False))
+            pieces.append(json.dumps(redacted, ensure_ascii=False, allow_nan=False))
             plain_from = pos = end
         pieces.append(self.text(value[plain_from:]))
         return "".join(pieces)
@@ -415,4 +523,7 @@ def redact_result(value: Any, *, redactor_factory: Callable[[], Redactor] = Reda
     except RedactionError:
         raise
     except Exception as exc:  # anything else in the walk is still a refusal, never a pass-through
-        raise RedactionError(f"redaction failed: {type(exc).__name__}") from exc
+        # ``from None``: a chained cause would carry the raw value into any logged traceback
+        # (PR #201 gate round 1, Obj-1-11;
+        # tests/unit/test_readonly_redact.py::test_formatted_traceback_carries_no_raw_value).
+        raise RedactionError(f"redaction failed: {type(exc).__name__}") from None

@@ -1,7 +1,12 @@
-# Copied from spirrow-mindwire tests/test_readonly_redact.py at main
-# daed1cd4af56a36c0948d5b96cdd30fb51efb106 (blob 459a49f220e95397852b773d1fbf53b4b8af1524).
-# Only the import path is changed (spirrow_mindwire.magickit -> magickit.redact), so the copy is
-# checked to behave as the original does (T-duet-secretary-decision-api DECIDED-6a).
+# Baseline copied from spirrow-mindwire tests/test_readonly_redact.py at main
+# daed1cd4af56a36c0948d5b96cdd30fb51efb106 (blob 459a49f220e95397852b773d1fbf53b4b8af1524)
+# (T-duet-secretary-decision-api DECIDED-6a). Differences from that blob:
+#   - the import path (spirrow_mindwire.magickit -> magickit.redact);
+#   - test_decoder_normalisation_cannot_hide_a_value lost its ``nan-inf`` case and its ``1e400``
+#     value: non-finite embedded numbers now fail closed (PR #201 gate round 1, Obj-1-10), and
+#     test_non_finite_embedded_number_fails_closed covers them instead;
+#   - every test after the "local changes" markers below is local, not upstream (PR #197 gate
+#     round 1 and PR #201 gate round 1).
 """Read-time redaction of the role read-only Magickit tools (ADR-2026-12-06-26).
 
 Every value here is fake: documentation address ranges (192.0.2.0/24, 2001:db8::/32), the
@@ -282,14 +287,13 @@ def test_non_duplicate_embedded_json_still_passes() -> None:
 @pytest.mark.parametrize(
     "embedded",
     [
-        '{"n": NaN, "i": Infinity, "host": "plainbox"}',
-        '{"big": 123456789012345678901234567890, "f": 1e400, "host": "plainbox"}',
+        '{"big": 123456789012345678901234567890, "f": 1.5e300, "host": "plainbox"}',
         '{"host": "plain\\u0062ox"}',
         '{"esc": "\\ud800", "host": "plainbox"}',
         '{"host": "plainbox"} trailing 192.0.2.5 data',
         '{"plainbox.example.app": 1, "host": "plainbox"}',
     ],
-    ids=["nan-inf", "big-numbers", "unicode-escape", "lone-surrogate", "trailing", "key-name"],
+    ids=["big-numbers", "unicode-escape", "lone-surrogate", "trailing", "key-name"],
 )
 def test_decoder_normalisation_cannot_hide_a_value(embedded: str) -> None:
     """Every value the decoder normalises is still walked, and only the walked form is emitted."""
@@ -398,3 +402,202 @@ def test_embedded_json_in_dict_key_is_walked() -> None:
 def test_embedded_json_keys_that_collapse_still_fail_closed() -> None:
     with pytest.raises(RedactionError):
         redact_result({'{"host":"boxa"}': 1, '{"host":"boxa"} ': 2, '{"host": "boxa"}': 3})
+
+
+# --- local changes (PR #201 gate round 1); not in the upstream copy ------------------------------
+
+
+@pytest.mark.parametrize(
+    ("raw", "secret"),
+    [
+        ("Authorization: Basic dTpw", "dTpw"),
+        ("authorization: basic dTpw", "dTpw"),
+        ("Authorization: Bearer abc", "abc"),
+        ("Authorization: dTpw", "dTpw"),
+        ("hdr Basic dTpw end", "dTpw"),
+        ("hdr Bearer x9 end", "x9"),
+    ],
+)
+def test_short_authorization_credentials_are_redacted(raw: str, secret: str) -> None:
+    """Obj-1-1: the scheme already says it is a credential; length is not needed."""
+    out = _text(raw)
+    assert secret not in out
+    assert REDACTED in out
+
+
+def test_lower_case_scheme_words_in_prose_are_kept() -> None:
+    assert _text("a basic idea and a bearer bond") == "a basic idea and a bearer bond"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"host": {"primary": "buildnode", "secondary": "backupnode"}},
+        {"hosts": [{"primary": "buildnode"}, {"x": ["backupnode"]}]},
+        {"config": {"host": {"a": {"b": "buildnode"}}, "token": {"name": "backupnode"}}},
+        {"token": {"host": "buildnode", "path": "backupnode"}},
+    ],
+)
+def test_sensitive_category_is_inherited_by_nested_dicts(payload: dict[str, Any]) -> None:
+    """Obj-1-2: a nested dict does not drop the sensitive parent key's protection."""
+    out = json.dumps(redact_result(payload))
+    assert "buildnode" not in out
+    assert "backupnode" not in out
+
+
+def test_secret_category_wins_over_a_nested_key() -> None:
+    assert redact_result({"token": {"host": "buildnode"}}) == {"token": {"host": REDACTED}}
+    assert redact_result({"host": {"api_key": "x1"}}) == {"host": {"api_key": REDACTED}}
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "https://[2001:db8::1]:8443/private/opaqueCredential",
+        "https://svc.example.invalid/search?ids=[1,2]&ticket=opaqueCredential",
+        "http://[::1]/x?y=(z)&ticket=opaqueCredential",
+    ],
+)
+def test_bracketed_parts_stay_inside_the_url(raw: str) -> None:
+    """Obj-1-3: the URL does not stop at a closing bracket inside it."""
+    assert _text(f"see {raw} now") == "see <ENDPOINT_1> now"
+
+
+def test_url_in_markdown_brackets_keeps_the_closing_bracket() -> None:
+    assert _text("[link](https://svc.example.invalid/x) end") == "[link](<ENDPOINT_1>) end"
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        '{"u": "https://svc.example.invalid/search?ids=[1,2]&ticket=opaqueCredential"}',
+        "see https://svc.example.invalid/search?ids=[1,2]&ticket=opaqueCredential now",
+    ],
+)
+def test_json_inside_a_url_does_not_split_it(raw: str) -> None:
+    """Obj-1-8: embedded-JSON scanning never cuts a URL into pieces."""
+    out = redact_result({"text": raw})["text"]
+    assert "opaqueCredential" not in out
+    assert "svc.example.invalid" not in out
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        'see https://svc.example.invalid/q?a=[1, "buildnode"] end',
+        'see https://svc.example.invalid/q?f={"a":1}&ticket=opaqueCredential now',
+    ],
+)
+def test_json_overlapping_a_url_fails_closed(raw: str) -> None:
+    """Obj-1-8: JSON that starts inside a URL and runs past its end is refused, not split."""
+    with pytest.raises(RedactionError):
+        redact_result({"text": raw})
+
+
+def test_json_enclosing_a_url_is_still_walked_structurally() -> None:
+    out = redact_result({"text": 'cfg {"host": "buildnode", "u": "https://svc.example.invalid/x"}'})
+    assert "buildnode" not in out["text"]
+    assert "svc.example.invalid" not in out["text"]
+
+
+@pytest.mark.parametrize(
+    ("raw", "leak"),
+    [
+        ("2001:db8:1:2:3:4:5::", "2001"),
+        ("::1:2:3:4:5:6:7", ":7"),
+        ("::ffff:192.0.2.10", ".0.2.10"),
+        ("64:ff9b::192.0.2.33/120", "192.0.2.33"),
+    ],
+)
+def test_long_and_mapped_ipv6_are_replaced_whole(raw: str, leak: str) -> None:
+    """Obj-1-4 / Obj-1-5: a valid address is matched whole, never cut short."""
+    out = _text(f"addr {raw} now")
+    assert out == "addr <IP_1> now"
+    assert leak not in out
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("on service.zip:9 now", "on <HOST_1> now"),
+        ("on //service.zip:8443/health now", "on //<HOST_1>/health now"),
+        ("on localhost:9 now", "on <HOST_1> now"),
+    ],
+)
+def test_one_digit_ports_and_network_paths_are_hosts(raw: str, expected: str) -> None:
+    """Obj-1-6: a one-digit port and a ``//`` network-path authority are endpoints."""
+    assert _text(raw) == expected
+
+
+@pytest.mark.parametrize("raw", ["src/x.py:1", "a/b/notes.md:9"])
+def test_one_digit_line_reference_in_a_path_is_kept(raw: str) -> None:
+    assert _text(f"edit {raw} now") == f"edit {raw} now"
+
+
+@pytest.mark.parametrize(
+    ("raw", "leak"),
+    [
+        ('cfg "C:\\Users\\Alice Smith\\private" end', "Smith"),
+        ('cfg "/home/Alice Smith/private" end', "Smith"),
+        ("cfg '/srv/My Repo/secret plan' end", "plan"),
+        ('cfg "~/Alice Smith/x" end', "Smith"),
+        ('cfg "\\\\share host\\dir name" end', "name"),
+    ],
+)
+def test_quoted_paths_with_spaces_are_replaced_whole(raw: str, leak: str) -> None:
+    """Obj-1-7: a quoted absolute host path is a path up to its closing quote."""
+    out = _text(raw)
+    assert leak not in out
+    assert out.startswith("cfg ")
+    assert out.endswith(" end")
+    assert "<PATH_1>" in out
+
+
+def test_apostrophes_in_prose_do_not_pair_with_a_path() -> None:
+    assert _text("it's fine, don't worry") == "it's fine, don't worry"
+
+
+def test_decoder_limit_failure_fails_closed() -> None:
+    """Obj-1-9: a ValueError that is not a syntax miss is a refusal, not prose."""
+    embedded = '{"host":"buildnode","counter":' + "1" * 5000 + "}"
+    with pytest.raises(RedactionError):
+        redact_result({"text": f"cfg {embedded} end"})
+
+
+def test_non_json_candidates_are_still_skipped_as_prose() -> None:
+    assert _text("a [b] and {c} and [1, 2") == "a [b] and {c} and [1, 2"
+
+
+@pytest.mark.parametrize(
+    "embedded",
+    [
+        '{"measurement":1e400}',
+        '{"n": NaN, "host": "plainbox"}',
+        '{"i": -Infinity, "host": "plainbox"}',
+    ],
+)
+def test_non_finite_embedded_number_fails_closed(embedded: str) -> None:
+    """Obj-1-10: a number that would not survive re-serialisation is refused."""
+    with pytest.raises(RedactionError):
+        redact_result({"text": f"cfg {embedded} end"})
+
+
+def test_finite_embedded_numbers_survive() -> None:
+    out = redact_result({"text": 'cfg {"a": 1.5e300, "b": -2, "c": 0.25} end'})
+    assert json.loads(out["text"][4:-4]) == {"a": 1.5e300, "b": -2, "c": 0.25}
+
+
+def test_formatted_traceback_carries_no_raw_value() -> None:
+    """Obj-1-11: the raw value of the inner failure is not chained into the traceback."""
+    import traceback
+
+    class _Boom:
+        def walk(self, value: Any) -> Any:
+            raise ValueError("private-host.internal")
+
+    with pytest.raises(RedactionError) as info:
+        redact_result({"a": "b"}, redactor_factory=_Boom)  # type: ignore[arg-type]
+    formatted = "".join(traceback.format_exception(info.value))
+    assert "private-host.internal" not in formatted
+    assert info.value.__cause__ is None
+    assert info.value.__suppress_context__ is True
