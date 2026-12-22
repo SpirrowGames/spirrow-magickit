@@ -141,9 +141,24 @@ contain `1c77a3c` (the OAuth allowlist release) and do not contain
    - every change to the allowlist file, and every restore of it or of a
      config or unit environment from a backup or snapshot, keeps the sweeper
      principal out. The file is read on every request (see "Revoking"
-     below), so a change to it takes effect at once: run `--assert-absent`
-     for the sweeper principal (Procedure B step 3) right after each change
-     and restore, and if it does not exit 0, stop the service at once;
+     below), so a change to it takes effect at once, and a check run after
+     the change comes too late: a request made in between has already been
+     accepted. So the sweeper principal is checked **before** the change
+     can serve a request:
+     - a change or restore of the allowlist file is staged as in Procedure A
+       (a temporary file in the same directory). Run `--check <temporary
+       file> --assert-absent` for the sweeper principal on the staged file
+       (the Procedure B step 3 command with the temporary path) and rename
+       it over the original only if that exits 0. The rename publishes it
+       in one step. Do not copy, extract or edit into the live file;
+     - a restore that cannot be staged and checked that way (a filesystem
+       or volume snapshot, a restore that writes the live file directly),
+       and every restore of a config or unit environment, is done with the
+       service stopped. Before starting it again, complete step 4 (before
+       starting and after starting);
+     - after every change and restore, also run `--assert-absent` for the
+       sweeper principal (Procedure B step 3) on the live file, as an
+       extra check. If it does not exit 0, stop the service at once;
    - before every later restart, redeploy or replacement serves traffic,
      repeat the checks of step 4 (before starting and after starting) for
      that invocation. If any check fails, stop the service at once.
@@ -157,7 +172,10 @@ with no confinement. Steps 3 and 4 establish that the allowlist refuses the
 token when the rollback target starts and on its first invocation; they say
 nothing about later restarts, redeploys or restores. Condition 2 of the
 exception (refusal for the whole time the rollback target runs) holds only
-if step 5 is followed for every one of those as well.
+if step 5 is followed for every one of those as well. In step 5 the check
+before publication (or with the service stopped) is what keeps the token
+refused; the check after the change only finds a mistake once requests may
+already have been accepted, so it does not replace the check before.
 
 **Releases older than `1c77a3c` are outside the exception.** Such a release
 has no OAuth allowlist (T-oauth-principal-allowlist, #196, in production
