@@ -845,3 +845,42 @@ def test_long_closer_run_inside_a_url_scans_linearly() -> None:
     # Quadratic scanning of 200k closers takes minutes; a linear scan takes well under a second.
     assert elapsed < 5.0
     assert _text(text) == "<ENDPOINT_1> end"
+
+
+# --- PR #201 gate round 5 (local) ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'open "/home/alice/private project/tenant42/https://svc.example.invalid/Authorization=abc"',
+        'open "/home/alice/private project/tenant42/Authorization: Digest nonce=abc" x="secretval"',
+        "open '/home/alice/private project/{\"host\":\"privatebox\"}/"
+        "https://svc.example.invalid/Authorization=abc'",
+    ],
+)
+def test_authorization_inside_a_quoted_path_takes_the_whole_path(text: str) -> None:
+    """Obj-5-1: a header inside a quoted path is replaced together with the whole path."""
+    out = _text(text)
+    for leaked in ("alice", "private", "project", "tenant42", "abc", "secretval", "privatebox"):
+        assert leaked not in out
+    assert out.startswith("open ")
+    assert "<PATH_1><REDACTED>" in out
+
+
+def test_authorization_after_a_quoted_path_keeps_the_path_rule() -> None:
+    """Obj-5-1: a header after a closed quoted path leaves the path to its own rule."""
+    out = _text('cfg "/home/alice/private project" Authorization: Digest nonce="abc"')
+    assert out == 'cfg "<PATH_1>" Authorization: Digest <REDACTED>'
+
+
+def test_many_small_json_values_scan_linearly() -> None:
+    """Obj-5-2: spans are filtered, not re-measured, after each value that crosses none."""
+    import time
+
+    text = "{} " * 5_000 + "cfg " * 50_000
+    started = time.perf_counter()
+    out = _text(text)
+    elapsed = time.perf_counter() - started
+    assert out == text
+    assert elapsed < 5.0

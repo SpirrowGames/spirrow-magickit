@@ -450,12 +450,19 @@ class Redactor:
         # the URL rule, so the two are redacted as their union. A URL cannot cross a line, so no
         # URL tail survives past the header's replacement (PR #201 gate round 4, Obj-4-2;
         # tests/unit/test_readonly_redact.py::test_url_swallowing_the_authorization_name_is_redacted).
-        out = _AUTH_HEADER.sub(lambda m: f"{m.group(1)}{REDACTED}", out)
-        # Whole URLs go before any rule that inserts ``<REDACTED>``: the inserted ``<`` is a URL
-        # terminator, so a token shape inside a URL would otherwise cut it and leave its tail out
-        # of the URL rule. It also keeps the URL spans here equal to the spans the embedded-JSON
-        # scanner protected on the same text (PR #201 gate round 3, Obj-3-3;
-        # tests/unit/test_readonly_redact.py::test_token_inside_a_url_does_not_cut_it).
+        # A header whose name sits inside a quoted host path would take the path's closing quote
+        # with it, and the quoted-path rule would then miss the path; so the path and the header
+        # are measured together on this same text and replaced as their union (PR #201 gate
+        # round 5, Obj-5-1;
+        # tests/unit/test_readonly_redact.py::test_authorization_inside_a_quoted_path_takes_the_whole_path).
+        out = self._auth_headers(out)
+        # Whole URLs go before every later rule that inserts ``<REDACTED>`` (token shapes and the
+        # credential words): the inserted ``<`` is a URL terminator, so a token shape inside a URL
+        # would otherwise cut it and leave its tail out of the URL rule (PR #201 gate round 3,
+        # Obj-3-3; tests/unit/test_readonly_redact.py::test_token_inside_a_url_does_not_cut_it).
+        # The Authorization rule above is the one exception, so where a header overlaps a URL the
+        # URL spans seen here differ from the ones the embedded-JSON scanner measured; the header
+        # replacement then covers the union of the two (round 4, Obj-4-2, and round 5, Obj-5-3).
         out = self._urls(out)
         out = _TOKEN_SHAPES.sub(REDACTED, out)
         out = _BEARER.sub(lambda m: f"{m.group(1)} {REDACTED}", out)
@@ -472,6 +479,29 @@ class Redactor:
         out = _IPV4.sub(self._ipv4, out)
         out = _DOTTED_NAME.sub(self._dotted, out)
         return self._sub(_LOCALHOST, "HOST", out)
+
+    def _auth_headers(self, text: str) -> str:
+        """Replace each Authorization value through its line end, unioned with a quoted path.
+
+        If the header name starts inside a quoted host path, the path from its first character
+        through the header's line end is replaced (``"<PATH_n><REDACTED>``): the header's
+        replacement would otherwise consume the path's closing quote and leave the path to the
+        unquoted fallback, which stops at the first space. Both spans are measured on ``text``.
+        """
+        paths = [(m.start(2), m.end(), m.group(2)) for m in _QUOTED_HOST_PATH.finditer(text)]
+        pieces: list[str] = []
+        last = 0
+        for m in _AUTH_HEADER.finditer(text):
+            cover = next((p for p in paths if p[0] <= m.start() < p[1]), None)
+            if cover is not None and cover[0] >= last:
+                pieces.append(text[last : cover[0]])
+                pieces.append(self.placeholder("PATH", cover[2]) + REDACTED)
+            else:
+                pieces.append(text[last : m.start(2)])
+                pieces.append(REDACTED)
+            last = m.end()
+        pieces.append(text[last:])
+        return "".join(pieces)
 
     def _dotted(self, match: re.Match[str]) -> str:
         raw = match.group(0)
@@ -645,7 +675,18 @@ class Redactor:
             # function of inspected values only. Cost: embedded JSON loses its original layout.
             pieces.append(json.dumps(redacted, ensure_ascii=False, allow_nan=False))
             plain_from = pos = end
-            protected, auth_values = _protected_spans(value, plain_from)
+            # Re-measure only when a span crosses ``end``: a span from the inspected JSON reaching
+            # past it (an Authorization value runs to its line end) is stale for the text after.
+            # Otherwise the spans at or after ``end`` are the ones the suffix would give, since
+            # the decoded value ends in ``}`` or ``]`` and no rule's match starts in it, so the
+            # remaining spans are just filtered (PR #201 gate round 4, Obj-4-1, and round 5,
+            # Obj-5-2; tests/unit/test_readonly_redact.py::test_authorization_in_one_object_does_not_hide_the_next,
+            # tests/unit/test_readonly_redact.py::test_many_small_json_values_scan_linearly).
+            if any(a < end < b for a, b in protected + auth_values):
+                protected, auth_values = _protected_spans(value, plain_from)
+            else:
+                protected = [(a, b) for a, b in protected if a >= end]
+                auth_values = [(a, b) for a, b in auth_values if a >= end]
         pieces.append(self.text(value[plain_from:]))
         return "".join(pieces)
 
