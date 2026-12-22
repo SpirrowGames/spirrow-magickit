@@ -287,6 +287,12 @@ async def test_shared_examples_round_trip_as_one_snapshot(store):
         {"state": "evidence", "read_at": _at(1),
          "evidence": [{"pr": "o/r#1", "route": "owned", "evidence_head": None}]},
         {"state": "evidence", "read_at": _at(1),
+         "evidence": [{"pr": "o/r#1", "route": [], "evidence_head": None}]},
+        {"state": "evidence", "read_at": _at(1),
+         "evidence": [{"pr": "o/r#1", "route": {}, "evidence_head": None}]},
+        {"state": "none", "read_at": "2026-12-21X12:00:00Z", "evidence": []},
+        {"state": "none", "read_at": "2026-12-21T12:00:00.1234567Z", "evidence": []},
+        {"state": "evidence", "read_at": _at(1),
          "evidence": [{"pr": "o/r", "route": "confirmed", "evidence_head": None}]},
         {"state": "evidence", "read_at": _at(1),
          "evidence": [{"pr": "o/r#1", "route": "confirmed"}]},
@@ -294,7 +300,8 @@ async def test_shared_examples_round_trip_as_one_snapshot(store):
          "evidence": [{"pr": "o/r#1", "route": "confirmed", "evidence_head": "xyz"}]},
     ],
     ids=["bad-state", "no-Z", "no-evidence", "evidence-empty", "none-with-evidence",
-         "bad-route", "bad-slug", "head-missing", "head-not-hex"],
+         "bad-route", "route-array", "route-object", "separator-X", "seven-fraction-digits",
+         "bad-slug", "head-missing", "head-not-hex"],
 )
 async def test_a_malformed_record_is_400_and_stores_nothing(store, body):
     response = await _request("PUT", f"/v1/ownership/{P}/{T}/msg-1", body)
@@ -337,6 +344,83 @@ async def test_a_snapshot_with_a_duplicate_key_is_400(store):
     assert await store.last_scan() is None
 
 
+def _snapshot(scan_started_at: str, records: list[dict[str, Any]]) -> dict[str, Any]:
+    return {"schema": 1, "scan_started_at": scan_started_at, "records": records}
+
+
+@pytest.mark.asyncio
+async def test_an_empty_snapshot_over_http_advances_the_generation(store):
+    """``records: []`` is a complete scan of zero open threads, not a no-op."""
+    response = await _request("PUT", "/v1/ownership/snapshot", _snapshot(_at(10), []))
+    assert response.status_code == 200, response.text
+    assert response.json()["record_count"] == 0
+    assert (await store.last_scan())["scan_started_at"] == _at(10)
+    response = await _request("PUT", "/v1/ownership/snapshot", _snapshot(_at(11), []))
+    assert response.status_code == 200, response.text
+    assert response.json()["previous_scan_started_at"] == _at(10)
+    assert (await store.last_scan())["scan_started_at"] == _at(11)
+
+
+@pytest.mark.asyncio
+async def test_a_stale_generation_over_http_is_409_and_changes_nothing(store):
+    await store.apply_snapshot(_at(10), [_snap_rec(P, "msg-1", "none", _at(10, 1))])
+    response = await _request(
+        "PUT", "/v1/ownership/snapshot",
+        _snapshot(_at(10), [{"project": P, **_rec("msg-1", "unread", _at(12))}]),
+    )
+    assert response.status_code == 409
+    assert response.json()["error"] == "stale_generation"
+    assert (await store.last_scan())["scan_started_at"] == _at(10)
+    assert (await _one(store, "msg-1"))["state"] == "none"
+
+
+@pytest.mark.asyncio
+async def test_too_many_records_or_evidence_entries_are_400(store, monkeypatch):
+    monkeypatch.setattr(web, "SNAPSHOT_MAX_RECORDS", 2)
+    monkeypatch.setattr(web, "EVIDENCE_MAX", 1)
+    three = [{"project": P, **_rec(f"msg-{i}", "none", _at(10, 1))} for i in range(3)]
+    response = await _request("PUT", "/v1/ownership/snapshot", _snapshot(_at(10), three))
+    assert response.status_code == 400
+    two_prs = [
+        {"pr": "o/r#1", "route": "confirmed", "evidence_head": None},
+        {"pr": "o/r#2", "route": "confirmed", "evidence_head": None},
+    ]
+    rec = {"project": P, **_rec("msg-1", "evidence", _at(10, 1), evidence=two_prs)}
+    response = await _request("PUT", "/v1/ownership/snapshot", _snapshot(_at(10), [rec]))
+    assert response.status_code == 400
+    response = await _request(
+        "PUT", f"/v1/ownership/{P}/{T}/msg-1",
+        {"state": "evidence", "read_at": _at(10, 1), "evidence": two_prs},
+    )
+    assert response.status_code == 400
+    assert await store.last_scan() is None
+    assert await _one(store, "msg-1") is None
+
+
+@pytest.mark.asyncio
+async def test_a_malformed_later_row_leaves_records_and_generation_unchanged(store):
+    await store.apply_snapshot(_at(10), [_snap_rec(P, "msg-1", "none", _at(10, 1))])
+    good = {"project": P, **_rec("msg-1", "unread", _at(20, 1))}
+    bad = {"project": P, **_rec("msg-2", "none", _at(20, 1)), "state": "maybe"}
+    response = await _request("PUT", "/v1/ownership/snapshot", _snapshot(_at(20), [good, bad]))
+    assert response.status_code == 400
+    assert (await store.last_scan())["scan_started_at"] == _at(10)
+    assert (await _one(store, "msg-1"))["state"] == "none"
+    assert await _one(store, "msg-2") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scan_started_at", ["2026-12-21T12:10:00X", "2026-12-21X12:10:00Z",
+                                             "2026-12-21T12:10:00.1234569Z"])
+async def test_a_malformed_scan_started_at_is_400(store, scan_started_at):
+    response = await _request(
+        "PUT", "/v1/ownership/snapshot",
+        _snapshot(scan_started_at, [{"project": P, **_rec("msg-1", "none", _at(11))}]),
+    )
+    assert response.status_code == 400
+    assert await store.last_scan() is None
+
+
 # --- diagnostic -----------------------------------------------------------------
 
 
@@ -352,8 +436,10 @@ class _FakeAdapter:
         return self._projects
 
     async def list_threads(self, *, project: str, status_filter=None, limit: int = 100, **_: Any) -> Any:
-        assert status_filter == list(web.OPEN_STATUSES)
-        assert limit == web.LIST_LIMIT
+        # Written out, not read from ``web``: narrowing OPEN_STATUSES (e.g.
+        # dropping "parked") must fail here, not move the expectation with it.
+        assert status_filter == ["active", "awaiting_reply", "parked"]
+        assert limit == 1000
         value = self._threads[project]
         if isinstance(value, Exception):
             raise value
@@ -433,3 +519,61 @@ def test_parse_iso_z_compares_as_time_not_text():
     assert core.parse_iso_z("2026-12-21T12:00:00+00:00") is None
     assert core.parse_iso_z(None) is None
     assert core.parse_iso_z("2026-12-21T12:00:00Z") - core.parse_iso_z(_at(0)) == timedelta(0)
+
+
+def test_parse_iso_z_refuses_other_shapes():
+    """Only ``YYYY-MM-DDTHH:MM:SS[.f{1,6}]Z``: ``fromisoformat`` alone would take any
+    separator, and digits past the sixth would be truncated, so two instants
+    (``.1234569`` / ``.1234561``) would compare equal and defeat the strict
+    ``read_at`` / generation ordering."""
+    for bad in (
+        "2026-12-21X12:00:00Z",
+        "2026-12-21 12:00:00Z",
+        "2026-12-21T12:00:00.1234569Z",
+        "2026-12-21T12:00:00.1234561Z",
+        "2026-12-21T12:00Z",
+        "2026-12-21T12:00:00.Z",
+        "2026-12-21T12:00:00z",
+        "20261221T120000Z",
+    ):
+        assert core.parse_iso_z(bad) is None, bad
+    assert core.parse_iso_z("2026-12-21T12:00:00.123456Z") is not None
+    assert core.parse_iso_z("2026-12-21T12:00:00.1Z") is not None
+
+
+@pytest.mark.asyncio
+async def test_six_digit_ordering_is_strict_for_all_three_decisions(store):
+    """One microsecond apart is enough for each ordering decision."""
+    early = "2026-12-21T12:00:00.123456Z"
+    late = "2026-12-21T12:00:00.123457Z"
+    # per-record replacement
+    await store.put_record(P, _rec("msg-1", "unread", early))
+    assert await store.put_record(P, _rec("msg-1", "none", late)) == "replaced"
+    # read before scan
+    with pytest.raises(SnapshotRejected) as exc:
+        await store.apply_snapshot(late, [_snap_rec(P, "msg-2", "none", early)])
+    assert exc.value.reason == "record_read_before_scan"
+    # generation
+    await store.apply_snapshot(early, [])
+    await store.apply_snapshot(late, [])
+    assert (await store.last_scan())["scan_started_at"] == late
+
+
+@pytest.mark.asyncio
+async def test_diagnose_reads_everything_through_one_connection(store, monkeypatch):
+    """Records, total and last_scan come from one read transaction, so a
+    generation committed mid-report cannot be paired with older records."""
+    await store.apply_snapshot(_at(10), [_snap_rec(P, "msg-1", "none", _at(10, 1))])
+    opened = []
+    real = store._connect
+
+    def counting():
+        opened.append(1)
+        return real()
+
+    monkeypatch.setattr(store, "_connect", counting)
+    report = await store.diagnose([(P, T, "msg-1")])
+    assert len(opened) == 1
+    assert report["last_scan"]["scan_started_at"] == _at(10)
+    assert report["stored_record_count"] == 1
+    assert report["missing_count"] == 0

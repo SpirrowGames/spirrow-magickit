@@ -45,6 +45,7 @@ C2 の reader が ``last_msg_id`` と一致する記録を引くだけにする
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable, Iterable
 from datetime import datetime, timezone
 from pathlib import Path
@@ -77,19 +78,28 @@ def _iso_z(value: datetime) -> str:
     )
 
 
+#: 受け付ける時刻の表現: ``YYYY-MM-DDTHH:MM:SS[.f{1,6}]Z``。区切りは ``T``
+#: だけ (``datetime.fromisoformat`` は任意の 1 文字を区切りとして受けるので、
+#: 先にここで形を決める)。小数秒は **6 桁まで**: datetime はマイクロ秒より
+#: 下を切り捨てるので、7 桁以上を受けると別の時刻が同じ値になり、``read_at``
+#: の「より新しいときだけ」と ``read_at < scan_started_at`` の判定を誤る
+#: (PR #216 gate round 1 Obj-2 / Obj-3)。送り手の ``_iso_z`` は 6 桁で出す。
+#: 拒否は ``tests/unit/test_ownership_records.py::
+#: test_parse_iso_z_refuses_other_shapes`` が固定する。
+_ISO_Z_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?Z")
+
+
 def parse_iso_z(value: Any) -> datetime | None:
-    """``...Z`` で終わる ISO 8601 を UTC の aware datetime に。違えば ``None``。
+    """``_ISO_Z_RE`` の形の UTC 時刻を aware datetime に。違えば ``None``。
 
     時刻の比較は文字列ではなくここで得た datetime で行う (桁数の違う小数秒を
     文字列比較すると順序を誤るため)。
     """
-    if not isinstance(value, str) or not value.endswith("Z"):
+    if not isinstance(value, str) or not _ISO_Z_RE.fullmatch(value):
         return None
     try:
         parsed = datetime.fromisoformat(value[:-1] + "+00:00")
     except ValueError:
-        return None
-    if parsed.tzinfo is None:
         return None
     return parsed.astimezone(timezone.utc)
 
@@ -273,18 +283,49 @@ class OwnershipRecordStore:
             **counts,
         }
 
+    @staticmethod
+    async def _read_last_scan(conn: aiosqlite.Connection) -> dict[str, Any] | None:
+        cursor = await conn.execute(
+            "SELECT scan_started_at, received_at, record_count "
+            "FROM ownership_scan_sync WHERE id = 1"
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            return None
+        return {"scan_started_at": row[0], "received_at": row[1], "record_count": row[2]}
+
+    @staticmethod
+    async def _read_records(
+        conn: aiosqlite.Connection, wanted: list[tuple[str, str, str]]
+    ) -> dict[tuple[str, str, str], dict[str, Any]]:
+        """呼び手が持つトランザクションの中で記録を引く。"""
+        found: dict[tuple[str, str, str], dict[str, Any]] = {}
+        for project, thread_id, msg_id in wanted:
+            cursor = await conn.execute(
+                "SELECT state, evidence_json, read_at, stored_at "
+                "FROM ownership_records "
+                "WHERE project = ? AND thread_id = ? AND msg_id = ?",
+                (project, thread_id, msg_id),
+            )
+            row = await cursor.fetchone()
+            if row is None:
+                continue
+            found[(project, thread_id, msg_id)] = {
+                "project": project,
+                "thread_id": thread_id,
+                "msg_id": msg_id,
+                "state": row[0],
+                "evidence": json.loads(row[1]),
+                "read_at": row[2],
+                "stored_at": row[3],
+            }
+        return found
+
     async def last_scan(self) -> dict[str, Any] | None:
         """最後に成功した全件判定 ``{scan_started_at, received_at, record_count}``。未受信なら ``None``。"""
         async with self._connect() as conn:
             await self._create_tables(conn)
-            cursor = await conn.execute(
-                "SELECT scan_started_at, received_at, record_count "
-                "FROM ownership_scan_sync WHERE id = 1"
-            )
-            row = await cursor.fetchone()
-        if row is None:
-            return None
-        return {"scan_started_at": row[0], "received_at": row[1], "record_count": row[2]}
+            return await self._read_last_scan(conn)
 
     async def get_records(
         self, keys: Iterable[tuple[str, str, str]]
@@ -295,33 +336,13 @@ class OwnershipRecordStore:
         書き込みが commit しても、返す集合は一つの時点のもの)。
         """
         wanted = list(dict.fromkeys(keys))
-        found: dict[tuple[str, str, str], dict[str, Any]] = {}
         async with self._connect() as conn:
             await self._create_tables(conn)
             await conn.execute("BEGIN")
             try:
-                for project, thread_id, msg_id in wanted:
-                    cursor = await conn.execute(
-                        "SELECT state, evidence_json, read_at, stored_at "
-                        "FROM ownership_records "
-                        "WHERE project = ? AND thread_id = ? AND msg_id = ?",
-                        (project, thread_id, msg_id),
-                    )
-                    row = await cursor.fetchone()
-                    if row is None:
-                        continue
-                    found[(project, thread_id, msg_id)] = {
-                        "project": project,
-                        "thread_id": thread_id,
-                        "msg_id": msg_id,
-                        "state": row[0],
-                        "evidence": json.loads(row[1]),
-                        "read_at": row[2],
-                        "stored_at": row[3],
-                    }
+                return await self._read_records(conn, wanted)
             finally:
                 await conn.execute("COMMIT")
-        return found
 
     async def diagnose(
         self, open_threads: Iterable[tuple[str, str, str]]
@@ -332,29 +353,40 @@ class OwnershipRecordStore:
         スレッドと ``unread`` のスレッドを別々に数え、ID も返す。最後に
         成功した全件判定と、表の記録の総数 (増え方を測るため、msg-3443
         Obj-7-4) も返す。画面にはまだ繋がない。
+
+        記録・総数・最後の全件判定は 1 connection・1 読み取りトランザクション
+        で読む。別々に読むと、途中で commit した新しい世代の ``last_scan`` と
+        古い世代の記録を組み合わせた、存在しなかった状態を報告し得る
+        (PR #216 gate round 1 Obj-4)。1 connection であることは
+        ``tests/unit/test_ownership_records.py::
+        test_diagnose_reads_everything_through_one_connection`` が固定する。
         """
         keys = list(dict.fromkeys(open_threads))
-        records = await self.get_records(keys)
+        async with self._connect() as conn:
+            await self._create_tables(conn)
+            await conn.execute("BEGIN")
+            try:
+                records = await self._read_records(conn, keys)
+                cursor = await conn.execute("SELECT COUNT(*) FROM ownership_records")
+                (total,) = await cursor.fetchone()  # type: ignore[misc]
+                last_scan = await self._read_last_scan(conn)
+            finally:
+                await conn.execute("COMMIT")
         missing = [f"{p}/{t}" for p, t, m in keys if (p, t, m) not in records]
         unread = [
             f"{p}/{t}"
             for p, t, m in keys
             if records.get((p, t, m), {}).get("state") == STATE_UNREAD
         ]
-        async with self._connect() as conn:
-            await self._create_tables(conn)
-            cursor = await conn.execute("SELECT COUNT(*) FROM ownership_records")
-            (total,) = await cursor.fetchone()  # type: ignore[misc]
         return {
             "open_threads": len(keys),
             "missing_count": len(missing),
             "missing": missing,
             "unread_count": len(unread),
             "unread": unread,
-            "last_scan": await self.last_scan(),
+            "last_scan": last_scan,
             "stored_record_count": int(total),
         }
-
 
 __all__ = [
     "STATES",

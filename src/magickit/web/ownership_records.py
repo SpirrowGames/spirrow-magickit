@@ -51,8 +51,12 @@ router = APIRouter(tags=["ownership"])
 
 _ERROR = "InvalidOwnershipRecordPayload"
 SNAPSHOT_SCHEMA = 1
-#: 一括 PUT 1 回の記録の上限。open スレッドは 2026-12-20 に約 240 件
-#: (msg-3436)。桁が一つ上がっても収まり、無制限の本文は受けない。
+#: 一括 PUT 1 回の **記録の件数** の上限。open スレッドは 2026-12-20 に
+#: 約 240 件 (msg-3436) で、桁が一つ上がっても収まる。これは JSON を読んだ
+#: 後の件数の上限で、本文のバイト数の上限ではない: この経路の
+#: ``read_json_object`` (:mod:`magickit.web.json_body`) は本文の長さを
+#: 制限しない。ID・PR slug の長さは ``_ID_RE`` / ``_PR_SLUG_RE`` の形で
+#: 確かめるだけで、長さの上限は設けていない。
 SNAPSHOT_MAX_RECORDS = 5000
 #: 1 記録の証拠の上限 (1 発言が指す PR の数)。
 EVIDENCE_MAX = 50
@@ -101,7 +105,7 @@ def _validate_evidence(where: str, state: str, evidence: Any) -> tuple[list[dict
         if not isinstance(pr, str) or not _PR_SLUG_RE.fullmatch(pr):
             return None, f"{at}.pr must be 'owner/repo#n'"
         route = item.get("route")
-        if route not in _ROUTES:
+        if not isinstance(route, str) or route not in _ROUTES:
             return None, f"{at}.route must be one of {sorted(_ROUTES)}"
         if "evidence_head" not in item:
             return None, f"{at}.evidence_head is required (7-40 hex or null)"
@@ -119,7 +123,7 @@ def _validate_record(where: str, body: dict[str, Any]) -> tuple[dict[str, Any] |
         return None, f"{where}.state must be one of {sorted(STATES)}"
     read_at = body.get("read_at")
     if parse_iso_z(read_at) is None:
-        return None, f"{where}.read_at must be an ISO 8601 UTC timestamp ending in 'Z'"
+        return None, f"{where}.read_at must be a UTC timestamp YYYY-MM-DDTHH:MM:SS[.ffffff]Z (at most 6 fractional digits)"
     evidence, why = _validate_evidence(where, state, body.get("evidence"))
     if evidence is None:
         return None, why
@@ -144,7 +148,7 @@ async def put_ownership_snapshot(request: Request) -> JSONResponse:
     scan_started_at = body.get("scan_started_at")
     if parse_iso_z(scan_started_at) is None:
         return bad_request(
-            _ERROR, "scan_started_at must be an ISO 8601 UTC timestamp ending in 'Z'"
+            _ERROR, "scan_started_at must be a UTC timestamp YYYY-MM-DDTHH:MM:SS[.ffffff]Z (at most 6 fractional digits)"
         )
     rows = body.get("records")
     if not isinstance(rows, list):
