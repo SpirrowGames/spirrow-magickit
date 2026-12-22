@@ -106,7 +106,7 @@ def test_sudoers_summary_never_echoes_arguments(tmp_path):
     etc = _fake_etc(tmp_path)
     (etc / "sudoers.d" / "tricky").write_text(
         f"ops ALL=(root) NOPASSWD:/usr/bin/a {SECRET}, (svc) SETENV: sha256:abc /usr/bin/b {SECRET}, \\\n"
-        f"    !/usr/bin/c {SECRET}, weird={SECRET}\n"
+        f"    !/usr/bin/c {SECRET}\n"
         "@include /etc/elsewhere\n"
     )
     (etc / "sudoers.d" / "skipped.conf").write_text(f"x ALL=(root) /usr/bin/z {SECRET}\n")
@@ -120,11 +120,79 @@ def test_sudoers_summary_never_echoes_arguments(tmp_path):
     assert SECRET not in proc.stdout and SECRET not in proc.stderr
     rows = json.loads(proc.stdout)["sudoers"]
     ops = next(r for r in rows if r.get("user") == "ops")
-    assert ops["command_paths"] == ["/usr/bin/a", "/usr/bin/b", "!/usr/bin/c", "unparsed"]
+    assert ops["command_paths"] == ["/usr/bin/a", "/usr/bin/b", "!/usr/bin/c"]
     # An include this summary does not follow blocks a passing P1.
     assert {"file": str(etc / "sudoers.d" / "tricky"), "error": "include-not-followed"} in rows
     assert proc.returncode == 3
     assert not any(r.get("user") == "x" for r in rows)
+
+
+def _sudoers_rows(tmp_path, body):
+    etc = _fake_etc(tmp_path)
+    (etc / "sudoers.d" / "case").write_text(body)
+    cfg = tmp_path / "c.json"
+    cfg.write_text("{}")
+    proc = subprocess.run(
+        [sys.executable, "-I", "-S", str(SCRIPT), "--config", str(cfg),
+         "--proc", str(_fake_proc(tmp_path)), "--etc", str(etc)],
+        capture_output=True, text=True,
+    )
+    rows = [r for r in json.loads(proc.stdout)["sudoers"]
+            if r["file"] == str(etc / "sudoers.d" / "case")]
+    return proc, rows
+
+
+@pytest.mark.parametrize("body, error", [
+    # #218 r1 objection 1: an escaped comma must not turn an argument into a "path".
+    ("ops ALL=/usr/bin/tool prefix\\,/private/" + SECRET + "\n", "unsupported-escape"),
+    # objection 2: numeric ids in the user and Runas positions.
+    ("#1000 ALL=/usr/bin/systemctl\n", "unsupported-numeric-id"),
+    ("ops ALL=(#1000) /usr/bin/systemctl\n", "unsupported-numeric-id"),
+    # objection 3: several users, several host clauses, an unparsed command.
+    ("alice, bob ALL=/usr/bin/id\n", "unsupported-user-spec"),
+    ("ops ALL=/usr/bin/a : web=/usr/bin/b\n", "unsupported-host-clauses"),
+    ("ops ALL=" + SECRET.lower() + "\n", "unparsed-command"),
+])
+def test_unsupported_sudoers_syntax_is_an_error_row(tmp_path, body, error):
+    proc, rows = _sudoers_rows(tmp_path, body)
+    assert rows == [{"file": rows[0]["file"], "error": error}]
+    assert SECRET not in proc.stdout and SECRET.lower() not in proc.stdout
+    assert proc.returncode == 3
+
+
+def test_an_unresolved_user_filter_is_not_widened_to_every_process(tmp_path):
+    # #218 r1 objection 4.
+    proc = _run(tmp_path, {"users": ["no-such-service-account-x"]})
+    report = json.loads(proc.stdout)
+    assert report["processes"] == []
+    assert report["unresolved_users"] == ["no-such-service-account-x"]
+    assert proc.returncode == 3
+
+
+def test_a_substitute_proc_tree_is_never_judged(tmp_path):
+    # #218 r1 objection 9: the CLI fixture tree gives unknown, not a verdict.
+    proc = _run(tmp_path, {"access": [{"pid": 4242, "path": "/etc/hostname"}]})
+    assert json.loads(proc.stdout)["access"][0]["reason"] == "proc-overridden"
+
+
+def test_a_relative_path_is_unknown():
+    # #218 r1 objection 5.
+    assert _inventory_module().judge(Path("/proc"), os.getpid(), "config/key") == {
+        "verdict": "unknown", "reason": "relative-path"}
+
+
+@pytest.mark.parametrize("status", [
+    "Uid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\nGroups:\t\n",
+    "Uid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\nCapEff:\t0\n",
+    "Uid:\t1000\nGid:\t1000\nGroups:\t\nCapEff:\t0\n",
+    "Uid:\t1000\t1000\t1000\tx\nGid:\t1000\t1000\t1000\t1000\nGroups:\t\nCapEff:\t0\n",
+])
+def test_incomplete_status_is_unknown(tmp_path, status):
+    # #218 r1 objection 8: missing CapEff, missing Groups, short or non-numeric ids.
+    proc = _fake_proc(tmp_path)
+    (proc / "4242" / "status").write_text(status)
+    st, why = _inventory_module()._plain(proc, 4242, {})
+    assert st is None and why == "status-incomplete"
 
 
 # --- the privileged access judgement (#207 round 1 finding 19) -------------

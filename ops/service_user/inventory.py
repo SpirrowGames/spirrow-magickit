@@ -166,6 +166,23 @@ def _logical_lines(text: str) -> list[str]:
     return out
 
 
+_PRINCIPAL = re.compile(r"^%?[A-Za-z_][A-Za-z0-9_.-]*$")
+
+
+def _user_spec(raw: str) -> tuple[str, str]:
+    """The line without its comment, or an error reason.
+
+    A backslash escape (``\\,``) or a numeric id (``#1000``) is not
+    supported: either would make the split below wrong, so the line becomes
+    an error row instead of names (#218 r1 objections 1, 2).
+    """
+    if "\\" in raw:
+        return "", "unsupported-escape"
+    if re.search(r"#-?[0-9]", raw):
+        return "", "unsupported-numeric-id"
+    return raw.split("#", 1)[0].strip(), ""
+
+
 def sudoers_summary(files: list[Path], covered_dirs: set[str]) -> list[dict]:
     """User and command names per user spec. Never the raw line or arguments.
 
@@ -187,15 +204,29 @@ def sudoers_summary(files: list[Path], covered_dirs: set[str]) -> list[dict]:
                         and parts[1] in covered_dirs):
                     rows.append({"file": str(f), "error": "include-not-followed"})
                 continue
-            line = raw.split("#", 1)[0].strip()
+            line, why = _user_spec(raw)
+            if why:
+                rows.append({"file": str(f), "error": why})
+                continue
             if not line or line.startswith(("Defaults", "Cmnd_Alias", "User_Alias",
                                              "Host_Alias", "Runas_Alias")):
                 continue
-            if "=" not in line:
+            head, _, commands = line.partition("=")
+            words = head.split()
+            # Only "USER HOST=CMDS" with one user and one host clause is
+            # summarised; anything else is an error row that blocks P1, never
+            # a partial mapping (#212 #218 r1 objections 2, 3).
+            if len(words) != 2 or not _PRINCIPAL.match(words[0]) or "," in head:
+                rows.append({"file": str(f), "error": "unsupported-user-spec"})
                 continue
-            who = line.split()[0]
-            commands = line.split("=", 1)[1]
+            if "=" in commands:
+                rows.append({"file": str(f), "error": "unsupported-host-clauses"})
+                continue
+            who = words[0]
             names = [_command_name(cmd) for cmd in commands.split(",") if cmd.strip()]
+            if not names or "unparsed" in names:
+                rows.append({"file": str(f), "error": "unparsed-command"})
+                continue
             rows.append({"file": str(f), "user": who, "command_paths": names})
     return rows
 
@@ -244,16 +275,33 @@ def group_facts(names: list[str]) -> list[dict]:
 # --- access judgement ------------------------------------------------------
 
 
+def _complete_status(st: dict) -> bool:
+    """Four numeric Uid and Gid values, one hex CapEff, a numeric Groups line.
+
+    Missing evidence is never read as the safe default (#218 r1 objection 8).
+    """
+    try:
+        return (len(st.get("Uid", ())) == 4 and len(st.get("Gid", ())) == 4
+                and all(x.isdigit() for x in (*st["Uid"], *st["Gid"]))
+                and len(st.get("CapEff", ())) == 1
+                and re.fullmatch(r"[0-9a-fA-F]+", st["CapEff"][0]) is not None
+                and "Groups" in st and all(x.isdigit() for x in st["Groups"]))
+    except (TypeError, AttributeError):
+        return False
+
+
 def _plain(proc: Path, pid: int, me: dict) -> tuple[dict | None, str]:
     try:
         st = _status(proc, pid)
     except OSError:
         return None, "process-gone"
+    if not _complete_status(st):
+        return None, "status-incomplete"
     if len(set(st["Uid"])) != 1 or len(set(st["Gid"])) != 1:
         return None, "uid-or-gid-values-differ"
     if int(st["Uid"][0]) == 0:
         return None, "root"
-    if int(st.get("CapEff", ["0"])[0], 16) != 0:
+    if int(st["CapEff"][0], 16) != 0:
         return None, "capabilities"
     for ns in ("user", "pid", "mnt"):
         try:
@@ -281,6 +329,13 @@ def _plain(proc: Path, pid: int, me: dict) -> tuple[dict | None, str]:
 
 
 def judge(proc: Path, pid: int, path: str) -> dict:
+    # A real credential transition is never judged against a substitute
+    # process tree (#218 r1 objection 9); a relative path would resolve in
+    # the inspector's directory, not the target's (objection 5).
+    if proc != PROC:
+        return {"verdict": "unknown", "reason": "proc-overridden"}
+    if not os.path.isabs(path):
+        return {"verdict": "unknown", "reason": "relative-path"}
     if os.geteuid() != 0:
         return {"verdict": "unknown", "reason": "inspector-not-root"}
     me: dict = {ns: os.readlink(f"/proc/self/ns/{ns}") for ns in ("user", "pid", "mnt")}
@@ -294,7 +349,7 @@ def judge(proc: Path, pid: int, path: str) -> dict:
     if st is None:
         return {"verdict": "unknown", "reason": why}
     uid, gid = int(st["Uid"][0]), int(st["Gid"][0])
-    groups = [int(x) for x in st.get("Groups", [])]
+    groups = [int(x) for x in st["Groups"]]
     r, w = os.pipe()
     child = os.fork()
     if child == 0:  # pragma: no cover - needs root
@@ -348,10 +403,17 @@ def judge(proc: Path, pid: int, path: str) -> dict:
 
 
 def run(config: dict, proc: Path = PROC, etc: Path = Path("/etc")) -> tuple[dict, int]:
-    uids = {pwd.getpwnam(u).pw_uid for u in config.get("users", []) if _has_user(u)}
+    # An absent filter means every process; a requested account that does not
+    # resolve is reported and blocks P1, never widened to every process
+    # (#218 r1 objection 4).
+    requested = config.get("users")
+    unresolved = [u for u in requested or [] if not _has_user(u)]
+    uids = None if requested is None else {
+        pwd.getpwnam(u).pw_uid for u in requested if _has_user(u)}
     sudoers_files, sudoers_errors = _sudoers_files(etc)
     report = {
-        "processes": processes(proc, uids or None),
+        "processes": processes(proc, uids),
+        "unresolved_users": unresolved,
         "paths": path_facts(config.get("paths", [])),
         "sudoers": sudoers_errors + sudoers_summary(
             sudoers_files, {"/etc/sudoers.d", str(etc / "sudoers.d")}),
@@ -362,7 +424,7 @@ def run(config: dict, proc: Path = PROC, etc: Path = Path("/etc")) -> tuple[dict
     exit_code = 0
     # A failed inspection stays visible and blocks a passing P1 (round 11
     # advisory 2): an unreadable path or sudoers file is not "nothing there".
-    if any("error" in row for row in (*report["paths"], *report["sudoers"])):
+    if unresolved or any("error" in row for row in (*report["paths"], *report["sudoers"])):
         exit_code = 3
     for pair in config.get("access", []):
         pids = [pair["pid"]] if "pid" in pair else [
