@@ -107,15 +107,33 @@ def _bindings(body_owner: ast.AST, params: dict[str, str] | None = None) -> dict
         elif isinstance(node, ast.Lambda):
             continue
         elif isinstance(node, _COMPS):
-            for sub in ast.walk(node):
-                if isinstance(sub, ast.NamedExpr) and isinstance(sub.target, ast.Name):
-                    add(sub.target.id, None)
+            for name in _walrus_targets(node):
+                add(name, None)
             continue
         elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
             add(node.id, None)
         elif isinstance(node, ast.alias):
             continue
         todo.extend(ast.iter_child_nodes(node))
+    return out
+
+
+def _walrus_targets(node: ast.AST) -> list[str]:
+    """Names a walrus inside a comprehension binds in the enclosing scope.
+
+    A lambda body is its own scope, so a walrus there binds nothing here
+    (#218 r3 objection 3); the lambda's defaults are still evaluated here.
+    """
+    out: list[str] = []
+    todo = [node]
+    while todo:
+        sub = todo.pop()
+        if isinstance(sub, ast.NamedExpr) and isinstance(sub.target, ast.Name):
+            out.append(sub.target.id)
+        if isinstance(sub, ast.Lambda):
+            todo.extend(d for d in (*sub.args.defaults, *sub.args.kw_defaults) if d is not None)
+            continue
+        todo.extend(ast.iter_child_nodes(sub))
     return out
 
 
@@ -214,13 +232,18 @@ def call_sites_in(source: str, rel: str) -> Counter:
             self.visit(gens[0].iter)
             binds: dict[str, set] = {}
             for g in gens:
+                # Only Store names are bound: ``subprocess.result`` or
+                # ``values[...]`` as a target binds nothing (#218 r3 objection 2).
                 for sub in ast.walk(g.target):
-                    if isinstance(sub, ast.Name):
+                    if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
                         binds.setdefault(sub.id, set()).add(None)
             push("<comp>", binds, "comp")
             for i, g in enumerate(gens):
                 if i:
                     self.visit(g.iter)
+                # The target's own expressions (a subscript, an attribute's
+                # receiver) run in the comprehension scope.
+                self.visit(g.target)
                 for cond in g.ifs:
                     self.visit(cond)
             for part in ("elt", "key", "value"):
@@ -248,6 +271,11 @@ def call_sites_in(source: str, rel: str) -> Counter:
             return False
 
         def visit_Attribute(self, node):
+            # An assigned attribute (``subprocess.result = ...``) is no
+            # reference to a spawner; only its receiver is evaluated.
+            if not isinstance(node.ctx, ast.Load):
+                self.visit(node.value)
+                return
             if not self._maybe_reference(node):
                 self.generic_visit(node)
 
@@ -336,6 +364,22 @@ def test_a_comprehension_target_does_not_shadow_the_enclosing_import():
 
 def test_a_call_inside_a_comprehension_counts_for_the_enclosing_function():
     source = "import subprocess\ndef f():\n    [subprocess.run([x]) for x in 'ab']\n"
+    assert call_sites_in(source, "x.py") == {("x.py", "f"): 1}
+
+
+@pytest.mark.parametrize("source", [
+    # #218 r3 objection 2: a subscript target executes its expression, and an
+    # attribute target binds nothing.
+    ("import subprocess\ndef f():\n    values = {}\n"
+     "    return [x for values[subprocess.run(['true']).returncode] in [1] for x in [1]]\n"),
+    ("import subprocess\ndef f():\n"
+     "    return [subprocess.run(['true']) for subprocess.result in [1]]\n"),
+    # objection 3: a walrus inside a lambda binds in the lambda only.
+    ("import subprocess\ndef f():\n"
+     "    values = [(lambda: (subprocess := 1))() for _ in range(1)]\n"
+     "    subprocess.run(['true'])\n"),
+])
+def test_comprehension_targets_and_lambdas_do_not_hide_a_call(source):
     assert call_sites_in(source, "x.py") == {("x.py", "f"): 1}
 
 

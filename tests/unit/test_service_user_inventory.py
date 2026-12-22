@@ -246,8 +246,39 @@ def test_a_discovery_snapshot_spanning_a_pid_reuse_is_not_judged(tmp_path, monke
 def test_reaping_gives_up_on_a_child_that_never_exits(monkeypatch):
     # #218 r2 objection 3: a child that stays unreaped does not block the parent.
     mod = _inventory_module()
-    monkeypatch.setattr(mod.os, "waitpid", lambda pid, flags: (0, 0))
+    flags_seen = []
+
+    def waitpid(pid, flags):
+        flags_seen.append(flags)
+        return (0, 0)
+
+    monkeypatch.setattr(mod.os, "waitpid", waitpid)
     assert mod._reap(12345, 0.2) is False
+    # r3 advisory 4: every wait is non-blocking.
+    assert flags_seen and all(f == os.WNOHANG for f in flags_seen)
+
+
+def test_a_discovery_whose_second_read_fails_is_not_verified(tmp_path, monkeypatch):
+    # #218 r3 objection 1: the process exits between the two starttime reads.
+    mod = _inventory_module()
+    proc = _fake_proc(tmp_path)
+    reads = []
+
+    def starttime(_proc, _pid):
+        reads.append(1)
+        if len(reads) > 1:
+            raise FileNotFoundError
+        return "777"
+
+    monkeypatch.setattr(mod, "_starttime", starttime)
+    monkeypatch.setattr(mod, "judge", lambda *a: pytest.fail("judged an unverified snapshot"))
+    report, code = mod.run(
+        {"access": [{"unit": "spirrow-magickit.service", "path": "/etc/hostname"}]},
+        proc, _fake_etc(tmp_path))
+    row = next(r for r in report["processes"] if r["pid"] == 4242)
+    assert row["starttime"] is None and row["snapshot"] == "inconsistent"
+    assert report["access"][0]["reason"] == "discovery-inconsistent"
+    assert code == 3
 
 
 # --- the privileged access judgement (#207 round 1 finding 19) -------------

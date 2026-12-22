@@ -104,7 +104,7 @@ def processes(proc: Path, uids: set[int] | None) -> list[dict]:
                 exe = os.path.realpath(entry / "exe")
             except OSError:
                 exe = None
-            rows.append({
+            row = {
                 "pid": int(entry.name),
                 "ppid": int(st["PPid"][0]) if st.get("PPid") else None,
                 "uid": [int(x) for x in st["Uid"]],
@@ -114,10 +114,17 @@ def processes(proc: Path, uids: set[int] | None) -> list[dict]:
                 "cgroup": _cgroup(proc, entry.name),
                 "exe": exe,
                 "starttime": first,
-            })
-            if _starttime(proc, entry.name) != first:
-                rows[-1]["starttime"] = None
-                rows[-1]["snapshot"] = "inconsistent"
+            }
+            # A second read that fails (the process exited) is as unverified
+            # as one that differs (#218 r3 objection 1).
+            try:
+                second = _starttime(proc, entry.name)
+            except (OSError, IndexError):
+                second = None
+            if second != first:
+                row["starttime"] = None
+                row["snapshot"] = "inconsistent"
+            rows.append(row)
         except (OSError, KeyError, ValueError):
             continue
     return rows
