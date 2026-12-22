@@ -222,7 +222,9 @@ def sudoers_summary(files: list[Path], covered_dirs: set[str]) -> list[dict]:
             if len(words) != 2 or not _PRINCIPAL.match(words[0]) or "," in head:
                 rows.append({"file": str(f), "error": "unsupported-user-spec"})
                 continue
-            if "=" in commands:
+            # ``: HOST =`` starts a second host clause; an ``=`` inside an
+            # argument (``--token=x``) does not.
+            if re.search(r":\s*[^\s,:=()!]+\s*=", commands):
                 rows.append({"file": str(f), "error": "unsupported-host-clauses"})
                 continue
             who = words[0]
