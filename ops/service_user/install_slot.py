@@ -232,6 +232,46 @@ def check_trusted_dir(path: Path, owner_uid: int = ROOT_UID, chain_from: Path = 
             raise Refused(f"{current} is group- or other-writable")
 
 
+def check_service_traversable(path: Path, chain_from: Path = Path("/")) -> None:
+    """The dedicated service user can reach ``path``: ``chain_from`` and every
+    directory below it down to ``path`` carry the other-execute bit (PR #212
+    round 2 finding 2). ``check_trusted_dir`` proves nobody else can write
+    the chain; this proves the service user, who is neither its owner nor
+    assumed to be in its group, can traverse it. Applied only to the
+    service-facing slots directory: the mirror, wheel cache and installer
+    stay private. Pinned by
+    ``tests/unit/test_service_user_installer.py::test_an_untraversable_slots_chain_is_refused``.
+    """
+    try:
+        rel = path.relative_to(chain_from)
+    except ValueError as exc:
+        raise Refused(f"{path} is not below {chain_from}") from exc
+    current = chain_from
+    for part in ("", *rel.parts):
+        current = current / part if part else current
+        try:
+            st = current.lstat()
+        except OSError as exc:
+            raise Refused(f"cannot stat {current}: {exc}") from exc
+        if not st.st_mode & 0o001:
+            raise Refused(f"{current} is not traversable by other users; the service user cannot reach its slots")
+
+
+def _refuse_walk_error(exc: OSError) -> None:
+    raise Refused(f"cannot list {exc.filename}: {exc}") from exc
+
+
+def walk_all(top: Path):
+    """``os.walk`` that refuses instead of skipping a directory it cannot list.
+
+    Plain ``os.walk`` drops a ``scandir`` failure silently, so a trust check
+    or an inventory built on it would treat an unlisted subtree as inspected
+    (PR #212 round 2 finding 1). Pinned by
+    ``tests/unit/test_service_user_installer.py::test_a_listing_failure_stops_every_recursive_check``.
+    """
+    return os.walk(top, onerror=_refuse_walk_error)
+
+
 def check_trusted_file(path: Path, owner_uid: int = ROOT_UID) -> None:
     st = path.lstat()
     if not stat.S_ISREG(st.st_mode) or st.st_uid != owner_uid or st.st_mode & 0o022:
@@ -376,7 +416,7 @@ def verify_site_packages(site: Path, plan: dict[str, tuple[bytes, bool, str]]) -
     §E4 5).
     """
     seen: set[str] = set()
-    for dirpath, dirnames, filenames in os.walk(site):
+    for dirpath, dirnames, filenames in walk_all(site):
         for name in dirnames + filenames:
             if stat.S_ISLNK(Path(dirpath, name).lstat().st_mode):
                 raise Refused(f"symlink in site-packages: {Path(dirpath, name)}")
@@ -438,7 +478,7 @@ def check_mirror(mirror: Path, owner_uid: int = ROOT_UID, chain_from: Path = Pat
     """
     check_trusted_dir(mirror, owner_uid, chain_from)
     check_trusted_file(mirror / "config", owner_uid)
-    for dirpath, dirnames, filenames in os.walk(mirror):
+    for dirpath, dirnames, filenames in walk_all(mirror):
         for name in [*dirnames, *filenames]:
             full = Path(dirpath, name)
             st = full.lstat()
@@ -539,7 +579,7 @@ def check_final_slot(slot: Path, base_python: Path, owner_uid: int) -> dict[str,
     """
     base_real = str(Path(os.path.realpath(base_python)))
     digests: dict[str, str] = {}
-    for dirpath, dirnames, filenames in os.walk(slot):
+    for dirpath, dirnames, filenames in walk_all(slot):
         for name in [*dirnames, *filenames, ""]:
             full = Path(dirpath, name) if name else Path(dirpath)
             rel = full.relative_to(slot).as_posix()
@@ -590,6 +630,7 @@ def install(
     """
     for p in (mirror, slots, wheels):
         check_trusted_dir(p, owner_uid, chain_from)
+    check_service_traversable(slots, chain_from)
     check_mirror(mirror, owner_uid, chain_from)
     base_python = Path(os.path.realpath(base_python))
     cwd_real = Path(os.path.realpath(Path.cwd()))
@@ -681,9 +722,11 @@ def check_installed_slot(slot: Path, sha: str, base_python: Path, owner_uid: int
     digests = check_final_slot(slot, base_python, owner_uid)
     digests.pop(RECORD_NAME, None)
     recorded = json.loads((slot / RECORD_NAME).read_text(encoding="utf-8")).get("file_sha256")
-    if not isinstance(recorded, dict) or digests != recorded:
-        changed = sorted(set(digests) ^ set(recorded or {})) or sorted(
-            k for k in digests if digests[k] != (recorded or {}).get(k))
+    if not isinstance(recorded, dict):
+        raise Refused(f"{slot}/{RECORD_NAME} has no file_sha256 inventory")
+    if digests != recorded:
+        changed = sorted(set(digests) ^ set(recorded)) or sorted(
+            k for k in digests if digests[k] != recorded.get(k))
         raise Refused(f"{slot} differs from its {RECORD_NAME}: {changed[:5]}")
 
 
@@ -718,6 +761,7 @@ def switch(
     check_unit_name(user, "user")
     check_unit_name(group, "group")
     check_trusted_dir(slots, owner_uid, chain_from)
+    check_service_traversable(slots, chain_from)
     check_trusted_dir(dropin.parent, owner_uid, chain_from)
     slot = slots / sha
     check_unit_safe_path(slot)

@@ -387,6 +387,9 @@ def _published_slot(slots: Path, sha: str = SHA) -> Path:
 
 
 def _switch(tmp_path, slots, **over):
+    # pytest creates tmp_path as 0700; it is the chain root here, as / is in
+    # production, so it must be traversable like / is.
+    os.chmod(tmp_path, 0o755)
     kw = dict(sha=SHA, slots=slots, dropin=tmp_path / "d.conf", unit="m.service", user="u",
               group="g", base_python=BASE, owner_uid=os.getuid(), chain_from=tmp_path)
     kw.update(over)
@@ -514,6 +517,96 @@ def test_switch_refuses_account_names_systemd_would_misread(tmp_path, monkeypatc
 
 
 @POSIX
+def test_switch_refuses_a_malformed_inventory_with_a_refusal(tmp_path, monkeypatch):
+    """PR #212 round 2 advisory 3: a non-dict inventory is a structured refusal."""
+    slots = tmp_path / "slots"
+    slots.mkdir(mode=0o755)
+    slot = _published_slot(slots)
+    (slot / inst.RECORD_NAME).write_text(json.dumps({"sha": SHA, "file_sha256": 1}))
+    sc = _Systemctl()
+    monkeypatch.setattr(inst, "_run", sc)
+    with pytest.raises(inst.Refused, match="no file_sha256 inventory"):
+        _switch(tmp_path, slots)
+    assert sc.calls == [] and not (tmp_path / "d.conf").exists()
+
+
+def _close_slots(tmp_path, slots):
+    os.chmod(slots, 0o700)
+
+
+def _close_an_ancestor(tmp_path, slots):
+    os.chmod(tmp_path / "opt", 0o700)
+
+
+@POSIX
+@pytest.mark.parametrize("close", [_close_slots, _close_an_ancestor], ids=["slots-0700", "ancestor-0700"])
+def test_an_untraversable_slots_chain_is_refused(tmp_path, monkeypatch, close):
+    """PR #212 round 2 finding 2: a slots directory, or any directory above it,
+    that the service user cannot traverse is refused before the drop-in changes."""
+    slots = tmp_path / "opt" / "slots"
+    slots.mkdir(parents=True, mode=0o755)
+    _published_slot(slots)
+    os.chmod(tmp_path, 0o755)
+    inst.check_service_traversable(slots, tmp_path)
+    close(tmp_path, slots)
+    sc = _Systemctl()
+    monkeypatch.setattr(inst, "_run", sc)
+    with pytest.raises(inst.Refused, match="not traversable by other users"):
+        inst.switch(sha=SHA, slots=slots, dropin=tmp_path / "d.conf", unit="m.service", user="u",
+                    group="g", base_python=BASE, owner_uid=os.getuid(), chain_from=tmp_path)
+    assert sc.calls == [] and not (tmp_path / "d.conf").exists()
+
+
+def _failing_scandir(monkeypatch, victim: Path):
+    """``os.scandir`` fails, as an I/O error would, for ``victim`` only."""
+    real = os.scandir
+
+    def scandir(path="."):
+        if os.path.abspath(os.fspath(path)) == os.path.abspath(victim):
+            raise OSError(5, "Input/output error", os.fspath(path))
+        return real(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+
+
+def test_a_listing_failure_stops_every_recursive_check(tmp_path, monkeypatch):
+    """PR #212 round 2 finding 1: a nested directory that cannot be listed
+    stops the walk with a refusal; plain ``os.walk`` would skip it."""
+    (tmp_path / "a" / "b").mkdir(parents=True)
+    (tmp_path / "a" / "b" / "hidden").write_text("x")
+    _failing_scandir(monkeypatch, tmp_path / "a" / "b")
+    assert "hidden" not in [n for _, _, fs in os.walk(tmp_path) for n in fs]
+    with pytest.raises(inst.Refused, match="cannot list"):
+        list(inst.walk_all(tmp_path))
+
+
+def test_site_packages_reverification_refuses_an_unlisted_directory(tmp_path, monkeypatch):
+    site = tmp_path / "site"
+    (site / "dep").mkdir(parents=True)
+    (site / "dep" / "__init__.py").write_bytes(b"V = 1\n")
+    plan = {"dep/__init__.py": (b"V = 1\n", False, "dep-1")}
+    inst.verify_site_packages(site, plan)
+    _failing_scandir(monkeypatch, site / "dep")
+    with pytest.raises(inst.Refused, match="cannot list"):
+        inst.verify_site_packages(site, plan)
+
+
+@POSIX
+def test_slot_checks_refuse_an_unlisted_directory(tmp_path, monkeypatch):
+    slots = tmp_path / "slots"
+    slots.mkdir(mode=0o755)
+    slot = _published_slot(slots)
+    _failing_scandir(monkeypatch, slot / "src")
+    with pytest.raises(inst.Refused, match="cannot list"):
+        inst.check_final_slot(slot, BASE, os.getuid())
+    sc = _Systemctl()
+    monkeypatch.setattr(inst, "_run", sc)
+    with pytest.raises(inst.Refused, match="cannot list"):
+        _switch(tmp_path, slots)
+    assert sc.calls == [] and not (tmp_path / "d.conf").exists()
+
+
+@POSIX
 def test_switch_refuses_a_staging_directory(tmp_path, monkeypatch):
     slots = tmp_path / "slots"
     slots.mkdir(mode=0o755)
@@ -604,6 +697,7 @@ def _repo_with_one_dep(tmp_path, *, app_init="", dep_files=None):
     (wheels / "dep-1-py3-none-any.whl").write_bytes(wheel)
     slots = tmp_path / "slots"
     slots.mkdir(mode=0o755)
+    os.chmod(tmp_path, 0o755)  # the chain root of slots, as / is in production
     return sha, mirror, wheels, slots
 
 
@@ -717,6 +811,29 @@ def test_a_refused_install_publishes_nothing(tmp_path, monkeypatch):
     (wheels / "dep-1-py3-none-any.whl").write_bytes(good)
     inst.install(**kw)
     inst.check_complete_slot(slots / sha, sha, os.getuid())
+
+
+@E2E
+def test_a_mirror_whose_refs_cannot_be_listed_is_refused(tmp_path, monkeypatch):
+    """PR #212 round 2 finding 1: an unlisted refs/heads is not taken as inspected."""
+    _, mirror, _, _ = _repo_with_one_dep(tmp_path)
+    (mirror / "refs" / "heads").mkdir(exist_ok=True)
+    inst.check_mirror(mirror, os.getuid(), tmp_path)
+    _failing_scandir(monkeypatch, mirror / "refs" / "heads")
+    with pytest.raises(inst.Refused, match="cannot list"):
+        inst.check_mirror(mirror, os.getuid(), tmp_path)
+
+
+@E2E
+def test_install_refuses_a_slots_directory_the_service_user_cannot_reach(tmp_path, monkeypatch):
+    """PR #212 round 2 finding 2: nothing is published into an untraversable slots."""
+    sha, mirror, wheels, slots = _repo_with_one_dep(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    os.chmod(slots, 0o700)
+    with pytest.raises(inst.Refused, match="not traversable by other users"):
+        inst.install(sha=sha, mirror=mirror, slots=slots, wheels=wheels,
+                     base_python=Path(sys.executable), owner_uid=os.getuid(), chain_from=tmp_path)
+    assert list(slots.iterdir()) == []
 
 
 @E2E
