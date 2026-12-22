@@ -31,6 +31,7 @@ from starlette.applications import Starlette
 from starlette.responses import Response
 from starlette.routing import Mount, Route
 
+from magickit.adapters import mcp_base as mcp_base_mod
 from magickit.adapters import prismind as prismind_mod
 from magickit.adapters import prismind_transport as pt
 from magickit.adapters.prismind import PRINCIPAL_META_KEY, REQUEST_ID_META_KEY
@@ -317,3 +318,70 @@ async def test_unreadable_peer_on_the_get_keeps_its_cause(monkeypatch, fixture_s
     assert any(isinstance(c, OSError) and "SO_PEERCRED" in str(c) for c in causes)
     assert posts == []
     assert inner.tcp_requests == 0
+
+
+class _FailingUnixInner(httpcore.AsyncNetworkBackend):
+    """Every "Unix socket" connect fails with the injected error."""
+
+    def __init__(self, error: OSError) -> None:
+        self._error = error
+        self.unix_paths: list[str] = []
+        self.tcp_requests = 0
+
+    async def connect_unix_socket(self, path, timeout=None, socket_options=None):
+        self.unix_paths.append(path)
+        raise self._error
+
+    async def connect_tcp(self, *a, **kw):  # pragma: no cover - must not be reached
+        self.tcp_requests += 1
+        raise AssertionError("the adapter asked for a TCP connection")
+
+    async def sleep(self, seconds):
+        await asyncio.sleep(seconds)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        FileNotFoundError(2, "No such file or directory", SOCK_PATH),
+        ConnectionRefusedError(111, "Connection refused"),
+    ],
+    ids=["socket_missing", "connection_refused"],
+)
+async def test_failed_uds_connect_does_not_fall_back_to_tcp(monkeypatch, error):
+    """Q-2d: the UDS connect itself fails, and no TCP connection follows.
+
+    T-magickit-asserts-prismind-principal msg-3070 forbids a TCP fallback.
+    Both TCP routes are watched (round 28 Obj-28-1): the inner backend's
+    ``connect_tcp`` (a TCP dial inside the UDS transport) and the base
+    adapter's TCP ``sse_client`` (a separate TCP client built after the
+    failure). The injected error must be what ended the call, so a refusal
+    before any connect, or an unrelated later failure, cannot pass
+    (Obj-28-2). Retrying the same UDS endpoint is not forbidden, so only
+    "at least one UDS attempt" is asserted (Obj-28-3).
+    """
+    inner = _FailingUnixInner(error)
+    monkeypatch.setattr(pt, "_default_inner_backend", lambda: inner)
+    monkeypatch.setattr(pt, "read_peer_uid", lambda sock: PEER_UID)
+    tcp_clients: list[str] = []
+
+    def tcp_sse_client(url, *a, **kw):
+        tcp_clients.append(url)
+        raise AssertionError("the adapter built a TCP client")
+
+    monkeypatch.setattr(mcp_base_mod, "sse_client", tcp_sse_client)
+    settings = Settings(
+        prismind_endpoint=f"uds:{SOCK_PATH}", prismind_peer_uid=PEER_UID, prismind_timeout=3
+    )
+    auth = call_auth_for_principal("google:a@example.com", {"google:a@example.com": "alice"})
+    adapter = prismind_adapter(settings, auth)
+    assert adapter.endpoint.is_uds
+
+    with pytest.raises(BaseException) as excinfo:
+        await asyncio.wait_for(adapter.call_tool("echo", {}), 15)
+
+    _assert_acyclic(excinfo.value)
+    assert any(e is error for e in _chain(excinfo.value)), excinfo.value
+    assert len(inner.unix_paths) >= 1
+    assert inner.tcp_requests == 0
+    assert tcp_clients == []
