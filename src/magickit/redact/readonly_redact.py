@@ -23,6 +23,14 @@
 #   - only ``JSONDecodeError`` means "not JSON"; any other decoder failure, and a number that
 #     does not survive the round trip (``1e400``, ``NaN``), fails closed (Obj-1-9, Obj-1-10);
 #   - ``RedactionError`` is raised ``from None`` so a traceback carries no raw value (Obj-1-11).
+# LOCAL CHANGES from the PR #201 gate round 2 (same carry-back duty):
+#   - the ``Authorization:`` value is replaced through the end of the line, keeping only a
+#     registered scheme name (Obj-2-1);
+#   - a credential candidate never stops in front of ``://`` (``Basic https://...``) (Obj-2-2);
+#   - embedded JSON is never split out of a quoted host path either (Obj-2-3);
+#   - the URL end tracks balanced ``()`` / ``[]`` / ``{}`` at any depth (Obj-2-4);
+#   - a float literal whose value changes on the round trip (``1e-400``, ``2**53 + 1``) fails
+#     closed (Obj-2-5).
 # When a redaction rule is fixed, check that the fix was applied in BOTH spirrow-mindwire and
 # magickit (msg-3082 Obj-6-3).
 """Read-time redaction for the role read-only Magickit tools (ADR-2026-12-06-26).
@@ -65,6 +73,7 @@ error says which category of fault occurred and nothing else.
 
 from __future__ import annotations
 
+import decimal
 import ipaddress
 import json
 import math
@@ -117,18 +126,33 @@ _TOKEN_SHAPES = re.compile(
     r")"
 )
 
-# ``Authorization: [scheme] <credential>``: the credential goes, whatever the scheme and however
-# short
-# (PR #201 gate round 1, Obj-1-1;
-# tests/unit/test_readonly_redact.py::test_short_authorization_credentials_are_redacted).
-_AUTH_HEADER = re.compile(
-    r"(?i)\b(Authorization\s*[:=]\s*(?:[A-Za-z]+[ \t]+)?)([^\s\"']+)", re.ASCII
+# ``Authorization: [scheme] <credentials>``: everything after the header name goes, through the
+# end of the line, quoted and comma-separated parameters included (``Digest username="a",
+# nonce="b"``), however short (PR #201 gate round 1, Obj-1-1; round 2, Obj-2-1;
+# tests/unit/test_readonly_redact.py::test_short_authorization_credentials_are_redacted,
+# tests/unit/test_readonly_redact.py::test_whole_authorization_value_is_redacted).
+# Only a registered HTTP auth scheme name is kept in front of the placeholder; any other first
+# word could be the credential itself, so it goes too.
+_AUTH_SCHEMES = (
+    r"Basic|Bearer|Digest|Negotiate|NTLM|HOBA|Mutual|VAPID|SCRAM-SHA-1|SCRAM-SHA-256|"
+    r"AWS4-HMAC-SHA256|DPoP|GNAP|PrivateToken|Concealed|OAuth|token"
 )
+_AUTH_HEADER = re.compile(
+    r"(?i)\b(Authorization\s*[:=]\s*(?:(?:" + _AUTH_SCHEMES + r")[ \t]+)?)([^\r\n]+)",
+    re.ASCII,
+)
+# A credential candidate is taken whole and never stops in front of ``://``: ``Basic https://...``
+# is prose about a URL, and eating ``https`` would hide the URL from the URL rule (PR #201 gate
+# round 2, Obj-2-2;
+# tests/unit/test_readonly_redact.py::test_scheme_word_before_a_url_keeps_the_url).
+_CREDENTIAL_END = r"(?![A-Za-z0-9._~+/=-]|://)"
 # ``Basic x`` / ``Bearer x`` written as the HTTP scheme (capitalised): any non-empty credential.
 # Lower-case ``basic`` / ``bearer`` / ``token`` are ordinary words too, so they keep the 12-char
 # threshold.
-_BEARER = re.compile(r"\b(Bearer|Basic)\s+([A-Za-z0-9._~+/=-]+)", re.ASCII)
-_TOKEN_WORD = re.compile(r"(?i)\b(Bearer|Basic|token)\s+([A-Za-z0-9._~+/=-]{12,})", re.ASCII)
+_BEARER = re.compile(r"\b(Bearer|Basic)\s+([A-Za-z0-9._~+/=-]+)" + _CREDENTIAL_END, re.ASCII)
+_TOKEN_WORD = re.compile(
+    r"(?i)\b(Bearer|Basic|token)\s+([A-Za-z0-9._~+/=-]{12,})" + _CREDENTIAL_END, re.ASCII
+)
 
 # ``password=x`` / ``api_key: x`` / ``"secret": "x"`` in free text: keep the name, drop the value.
 _SECRET_ASSIGNMENT = re.compile(
@@ -143,15 +167,42 @@ _SECRET_ASSIGNMENT = re.compile(
 
 # Any ``scheme://...`` — the whole thing, so a host cannot survive inside a path or query.
 # ``chatroom://<project>/<thread>`` is mindwire's own thread locator (no host in it) and is kept.
-# A bracketed part (an IPv6 authority ``[2001:db8::1]``, a query ``?ids=[1,2]``) and a
-# parenthesised part are consumed whole, so the URL does not stop at their closing bracket
-# (PR #201 gate round 1, Obj-1-3;
-# tests/unit/test_readonly_redact.py::test_bracketed_parts_stay_inside_the_url).
-_URL = re.compile(
-    r"(?i)\b(?!chatroom://)[a-z][a-z0-9+.-]{1,15}://"
-    r"(?:\[[^\s\"'<>`\[\]]*\]|\([^\s\"'<>`()]*\)|[^\s\"'<>`)\]}])+",
-    re.ASCII,
-)
+# The end is found by :func:`_url_spans`, which tracks ``()`` / ``[]`` / ``{}`` as balanced pairs
+# at any depth, so a bracketed IPv6 authority, ``?ids=[1,2]`` or ``/a(b(c)d)/x`` stays inside the
+# URL, while an unmatched closing bracket (markdown ``(url)``) ends it (PR #201 gate round 1,
+# Obj-1-3; round 2, Obj-2-4;
+# tests/unit/test_readonly_redact.py::test_bracketed_parts_stay_inside_the_url,
+# tests/unit/test_readonly_redact.py::test_url_in_markdown_brackets_keeps_the_closing_bracket).
+_URL_START = re.compile(r"(?i)\b(?!chatroom://)[a-z][a-z0-9+.-]{1,15}://", re.ASCII)
+_URL_STOP = frozenset(" \t\r\n\f\v\"'<>`")
+_URL_PAIRS = {")": "(", "]": "[", "}": "{"}
+
+
+def _url_spans(text: str) -> list[tuple[int, int]]:
+    """``(start, end)`` of every URL in ``text``, left to right, non-overlapping."""
+    spans: list[tuple[int, int]] = []
+    pos = 0
+    while True:
+        match = _URL_START.search(text, pos)
+        if match is None:
+            return spans
+        i = match.end()
+        stack: list[str] = []
+        while i < len(text):
+            c = text[i]
+            if c in _URL_STOP or c.isspace():
+                break
+            if c in "([{":
+                stack.append(c)
+            elif c in _URL_PAIRS:
+                if not stack or stack[-1] != _URL_PAIRS[c]:
+                    break  # an unmatched closer belongs to the text around the URL
+                stack.pop()
+            i += 1
+        if i > match.end():
+            spans.append((match.start(), i))
+        pos = max(i, match.end())
+
 
 _EMAIL = re.compile(r"(?i)(?<![\w.+-])[\w.+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+\b", re.ASCII)
 
@@ -262,27 +313,36 @@ def _refuse_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return out
 
 
-class _NotFinite:
-    """What the decoder yields for a number that is not a finite float (``1e400``, ``NaN``).
+class _Unpreservable:
+    """What the decoder yields for a number that a float cannot carry unchanged.
 
-    It is not a JSON type, so :meth:`Redactor.walk` refuses it: re-serialising it would change the
-    value or produce invalid JSON (PR #201 gate round 1, Obj-1-10;
-    tests/unit/test_readonly_redact.py::test_non_finite_embedded_number_fails_closed).
+    ``1e400`` / ``NaN`` (not finite), ``1e-400`` (underflows to ``0.0``), ``9007199254740993.0``
+    (rounds to ``...992.0``), a literal with more digits than a float keeps. It is not a JSON type,
+    so :meth:`Redactor.walk` refuses it: re-serialising it would change the value or produce
+    invalid JSON (PR #201 gate round 1, Obj-1-10; round 2, Obj-2-5;
+    tests/unit/test_readonly_redact.py::test_non_finite_embedded_number_fails_closed,
+    tests/unit/test_readonly_redact.py::test_value_changing_embedded_float_fails_closed).
     """
 
 
-_NOT_FINITE = _NotFinite()
+_UNPRESERVABLE = _Unpreservable()
 
 
-def _parse_float(raw: str) -> float | _NotFinite:
+def _parse_float(raw: str) -> float | _Unpreservable:
     number = float(raw)
-    return number if math.isfinite(number) else _NOT_FINITE
+    if not math.isfinite(number):
+        return _UNPRESERVABLE
+    # ``json.dumps`` writes ``repr(number)``: the value is kept only if that decimal equals the
+    # one that was read.
+    if decimal.Decimal(raw) != decimal.Decimal(repr(number)):
+        return _UNPRESERVABLE
+    return number
 
 
 _DECODER = json.JSONDecoder(
     object_pairs_hook=_refuse_duplicate_keys,
     parse_float=_parse_float,
-    parse_constant=lambda _raw: _NOT_FINITE,
+    parse_constant=lambda _raw: _UNPRESERVABLE,
 )
 
 # --- keys -----------------------------------------------------------------------------------------
@@ -355,7 +415,7 @@ class Redactor:
         out = _AUTH_HEADER.sub(lambda m: f"{m.group(1)}{REDACTED}", out)
         out = _BEARER.sub(lambda m: f"{m.group(1)} {REDACTED}", out)
         out = _TOKEN_WORD.sub(lambda m: f"{m.group(1)} {REDACTED}", out)
-        out = _URL.sub(lambda m: self._url(m.group(0)), out)
+        out = self._urls(out)
         out = _SECRET_ASSIGNMENT.sub(lambda m: f"{m.group(1)}{m.group(2)}{REDACTED}", out)
         out = _QUOTED_HOST_PATH.sub(
             lambda m: f"{m.group(1)}{self.placeholder('PATH', m.group(2))}{m.group(1)}", out
@@ -389,6 +449,16 @@ class Redactor:
             if before.endswith("/") and before != "//":
                 return raw
         return self.placeholder("HOST", raw)
+
+    def _urls(self, text: str) -> str:
+        pieces: list[str] = []
+        last = 0
+        for start, end in _url_spans(text):
+            pieces.append(text[last:start])
+            pieces.append(self._url(text[start:end]))
+            last = end
+        pieces.append(text[last:])
+        return "".join(pieces)
 
     def _url(self, raw: str) -> str:
         # Trailing sentence punctuation is not part of the URL.
@@ -465,10 +535,12 @@ class Redactor:
             return self.text(value)
         if embed >= MAX_EMBED_LEVELS:
             raise RedactionError("JSON is embedded in strings deeper than the redaction bound")
-        # JSON found inside a URL is part of the URL: splitting it out would leave the URL's tail
-        # (``&ticket=...``) outside the URL rule (PR #201 gate round 1, Obj-1-8;
-        # tests/unit/test_readonly_redact.py::test_json_inside_a_url_does_not_split_it).
-        url_spans = [m.span() for m in _URL.finditer(value)]
+        # JSON found inside a URL or a quoted host path is part of it: splitting it out would
+        # leave the rest (``&ticket=...``, ``/private repo``) outside the rule that replaces the
+        # whole span (PR #201 gate round 1, Obj-1-8; round 2, Obj-2-3;
+        # tests/unit/test_readonly_redact.py::test_json_inside_a_url_does_not_split_it,
+        # tests/unit/test_readonly_redact.py::test_json_inside_a_quoted_path_does_not_split_it).
+        protected = _url_spans(value) + [m.span() for m in _QUOTED_HOST_PATH.finditer(value)]
         pieces: list[str] = []
         plain_from = 0
         pos = 0
@@ -497,12 +569,11 @@ class Redactor:
             if not isinstance(parsed, dict | list):
                 pos = start + 1
                 continue
-            url = next((span for span in url_spans if span[0] <= start < span[1]), None)
-            if url is not None:
-                if end <= url[1]:
-                    pos = start + 1
-                    continue  # wholly inside the URL: the URL rule replaces it with the URL
-                raise RedactionError("embedded JSON overlaps a URL")
+            if any(a <= start and end <= b for a, b in protected):
+                pos = start + 1
+                continue  # wholly inside the span: its own rule replaces it with the span
+            if any(start < b and a < end and not (start <= a and b <= end) for a, b in protected):
+                raise RedactionError("embedded JSON overlaps a URL or a quoted path")
             redacted = self.walk(parsed, depth=depth + 1, embed=embed + 1)
             pieces.append(self.text(value[plain_from:start]))
             # ALWAYS the re-serialised inspected value, never ``value[start:end]`` (PR #661 gate,

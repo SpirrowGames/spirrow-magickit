@@ -6,7 +6,7 @@
 #     value: non-finite embedded numbers now fail closed (PR #201 gate round 1, Obj-1-10), and
 #     test_non_finite_embedded_number_fails_closed covers them instead;
 #   - every test after the "local changes" markers below is local, not upstream (PR #197 gate
-#     round 1 and PR #201 gate round 1).
+#     round 1 and PR #201 gate rounds 1 and 2).
 """Read-time redaction of the role read-only Magickit tools (ADR-2026-12-06-26).
 
 Every value here is fake: documentation address ranges (192.0.2.0/24, 2001:db8::/32), the
@@ -558,10 +558,21 @@ def test_apostrophes_in_prose_do_not_pair_with_a_path() -> None:
 
 
 def test_decoder_limit_failure_fails_closed() -> None:
-    """Obj-1-9: a ValueError that is not a syntax miss is a refusal, not prose."""
-    embedded = '{"host":"buildnode","counter":' + "1" * 5000 + "}"
-    with pytest.raises(RedactionError):
-        redact_result({"text": f"cfg {embedded} end"})
+    """Obj-1-9: a ValueError that is not a syntax miss is a refusal, not prose.
+
+    The int string-conversion limit is set here and restored, so the test does not depend on the
+    runner's own setting (PR #201 gate round 2, Obj-2-6).
+    """
+    import sys
+
+    previous = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(4300)
+    try:
+        embedded = '{"host":"buildnode","counter":' + "1" * 5000 + "}"
+        with pytest.raises(RedactionError):
+            redact_result({"text": f"cfg {embedded} end"})
+    finally:
+        sys.set_int_max_str_digits(previous)
 
 
 def test_non_json_candidates_are_still_skipped_as_prose() -> None:
@@ -601,3 +612,107 @@ def test_formatted_traceback_carries_no_raw_value() -> None:
     assert "private-host.internal" not in formatted
     assert info.value.__cause__ is None
     assert info.value.__suppress_context__ is True
+
+
+# --- local changes (PR #201 gate round 2); not in the upstream copy ------------------------------
+
+
+@pytest.mark.parametrize(
+    ("raw", "leaks"),
+    [
+        (
+            'Authorization: Digest username="alice", realm="private", nonce="abc123", '
+            'response="abcdef"\nnext line',
+            ["alice", "private", "abc123", "abcdef"],
+        ),
+        ("Authorization: AWS4-HMAC-SHA256 Credential=AKID/x, Signature=f00d", ["AKID", "f00d"]),
+        ("Authorization: X-Custom-9 opaqueCredential\nnext line", ["X-Custom-9", "opaqueCred"]),
+        ("authorization=dTpw extra words\nnext line", ["dTpw", "extra"]),
+    ],
+)
+def test_whole_authorization_value_is_redacted(raw: str, leaks: list[str]) -> None:
+    """Obj-2-1: the header value goes through the end of its line, parameters and all."""
+    out = _text(raw)
+    for leak in leaks:
+        assert leak not in out
+    assert REDACTED in out
+    if "\n" in raw:
+        assert out.endswith("\nnext line")
+
+
+def test_registered_scheme_name_is_kept_before_the_placeholder() -> None:
+    assert _text('Authorization: Digest a="b"') == f"Authorization: Digest {REDACTED}"
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "Basic https://svc.example.invalid/private/opaqueCredential",
+        "Bearer http://svc.example.invalid/private/opaqueCredential",
+        "token https://svc.example.invalid/private/opaqueCredential",
+    ],
+)
+def test_scheme_word_before_a_url_keeps_the_url(raw: str) -> None:
+    """Obj-2-2: a credential match never eats the URL scheme, so the URL rule still applies."""
+    out = _text(raw)
+    assert "opaqueCredential" not in out
+    assert "private" not in out
+    assert "<ENDPOINT_1>" in out
+
+
+@pytest.mark.parametrize(
+    ("raw", "leak"),
+    [
+        ('cfg "/home/Alice [1]/private repo" end', "private"),
+        ("cfg '/srv/x {\"a\": 1}/secret plan' end", "plan"),
+        ('cfg "C:\\Users\\Bob [2]\\p q" end', "Bob"),
+    ],
+)
+def test_json_inside_a_quoted_path_does_not_split_it(raw: str, leak: str) -> None:
+    """Obj-2-3: embedded-JSON scanning never cuts a quoted host path into pieces."""
+    out = redact_result({"text": raw})["text"]
+    assert leak not in out
+    assert out.startswith("cfg ")
+    assert out.endswith(" end")
+    assert "<PATH_1>" in out
+
+
+def test_json_overlapping_a_quoted_path_fails_closed() -> None:
+    with pytest.raises(RedactionError):
+        redact_result({"text": 'cfg "/home/a [1, "x"] end'})
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "https://svc.example.invalid/a(b(c)d)/private/opaqueCredential",
+        "https://svc.example.invalid/a[b[c]d]/private/opaqueCredential",
+        "https://svc.example.invalid/q?f={a{b}c}&ticket=opaqueCredential",
+    ],
+)
+def test_nested_url_brackets_stay_inside_the_url(raw: str) -> None:
+    """Obj-2-4: balanced brackets at any depth are part of the URL."""
+    assert _text(f"see {raw} now") == "see <ENDPOINT_1> now"
+
+
+def test_unmatched_closer_still_ends_the_url() -> None:
+    assert _text("(see https://svc.example.invalid/a(b)c) end") == "(see <ENDPOINT_1>) end"
+
+
+@pytest.mark.parametrize(
+    "embedded",
+    [
+        '{"measurement":1e-400}',
+        '{"n": 9007199254740993.0, "host": "plainbox"}',
+        '{"pi": 3.14159265358979323846}',
+    ],
+)
+def test_value_changing_embedded_float_fails_closed(embedded: str) -> None:
+    """Obj-2-5: a float literal the round trip would change is refused, not rewritten."""
+    with pytest.raises(RedactionError):
+        redact_result({"text": f"cfg {embedded} end"})
+
+
+def test_exact_embedded_floats_survive() -> None:
+    out = redact_result({"text": 'cfg {"a": 1e5, "b": -0.0, "c": 0.1, "d": 2.50} end'})
+    assert json.loads(out["text"][4:-4]) == {"a": 1e5, "b": -0.0, "c": 0.1, "d": 2.5}
