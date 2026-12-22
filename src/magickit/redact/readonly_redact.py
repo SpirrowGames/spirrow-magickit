@@ -131,12 +131,11 @@ _TOKEN_SHAPES = re.compile(
 # nonce="b"``), however short (PR #201 gate round 1, Obj-1-1; round 2, Obj-2-1;
 # tests/unit/test_readonly_redact.py::test_short_authorization_credentials_are_redacted,
 # tests/unit/test_readonly_redact.py::test_whole_authorization_value_is_redacted).
-# Only a registered HTTP auth scheme name is kept in front of the placeholder; any other first
-# word could be the credential itself, so it goes too.
-_AUTH_SCHEMES = (
-    r"Basic|Bearer|Digest|Negotiate|NTLM|HOBA|Mutual|VAPID|SCRAM-SHA-1|SCRAM-SHA-256|"
-    r"AWS4-HMAC-SHA256|DPoP|GNAP|PrivateToken|Concealed|OAuth|token"
-)
+# Only a common HTTP auth scheme name is kept in front of the placeholder; any other first word
+# (a less common scheme included) could be the credential itself, so it goes too. The list is
+# kept short on purpose: a missing scheme costs only its name, never a credential (PR #201 gate
+# round 3, Obj-3-4).
+_AUTH_SCHEMES = r"Basic|Bearer|Digest|Negotiate|NTLM|token"
 _AUTH_HEADER = re.compile(
     r"(?i)\b(Authorization\s*[:=]\s*(?:(?:" + _AUTH_SCHEMES + r")[ \t]+)?)([^\r\n]+)",
     re.ASCII,
@@ -169,13 +168,24 @@ _SECRET_ASSIGNMENT = re.compile(
 # ``chatroom://<project>/<thread>`` is mindwire's own thread locator (no host in it) and is kept.
 # The end is found by :func:`_url_spans`, which tracks ``()`` / ``[]`` / ``{}`` as balanced pairs
 # at any depth, so a bracketed IPv6 authority, ``?ids=[1,2]`` or ``/a(b(c)d)/x`` stays inside the
-# URL, while an unmatched closing bracket (markdown ``(url)``) ends it (PR #201 gate round 1,
-# Obj-1-3; round 2, Obj-2-4;
+# URL. An unmatched closing bracket ends the URL only when nothing but closers and sentence
+# punctuation follows it before the end of the candidate (markdown ``(url)``, ``(url).``); an
+# internal one (``/a)b/x``) is a URI character and the URL goes on (PR #201 gate round 1,
+# Obj-1-3; round 2, Obj-2-4; round 3, Obj-3-2;
 # tests/unit/test_readonly_redact.py::test_bracketed_parts_stay_inside_the_url,
-# tests/unit/test_readonly_redact.py::test_url_in_markdown_brackets_keeps_the_closing_bracket).
+# tests/unit/test_readonly_redact.py::test_url_in_markdown_brackets_keeps_the_closing_bracket,
+# tests/unit/test_readonly_redact.py::test_internal_unmatched_closer_stays_inside_the_url).
 _URL_START = re.compile(r"(?i)\b(?!chatroom://)[a-z][a-z0-9+.-]{1,15}://", re.ASCII)
 _URL_STOP = frozenset(" \t\r\n\f\v\"'<>`")
 _URL_PAIRS = {")": "(", "]": "[", "}": "{"}
+_URL_TRAIL = frozenset(")]}.,;:!?")
+
+
+def _url_trails_off(text: str, i: int) -> bool:
+    """True if only closers / sentence punctuation stand between ``i`` and the candidate's end."""
+    while i < len(text) and text[i] in _URL_TRAIL:
+        i += 1
+    return i == len(text) or text[i] in _URL_STOP or text[i].isspace()
 
 
 def _url_spans(text: str) -> list[tuple[int, int]]:
@@ -195,9 +205,10 @@ def _url_spans(text: str) -> list[tuple[int, int]]:
             if c in "([{":
                 stack.append(c)
             elif c in _URL_PAIRS:
-                if not stack or stack[-1] != _URL_PAIRS[c]:
-                    break  # an unmatched closer belongs to the text around the URL
-                stack.pop()
+                if stack and stack[-1] == _URL_PAIRS[c]:
+                    stack.pop()
+                elif _url_trails_off(text, i):
+                    break  # a trailing unmatched closer belongs to the text around the URL
             i += 1
         if i > match.end():
             spans.append((match.start(), i))
@@ -411,11 +422,18 @@ class Redactor:
     def text(self, value: str) -> str:
         """Apply every pattern rule to one string."""
         out = _PEM.sub(REDACTED, value)
+        # Whole URLs go before any rule that inserts ``<REDACTED>``: the inserted ``<`` is a URL
+        # terminator, so a token shape inside a URL would otherwise cut it and leave its tail out
+        # of the URL rule. It also keeps the URL spans here equal to the spans the embedded-JSON
+        # scanner protected on the same text (PR #201 gate round 3, Obj-3-3;
+        # tests/unit/test_readonly_redact.py::test_token_inside_a_url_does_not_cut_it).
+        # The Authorization rule after it still takes the whole rest of its line, a URL
+        # placeholder included.
+        out = self._urls(out)
         out = _TOKEN_SHAPES.sub(REDACTED, out)
         out = _AUTH_HEADER.sub(lambda m: f"{m.group(1)}{REDACTED}", out)
         out = _BEARER.sub(lambda m: f"{m.group(1)} {REDACTED}", out)
         out = _TOKEN_WORD.sub(lambda m: f"{m.group(1)} {REDACTED}", out)
-        out = self._urls(out)
         out = _SECRET_ASSIGNMENT.sub(lambda m: f"{m.group(1)}{m.group(2)}{REDACTED}", out)
         out = _QUOTED_HOST_PATH.sub(
             lambda m: f"{m.group(1)}{self.placeholder('PATH', m.group(2))}{m.group(1)}", out
@@ -541,6 +559,13 @@ class Redactor:
         # tests/unit/test_readonly_redact.py::test_json_inside_a_url_does_not_split_it,
         # tests/unit/test_readonly_redact.py::test_json_inside_a_quoted_path_does_not_split_it).
         protected = _url_spans(value) + [m.span() for m in _QUOTED_HOST_PATH.finditer(value)]
+        # An Authorization value runs to the end of its line. JSON that starts inside it is part
+        # of it (``username="a[1]"``): wholly inside, the header rule replaces it with the rest
+        # of the line; running past the line end, it fails closed. JSON that starts before the
+        # header holds the header inside one of its strings, where the walk's text rules apply
+        # (PR #201 gate round 3, Obj-3-1;
+        # tests/unit/test_readonly_redact.py::test_json_inside_an_authorization_value_does_not_split_it).
+        auth_values = [m.span(2) for m in _AUTH_HEADER.finditer(value)]
         pieces: list[str] = []
         plain_from = 0
         pos = 0
@@ -574,6 +599,11 @@ class Redactor:
                 continue  # wholly inside the span: its own rule replaces it with the span
             if any(start < b and a < end and not (start <= a and b <= end) for a, b in protected):
                 raise RedactionError("embedded JSON overlaps a URL or a quoted path")
+            if any(a <= start < b for a, b in auth_values):
+                if any(a <= start and end <= b for a, b in auth_values):
+                    pos = start + 1
+                    continue
+                raise RedactionError("embedded JSON overlaps an Authorization value")
             redacted = self.walk(parsed, depth=depth + 1, embed=embed + 1)
             pieces.append(self.text(value[plain_from:start]))
             # ALWAYS the re-serialised inspected value, never ``value[start:end]`` (PR #661 gate,

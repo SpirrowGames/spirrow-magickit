@@ -716,3 +716,74 @@ def test_value_changing_embedded_float_fails_closed(embedded: str) -> None:
 def test_exact_embedded_floats_survive() -> None:
     out = redact_result({"text": 'cfg {"a": 1e5, "b": -0.0, "c": 0.1, "d": 2.50} end'})
     assert json.loads(out["text"][4:-4]) == {"a": 1e5, "b": -0.0, "c": 0.1, "d": 2.5}
+
+
+# --- PR #201 gate round 3 (local) ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        'Authorization: Digest username="alice[1]", nonce="abc123", response="abcdef"',
+        'Authorization: Digest username="a", realm={"r":1}, nonce="abc123", response="abcdef"',
+    ],
+)
+def test_json_inside_an_authorization_value_does_not_split_it(raw: str) -> None:
+    """Obj-3-1: embedded-JSON scanning never cuts an Authorization value into pieces."""
+    out = redact_result({"text": raw})["text"]
+    for leak in ("alice", "abc123", "abcdef", "nonce", "response"):
+        assert leak not in out
+    assert out == f"Authorization: Digest {REDACTED}"
+
+
+def test_json_running_past_an_authorization_line_fails_closed() -> None:
+    raw = 'Authorization: Digest nonce=["abc123",\n"x"] response="abcdef"'
+    with pytest.raises(RedactionError):
+        redact_result({"text": raw})
+
+
+def test_authorization_inside_a_json_string_is_still_redacted() -> None:
+    raw = 'cfg {"headers": "Authorization: Bearer abc"} end'
+    out = redact_result({"text": raw})["text"]
+    assert "abc\"" not in out
+    assert REDACTED in out
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "see https://svc.example.invalid/a)b/tenant/opaqueCredential now",
+        "see https://svc.example.invalid/a)).b/tenant/opaqueCredential now",
+        "see https://svc.example.invalid/a]b/tenant/opaqueCredential now",
+    ],
+)
+def test_internal_unmatched_closer_stays_inside_the_url(raw: str) -> None:
+    """Obj-3-2: an unmatched closer followed by more URL characters is part of the URL."""
+    out = _text(raw)
+    assert out == "see <ENDPOINT_1> now"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("(https://svc.example.invalid/x)", "(<ENDPOINT_1>)"),
+        ("(https://svc.example.invalid/x).", "(<ENDPOINT_1>)."),
+        ("(see https://svc.example.invalid/x), ok", "(see <ENDPOINT_1>), ok"),
+    ],
+)
+def test_trailing_unmatched_closer_still_ends_the_url(raw: str, expected: str) -> None:
+    assert _text(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "https://svc.example.invalid/eyJAAAAAAAA.AAAAAAAA.AAAAAAAA/tenant/opaqueCredential",
+        "https://svc.example.invalid/ghp_AAAAAAAAAAAAAAAAAAAAAAAA/tenant/opaqueCredential",
+    ],
+)
+def test_token_inside_a_url_does_not_cut_it(raw: str) -> None:
+    """Obj-3-3: URLs are replaced whole before any rule inserts a ``<`` terminator."""
+    assert _text(raw) == "<ENDPOINT_1>"
+    out = redact_result({"text": f"cfg {raw}?ids=[1,2]&t=x end"})["text"]
+    assert out == "cfg <ENDPOINT_1> end"
