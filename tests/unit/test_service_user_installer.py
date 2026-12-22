@@ -538,20 +538,32 @@ def _close_an_ancestor(tmp_path, slots):
     os.chmod(tmp_path / "opt", 0o700)
 
 
+def _other_only_ancestor(tmp_path, slots):
+    # root:<service group> 0701 — a member of the group gets the group bits (none).
+    os.chmod(tmp_path / "opt", 0o701)
+
+
+def _group_only_slots(tmp_path, slots):
+    os.chmod(slots, 0o710)
+
+
 @POSIX
-@pytest.mark.parametrize("close", [_close_slots, _close_an_ancestor], ids=["slots-0700", "ancestor-0700"])
+@pytest.mark.parametrize(
+    "close", [_close_slots, _close_an_ancestor, _other_only_ancestor, _group_only_slots],
+    ids=["slots-0700", "ancestor-0700", "ancestor-0701", "slots-0710"])
 def test_an_untraversable_slots_chain_is_refused(tmp_path, monkeypatch, close):
-    """PR #212 round 2 finding 2: a slots directory, or any directory above it,
-    that the service user cannot traverse is refused before the drop-in changes."""
+    """PR #212 round 2 finding 2, round 3 finding 2: a slots directory, or any
+    directory above it, without both the group- and the other-execute bit is
+    refused before the drop-in changes, whatever groups the service user has."""
     slots = tmp_path / "opt" / "slots"
     slots.mkdir(parents=True, mode=0o755)
     _published_slot(slots)
     os.chmod(tmp_path, 0o755)
-    inst.check_service_traversable(slots, tmp_path)
+    inst.check_trusted_dir(slots, os.getuid(), tmp_path, service_facing=True)
     close(tmp_path, slots)
     sc = _Systemctl()
     monkeypatch.setattr(inst, "_run", sc)
-    with pytest.raises(inst.Refused, match="not traversable by other users"):
+    with pytest.raises(inst.Refused, match="not traversable by group and other"):
         inst.switch(sha=SHA, slots=slots, dropin=tmp_path / "d.conf", unit="m.service", user="u",
                     group="g", base_python=BASE, owner_uid=os.getuid(), chain_from=tmp_path)
     assert sc.calls == [] and not (tmp_path / "d.conf").exists()
@@ -578,6 +590,85 @@ def test_a_listing_failure_stops_every_recursive_check(tmp_path, monkeypatch):
     assert "hidden" not in [n for _, _, fs in os.walk(tmp_path) for n in fs]
     with pytest.raises(inst.Refused, match="cannot list"):
         list(inst.walk_all(tmp_path))
+
+
+class _Entry:
+    """A ``DirEntry`` whose ``is_dir()`` raises, as a failed metadata lookup would."""
+
+    def __init__(self, entry):
+        self._e, self.name, self.path = entry, entry.name, entry.path
+
+    def is_dir(self, *a, **k):
+        raise OSError(5, "Input/output error", self.path)
+
+    def __getattr__(self, attr):
+        return getattr(self._e, attr)
+
+
+def _misclassifying_scandir(monkeypatch, victim: Path):
+    """``DirEntry.is_dir()`` raises for ``victim`` only; ``lstat`` still works."""
+    real = os.scandir
+
+    class _It:
+        def __init__(self, it):
+            self._it = it
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            self._it.close()
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            e = next(self._it)
+            return _Entry(e) if os.path.abspath(e.path) == os.path.abspath(victim) else e
+
+        def close(self):
+            self._it.close()
+
+    monkeypatch.setattr(os, "scandir", lambda path=".": _It(real(path)))
+
+
+def test_a_directory_misfiled_as_a_file_stops_every_recursive_check(tmp_path, monkeypatch):
+    """PR #212 round 3 finding 1: ``os.walk`` files an entry whose ``is_dir()``
+    raised under ``filenames`` and never enters it; ``walk_all`` refuses."""
+    (tmp_path / "a" / "b").mkdir(parents=True)
+    (tmp_path / "a" / "b" / "hidden").write_text("x")
+    _misclassifying_scandir(monkeypatch, tmp_path / "a" / "b")
+    walked = list(os.walk(tmp_path))
+    assert any("b" in fs for _, _, fs in walked)
+    assert "hidden" not in [n for _, _, fs in walked for n in fs]
+    with pytest.raises(inst.Refused, match="did not enter"):
+        list(inst.walk_all(tmp_path))
+
+
+def test_site_packages_reverification_refuses_a_misfiled_directory(tmp_path, monkeypatch):
+    site = tmp_path / "site"
+    (site / "dep").mkdir(parents=True)
+    (site / "dep" / "__init__.py").write_bytes(b"V = 1\n")
+    plan = {"dep/__init__.py": (b"V = 1\n", False, "dep-1")}
+    inst.verify_site_packages(site, plan)
+    _misclassifying_scandir(monkeypatch, site / "dep")
+    with pytest.raises(inst.Refused, match="did not enter"):
+        inst.verify_site_packages(site, plan)
+
+
+@POSIX
+def test_slot_checks_refuse_a_misfiled_directory(tmp_path, monkeypatch):
+    slots = tmp_path / "slots"
+    slots.mkdir(mode=0o755)
+    slot = _published_slot(slots)
+    _misclassifying_scandir(monkeypatch, slot / "src")
+    with pytest.raises(inst.Refused, match="did not enter"):
+        inst.check_final_slot(slot, BASE, os.getuid())
+    sc = _Systemctl()
+    monkeypatch.setattr(inst, "_run", sc)
+    with pytest.raises(inst.Refused, match="did not enter"):
+        _switch(tmp_path, slots)
+    assert sc.calls == [] and not (tmp_path / "d.conf").exists()
 
 
 def test_site_packages_reverification_refuses_an_unlisted_directory(tmp_path, monkeypatch):
@@ -773,7 +864,8 @@ def test_install_runs_no_code_from_the_slot(tmp_path, monkeypatch):
 @E2E
 def test_a_restrictive_umask_still_publishes_a_usable_slot(tmp_path, monkeypatch):
     """PR #212 finding 3: under root's umask 0077 every directory of the slot is
-    still other-traversable and every file other-readable; the umask is restored."""
+    still group- and other-traversable and every file group- and other-readable;
+    the umask is restored."""
     sha, mirror, wheels, slots = _repo_with_one_dep(tmp_path)
     monkeypatch.chdir(tmp_path)
     old = os.umask(0o077)
@@ -785,10 +877,10 @@ def test_a_restrictive_umask_still_publishes_a_usable_slot(tmp_path, monkeypatch
         os.umask(old)
     slot = slots / sha
     for dirpath, dirnames, filenames in os.walk(slot):
-        assert os.stat(dirpath).st_mode & 0o005 == 0o005, dirpath
+        assert os.stat(dirpath).st_mode & 0o055 == 0o055, dirpath
         for name in filenames:
             if not os.path.islink(Path(dirpath, name)):
-                assert os.stat(Path(dirpath, name)).st_mode & 0o004, Path(dirpath, name)
+                assert os.stat(Path(dirpath, name)).st_mode & 0o044 == 0o044, Path(dirpath, name)
     inst.check_installed_slot(slot, sha, Path(sys.executable), os.getuid())
 
 
@@ -825,12 +917,23 @@ def test_a_mirror_whose_refs_cannot_be_listed_is_refused(tmp_path, monkeypatch):
 
 
 @E2E
+def test_a_mirror_with_misfiled_refs_is_refused(tmp_path, monkeypatch):
+    """PR #212 round 3 finding 1: a refs/heads the walk did not enter is not taken as inspected."""
+    _, mirror, _, _ = _repo_with_one_dep(tmp_path)
+    (mirror / "refs" / "heads").mkdir(exist_ok=True)
+    inst.check_mirror(mirror, os.getuid(), tmp_path)
+    _misclassifying_scandir(monkeypatch, mirror / "refs" / "heads")
+    with pytest.raises(inst.Refused, match="did not enter"):
+        inst.check_mirror(mirror, os.getuid(), tmp_path)
+
+
+@E2E
 def test_install_refuses_a_slots_directory_the_service_user_cannot_reach(tmp_path, monkeypatch):
     """PR #212 round 2 finding 2: nothing is published into an untraversable slots."""
     sha, mirror, wheels, slots = _repo_with_one_dep(tmp_path)
     monkeypatch.chdir(tmp_path)
     os.chmod(slots, 0o700)
-    with pytest.raises(inst.Refused, match="not traversable by other users"):
+    with pytest.raises(inst.Refused, match="not traversable by group and other"):
         inst.install(sha=sha, mirror=mirror, slots=slots, wheels=wheels,
                      base_python=Path(sys.executable), owner_uid=os.getuid(), chain_from=tmp_path)
     assert list(slots.iterdir()) == []

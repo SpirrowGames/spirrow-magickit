@@ -199,7 +199,8 @@ def check_interpreter(target: dict, running: dict | None = None) -> None:
 # ===========================================================================
 
 
-def check_trusted_dir(path: Path, owner_uid: int = ROOT_UID, chain_from: Path = Path("/")) -> None:
+def check_trusted_dir(path: Path, owner_uid: int = ROOT_UID, chain_from: Path = Path("/"),
+                      *, service_facing: bool = False) -> None:
     """``path`` and every directory above it are trusted.
 
     Each component from ``chain_from`` down to ``path`` must be a real
@@ -208,6 +209,15 @@ def check_trusted_dir(path: Path, owner_uid: int = ROOT_UID, chain_from: Path = 
     the defaults; ``chain_from`` exists for the unit tests, whose temporary
     directories sit below the world-writable ``/tmp``. Pinned by
     ``tests/unit/test_service_user_installer.py::test_untrusted_directory_chains_are_refused``.
+
+    With ``service_facing`` (the slots directory only; the mirror, wheel
+    cache and installer stay private) every component must also carry
+    both the group- and the other-execute bit (PR #212 round 2 finding 2,
+    round 3 finding 2). The policy does not depend on the service
+    account's groups: the kernel applies the group bits, not the other
+    bits, to a member of the owning group, so ``0701`` is refused too.
+    Pinned by
+    ``tests/unit/test_service_user_installer.py::test_an_untraversable_slots_chain_is_refused``.
     """
     if not path.is_absolute():
         raise Refused(f"{path} is not an absolute path")
@@ -230,31 +240,9 @@ def check_trusted_dir(path: Path, owner_uid: int = ROOT_UID, chain_from: Path = 
             raise Refused(f"{current} is owned by uid {st.st_uid}, not {owner_uid}")
         if st.st_mode & 0o022:
             raise Refused(f"{current} is group- or other-writable")
-
-
-def check_service_traversable(path: Path, chain_from: Path = Path("/")) -> None:
-    """The dedicated service user can reach ``path``: ``chain_from`` and every
-    directory below it down to ``path`` carry the other-execute bit (PR #212
-    round 2 finding 2). ``check_trusted_dir`` proves nobody else can write
-    the chain; this proves the service user, who is neither its owner nor
-    assumed to be in its group, can traverse it. Applied only to the
-    service-facing slots directory: the mirror, wheel cache and installer
-    stay private. Pinned by
-    ``tests/unit/test_service_user_installer.py::test_an_untraversable_slots_chain_is_refused``.
-    """
-    try:
-        rel = path.relative_to(chain_from)
-    except ValueError as exc:
-        raise Refused(f"{path} is not below {chain_from}") from exc
-    current = chain_from
-    for part in ("", *rel.parts):
-        current = current / part if part else current
-        try:
-            st = current.lstat()
-        except OSError as exc:
-            raise Refused(f"cannot stat {current}: {exc}") from exc
-        if not st.st_mode & 0o001:
-            raise Refused(f"{current} is not traversable by other users; the service user cannot reach its slots")
+        if service_facing and st.st_mode & 0o011 != 0o011:
+            raise Refused(f"{current} is not traversable by group and other; "
+                          "the service user may not reach its slots")
 
 
 def _refuse_walk_error(exc: OSError) -> None:
@@ -262,14 +250,28 @@ def _refuse_walk_error(exc: OSError) -> None:
 
 
 def walk_all(top: Path):
-    """``os.walk`` that refuses instead of skipping a directory it cannot list.
+    """``os.walk`` that refuses instead of skipping a subtree.
 
-    Plain ``os.walk`` drops a ``scandir`` failure silently, so a trust check
-    or an inventory built on it would treat an unlisted subtree as inspected
-    (PR #212 round 2 finding 1). Pinned by
-    ``tests/unit/test_service_user_installer.py::test_a_listing_failure_stops_every_recursive_check``.
+    Plain ``os.walk`` drops a ``scandir`` failure silently (PR #212 round 2
+    finding 1), and it files an entry whose ``is_dir()`` raised under
+    ``filenames`` without descending into it (round 3 finding 1). Either
+    would let a trust check or an inventory treat an unlisted subtree as
+    inspected. So a listing failure refuses, and every name yielded in
+    ``filenames`` is ``lstat``-ed and refused if it is a directory or
+    cannot be read. Pinned by
+    ``tests/unit/test_service_user_installer.py::test_a_listing_failure_stops_every_recursive_check``
+    and ``tests/unit/test_service_user_installer.py::test_a_directory_misfiled_as_a_file_stops_every_recursive_check``.
     """
-    return os.walk(top, onerror=_refuse_walk_error)
+    for dirpath, dirnames, filenames in os.walk(top, onerror=_refuse_walk_error):
+        for name in filenames:
+            full = os.path.join(dirpath, name)
+            try:
+                mode = os.lstat(full).st_mode
+            except OSError as exc:
+                raise Refused(f"cannot stat {full}: {exc}") from exc
+            if stat.S_ISDIR(mode):
+                raise Refused(f"{full} is a directory the walk did not enter")
+        yield dirpath, dirnames, filenames
 
 
 def check_trusted_file(path: Path, owner_uid: int = ROOT_UID) -> None:
@@ -572,8 +574,10 @@ VENV_PYTHON = PurePosixPath("venv/bin/python")
 
 def check_final_slot(slot: Path, base_python: Path, owner_uid: int) -> dict[str, str]:
     """Every entry in the slot is owned by ``owner_uid`` and not group- or
-    other-writable; every directory is other-traversable and every file
-    other-readable, so the dedicated user can run it (PR #212 finding 3);
+    other-writable; every directory is group- and other-readable and
+    traversable and every file group- and other-readable, so the dedicated
+    user can run it whether or not it is in the owning group (PR #212
+    finding 3, round 3 finding 2);
     the only symlink is ``venv/bin/python``, pointing at the base python.
     Returns the sha256 of every regular file, keyed by slot-relative path.
     """
@@ -593,11 +597,11 @@ def check_final_slot(slot: Path, base_python: Path, owner_uid: int) -> dict[str,
             if st.st_mode & 0o022:
                 raise Refused(f"{full} is group- or other-writable")
             if stat.S_ISDIR(st.st_mode):
-                if st.st_mode & 0o005 != 0o005:
-                    raise Refused(f"{full} is not readable and traversable by other users")
+                if st.st_mode & 0o055 != 0o055:
+                    raise Refused(f"{full} is not readable and traversable by group and other")
             elif stat.S_ISREG(st.st_mode):
-                if not st.st_mode & 0o004:
-                    raise Refused(f"{full} is not readable by other users")
+                if st.st_mode & 0o044 != 0o044:
+                    raise Refused(f"{full} is not readable by group and other")
                 digests[rel] = hashlib.sha256(full.read_bytes()).hexdigest()
             else:
                 raise Refused(f"{full} is not a file, directory or the interpreter symlink")
@@ -628,9 +632,9 @@ def install(
     and which does not block a retry of the same sha. Pinned by
     ``tests/unit/test_service_user_installer.py::test_a_refused_install_publishes_nothing``.
     """
-    for p in (mirror, slots, wheels):
+    for p in (mirror, wheels):
         check_trusted_dir(p, owner_uid, chain_from)
-    check_service_traversable(slots, chain_from)
+    check_trusted_dir(slots, owner_uid, chain_from, service_facing=True)
     check_mirror(mirror, owner_uid, chain_from)
     base_python = Path(os.path.realpath(base_python))
     cwd_real = Path(os.path.realpath(Path.cwd()))
@@ -760,8 +764,7 @@ def switch(
     """
     check_unit_name(user, "user")
     check_unit_name(group, "group")
-    check_trusted_dir(slots, owner_uid, chain_from)
-    check_service_traversable(slots, chain_from)
+    check_trusted_dir(slots, owner_uid, chain_from, service_facing=True)
     check_trusted_dir(dropin.parent, owner_uid, chain_from)
     slot = slots / sha
     check_unit_safe_path(slot)
