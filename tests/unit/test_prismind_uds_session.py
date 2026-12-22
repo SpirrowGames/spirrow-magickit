@@ -320,6 +320,20 @@ async def test_unreadable_peer_on_the_get_keeps_its_cause(monkeypatch, fixture_s
     assert inner.tcp_requests == 0
 
 
+def _group_leaves(exc: BaseException) -> list[BaseException]:
+    """The non-group exceptions reached by unwrapping exception groups only.
+
+    Causes and contexts are not followed: a leaf is what was actually raised,
+    so ``RuntimeError("cleanup failed") from error`` is a RuntimeError leaf.
+    """
+    if isinstance(exc, BaseExceptionGroup):
+        out: list[BaseException] = []
+        for sub in exc.exceptions:
+            out += _group_leaves(sub)
+        return out
+    return [exc]
+
+
 class _FailingUnixInner(httpcore.AsyncNetworkBackend):
     """Every "Unix socket" connect fails with the injected error."""
 
@@ -355,10 +369,14 @@ async def test_failed_uds_connect_does_not_fall_back_to_tcp(monkeypatch, error):
     Both TCP routes are watched (round 28 Obj-28-1): the inner backend's
     ``connect_tcp`` (a TCP dial inside the UDS transport) and the base
     adapter's TCP ``sse_client`` (a separate TCP client built after the
-    failure). The injected error must be what ended the call, so a refusal
-    before any connect, or an unrelated later failure, cannot pass
-    (Obj-28-2). Retrying the same UDS endpoint is not forbidden, so only
-    "at least one UDS attempt" is asserted (Obj-28-3).
+    failure). The injected error must be what ended the call (Obj-28-2): the
+    outward exception is the injected error itself, or exception groups
+    whose every leaf is that same object (anyio's task group wraps it), so
+    a refusal before any connect, or a different exception raised after it
+    (``RuntimeError(...) from error`` included), fails the leaf check
+    (PR #220 gate round 1). Retrying the same UDS endpoint is not
+    forbidden, so only "at least one UDS attempt, every one to SOCK_PATH"
+    is asserted (Obj-28-3).
     """
     inner = _FailingUnixInner(error)
     monkeypatch.setattr(pt, "_default_inner_backend", lambda: inner)
@@ -381,7 +399,8 @@ async def test_failed_uds_connect_does_not_fall_back_to_tcp(monkeypatch, error):
         await asyncio.wait_for(adapter.call_tool("echo", {}), 15)
 
     _assert_acyclic(excinfo.value)
-    assert any(e is error for e in _chain(excinfo.value)), excinfo.value
-    assert len(inner.unix_paths) >= 1
+    leaves = _group_leaves(excinfo.value)
+    assert leaves and all(leaf is error for leaf in leaves), excinfo.value
+    assert inner.unix_paths and all(path == SOCK_PATH for path in inner.unix_paths)
     assert inner.tcp_requests == 0
     assert tcp_clients == []
