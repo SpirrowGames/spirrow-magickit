@@ -66,17 +66,18 @@ root は slot の python を起動しません。依存パッケージ由来の 
       置いたファイルが `root:root` 0644 の通常のファイルであることを `stat` で確かめます。
 3. 実行の直前に、置いたファイルが指定した commit の blob と一致することを確かめます。`sudo git hash-object /usr/local/lib/magickit-inventory/<sha>/inventory.py` が `sudo git --git-dir=<bare mirror> rev-parse <sha>:ops/service_user/inventory.py` と一致しなければ実行しません。
 4. `inventory.json` は root が、手順 2 の 4 と同じ形（`set -C`、`umask 022`）で `/usr/local/lib/magickit-inventory/<sha>/inventory.json` に新しく作ります（`root:root` 0644）。中身はこの節の下の項目だけで、P1 を貼るときに一緒に貼ります。
-5. 出力の置き場所は、作業する人が所有し、`{{USER_SERVICES}}` が書き込めないディレクトリにします（PR #221 の round 2 指摘 2）。checkout の中や `/` には書きません。たとえば次のとおりです。
-   ```
-   OUT="$HOME/magickit-p1/<sha>"
-   mkdir -p -m 0700 "$OUT"
-   ```
-   `$OUT` とその親が作業する人か root の所有で、`{{USER_SERVICES}}` が書き込めないことを `stat` で確かめます。
-   実行は、絶対パスで、cwd を `$OUT` にして行います。終了コードはそのまま残します（終了コード 3 で手順 2 に進まない、という下の規則に使います）。
-   ```
-   cd "$OUT" && sudo /usr/bin/python3 -I -S /usr/local/lib/magickit-inventory/<sha>/inventory.py --config /usr/local/lib/magickit-inventory/<sha>/inventory.json > "$OUT/p1.json"; echo "exit=$?" | tee "$OUT/exit-code"
-   ```
-6. P1 を貼るときは、指定した sha、手順 3 の blob の値、手順 2 の `stat` の結果も書きます。
+5. 出力の置き場所は、作業する人が所有し、`{{USER_SERVICES}}` が書き込めないディレクトリにします（PR #221 の round 2 指摘 2）。checkout の中や `/` には書きません。**既にあるディレクトリは使い回さず、毎回新しく作ります**（PR #221 の round 3 指摘 1）。既にあるディレクトリには、前に書き込めた uid が `p1.json` などを symlink として置いているかもしれないからです。
+   1. 親にするディレクトリ（たとえば `$HOME/magickit-p1`。無ければ `mkdir -m 0700` で作ります）と、その上のすべての親を `stat` で確かめます。どれも symlink でない実在のディレクトリで、作業する人か root の所有で、`{{USER_SERVICES}}` が書き込めないこと（group と other が書き込めないこと）。1 つでも満たさなければ止めます。
+   2. その中に、`mktemp -d` で新しい private なディレクトリを作ります。`mktemp -d` は既にある名前を使わず、mode 0700 で作ります。作れたときだけ先に進みます。
+      ```
+      OUT="$(mktemp -d "$HOME/magickit-p1/<sha>.XXXXXXXX")" || exit 1
+      ```
+   3. 実行は、絶対パスで、cwd を `$OUT` にして行います。出力の 2 つのファイルは、その新しいディレクトリの中に、上書きしない形（`set -C`）で作ります。inventory の終了コードを変数に取って記録し、その値をそのまま返します。
+      ```
+      cd "$OUT" && set -C && sudo /usr/bin/python3 -I -S /usr/local/lib/magickit-inventory/<sha>/inventory.py --config /usr/local/lib/magickit-inventory/<sha>/inventory.json > "$OUT/p1.json"; rc=$?; echo "exit=$rc" > "$OUT/exit-code" && (exit "$rc")
+      ```
+   4. 先に進むかどうかは、`$OUT/exit-code` に記録した値で決めます（下の、終了コード 3 で手順 2 に進まない、という規則）。シェルが返す値も同じ値ですが、判断の根拠は記録した値です。
+6. P1 を貼るときは、指定した sha、手順 3 の blob の値、手順 2 と手順 5 の `stat` の結果、`$OUT` の名前も書きます。
 
 - `inventory.json` には次を書きます。
   - `users`：対象の uid（`{{USER_SERVICES}}` を含む）
