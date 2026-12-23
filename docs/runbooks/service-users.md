@@ -55,21 +55,27 @@ root は slot の python を起動しません。依存パッケージ由来の 
 **inventory の設置（§3 と同じ条件、PR #221 の round 1 指摘 1）。** `{{USER_SERVICES}}` の checkout にある `inventory.py` と `inventory.json` を、sudo でそのまま実行したり読ませたりはしません。`{{USER_SERVICES}}` の権限で動くプロセスがその checkout を書き換えられるなら、sudo の直前に `inventory.py` を差し替えて root で任意の Python を動かせるからです。`-I -S` は、実行する script が本物かどうかを確かめません。実行した後に commit を記録しても、実際に動いた中身の証拠にはなりません。
 
 1. Takahito さんが、inventory を取り出す merge commit の sha（`develop` に入っている、レビュー済みのもの）を指定します。
-2. root が、§6 と同じ bare mirror から取り出します。checkout の作業ツリーは使いません。
-   ```
-   sudo install -d -o root -g root -m 0755 /usr/local/lib/magickit-inventory/<sha>
-   sudo git --git-dir=<bare mirror> show <sha>:ops/service_user/inventory.py | sudo tee /usr/local/lib/magickit-inventory/<sha>/inventory.py > /dev/null
-   ```
-   - 置いたファイルは `root:root` 0644 にします。
-   - `/usr/local/lib/magickit-inventory/<sha>` とその親（`/usr/local/lib/magickit-inventory`、`/usr/local/lib`、`/usr/local`、`/usr`、`/`）が、すべて root 所有で、root 以外が書き込めないことを `stat` で確かめます。1 つでも満たさなければ止めます。
-   - bare mirror そのものも、root 以外が書き込めないものを使います。
+2. root が、§6 と同じ bare mirror から取り出します。checkout の作業ツリーは使いません。bare mirror そのものも、root 以外が書き込めないものを使います。**特権で何かを書く前に**、次の順で置き場所を確かめます（PR #221 の round 2 指摘 1）。
+   1. 既にある親（`/`、`/usr`、`/usr/local`、`/usr/local/lib`、あれば `/usr/local/lib/magickit-inventory`）を `stat` で確かめます。どれも symlink でない実在のディレクトリで、root 所有で、group と other が書き込めないこと。1 つでも満たさなければ止めます。
+   2. `/usr/local/lib/magickit-inventory` が無ければ `sudo mkdir -m 0755 /usr/local/lib/magickit-inventory` で作ります。
+   3. `/usr/local/lib/magickit-inventory/<sha>` が既にあれば、中身が何であっても使わずに止めます（同じ sha のディレクトリは使い回しません）。無ければ `sudo mkdir -m 0700 /usr/local/lib/magickit-inventory/<sha>` で新しく作ります。`mkdir` は、既にあるものがあれば失敗するので、作れたときだけ先に進みます。このディレクトリは root だけが書き込めるので、ほかの uid が中に symlink などを置くことはできません。
+   4. その中に、ファイルを新しく作ります。既にあるファイルは上書きしません（`noclobber`）。
+      ```
+      sudo sh -c 'umask 022; set -C; git --git-dir=<bare mirror> show <sha>:ops/service_user/inventory.py > /usr/local/lib/magickit-inventory/<sha>/inventory.py'
+      ```
+      置いたファイルが `root:root` 0644 の通常のファイルであることを `stat` で確かめます。
 3. 実行の直前に、置いたファイルが指定した commit の blob と一致することを確かめます。`sudo git hash-object /usr/local/lib/magickit-inventory/<sha>/inventory.py` が `sudo git --git-dir=<bare mirror> rev-parse <sha>:ops/service_user/inventory.py` と一致しなければ実行しません。
-4. `inventory.json` は root が書き、`/usr/local/lib/magickit-inventory/<sha>/inventory.json`（`root:root` 0644）に置きます。中身はこの節の下の項目だけで、P1 を貼るときに一緒に貼ります。
-5. 実行は、絶対パスと、checkout の外の cwd で行います。出力も root 所有のディレクトリに書きます。
+4. `inventory.json` は root が、手順 2 の 4 と同じ形（`set -C`、`umask 022`）で `/usr/local/lib/magickit-inventory/<sha>/inventory.json` に新しく作ります（`root:root` 0644）。中身はこの節の下の項目だけで、P1 を貼るときに一緒に貼ります。
+5. 出力の置き場所は、作業する人が所有し、`{{USER_SERVICES}}` が書き込めないディレクトリにします（PR #221 の round 2 指摘 2）。checkout の中や `/` には書きません。たとえば次のとおりです。
    ```
-   cd / && sudo /usr/bin/python3 -I -S /usr/local/lib/magickit-inventory/<sha>/inventory.py --config /usr/local/lib/magickit-inventory/<sha>/inventory.json > p1.json
+   OUT="$HOME/magickit-p1/<sha>"
+   mkdir -p -m 0700 "$OUT"
    ```
-   （`p1.json` の書き出し先は、root か作業する人が所有し、`{{USER_SERVICES}}` が書き込めないディレクトリにします。）
+   `$OUT` とその親が作業する人か root の所有で、`{{USER_SERVICES}}` が書き込めないことを `stat` で確かめます。
+   実行は、絶対パスで、cwd を `$OUT` にして行います。終了コードはそのまま残します（終了コード 3 で手順 2 に進まない、という下の規則に使います）。
+   ```
+   cd "$OUT" && sudo /usr/bin/python3 -I -S /usr/local/lib/magickit-inventory/<sha>/inventory.py --config /usr/local/lib/magickit-inventory/<sha>/inventory.json > "$OUT/p1.json"; echo "exit=$?" | tee "$OUT/exit-code"
+   ```
 6. P1 を貼るときは、指定した sha、手順 3 の blob の値、手順 2 の `stat` の結果も書きます。
 
 - `inventory.json` には次を書きます。
@@ -143,7 +149,7 @@ root は slot の python を起動しません。依存パッケージ由来の 
 - 両方の group のメンバーと、その gid を primary group にしている user を記録します。
 - 稼働中の全プロセスの `/proc/<pid>/status`（Uid／Gid／Groups）を記録します。受入 3 として、Magickit には `prismind-principal` があり、Prismind にはないことを確かめます。
 - Prismind のデータディレクトリと保存ファイルの group が `prismind-principal` でないことを確かめます。Magickit の uid で `test -r` と `test -w` がどちらも失敗することも確かめます。
-- uid が `spirrow-magickit` のプロセスの木を、`subprocess_allowlist.py` の範囲と照合します。一致しなければ uid 境界の違反として §8 に従います（3b を戻すのは §8 の再開の条件がそろってからです）。
+- uid が `spirrow-magickit` のプロセスの木を、`subprocess_allowlist.py` の範囲と照合します。一致しなければ uid 境界の違反として §8 に従います（3b を戻すのは、§8 の 6 の別に承認された復旧の手順に従う場合だけです）。
 - 3b の後にもう一度、Magickit から Prismind への既存の呼び出しと、MindWire の host から Magickit に届くこと（ADR-2026-06-04-18）を確かめます。
 - 戻すための準備（前の unit と設定）が残っていることを書きます。
 
@@ -162,11 +168,12 @@ root は slot の python を起動しません。依存パッケージ由来の 
   2. Prismind と Conclair principal を、それぞれ独立に止めます。
   3. 両方が止まったことを確かめたところで、P の処理は終わりです。
   4. どちらかが止まったことを確かめられない場合は、どの復旧も始めず、このスレッドに報告します。
-  5. principal の経路を再開する条件は次の 3 つです。そろってから Recovery 表に従います。
+  5. **この手順書の uid 境界の違反の処理は、ここ（止めたことの確認と、このスレッドへの報告）で終わります**（PR #221 の round 2 指摘 3）。Prismind を止めた後は、受入 3 を確かめるためのプロセスが無いので、この手順書の中では再開の条件を確かめられません。
+  6. principal の経路の再開と、通常の戻し方（§10 の §3 など）への復帰は、この手順書では行いません。Takahito さんが別に承認した復旧の手順で行います。その手順には、少なくとも次を入れます。
      - 違反の原因を取り除いたこと。
      - Magickit の uid のプロセスの木を P1 と同じ方法で採取し直し、許可した一覧と一致したこと。
-     - 受入 3 を確かめ直したこと。
-  6. 通常の戻し方（§10 の §3 など）に戻ってよいのは、上の 5 の 3 条件がそろい、それをこのスレッドに記録した後だけです。そのときも §9 の条件（(c) なら下の「再起動の前の条件」）を先に満たします。
+     - principal の経路を閉じたまま Prismind を起動し、受入 3 を新しく確かめること。確かめられなければ、もう一度止めること。
+     - Conclair を再起動する前に、§9 の「再起動の前の条件」を満たすこと。
 - **手順 4 で問題があった場合**：§9 の条件を確かめてから 3b を戻します。
 
 ## 9. 3b を始める条件・戻す前の条件（r6 §G4、r7 §G5、r8 §G6）
@@ -176,8 +183,8 @@ root は slot の python を起動しません。依存パッケージ由来の 
 - **(a)** 同じプロセスの中で grants が変わらないことを、Conclair 側が保証している場合。保証の出典を記録します。MainPID と starttime が一致していれば、証拠は有効です。
 - **(b)** 読み込まれた grants の件数をその場で問い合わせられる場合。3b を始める直前と、戻す直前に件数を取得し直し、件数が 0 で、MainPID と starttime も一致することを確かめます。
 - **(c)** (a)・(b) がない場合、**またはその場で使えない場合**。Conclair principal を止め、止まったことを確かめた状態でだけ、3b を始めたり戻したりします。
-  - **再起動の前の条件**（PR #221 の round 1 指摘 3）：止めてもメモリ上の grants が消えるだけで、起動時に読む設定はそのままです。3b でも §10 の §3 でも Conclair は再起動するので、再起動の前に、起動時に読む設定（§10 の §1 の専用の設定ファイル、戻す場合は前の unit が読む設定）の grants が空であることを、ファイルの中身で確かめて記録します。
-  - 空であることを確かめられなければ、Conclair principal は止めたままにし、このスレッドに報告します。
+
+**再起動の前の条件（(a)・(b)・(c) のどれでも）**（PR #221 の round 1 指摘 3、round 2 指摘 4）：(a)・(b)・(c) は今動いているプロセスについての証拠です。3b でも §10 の §3 でも、Conclair は別のプロセスとして起動し直し、起動時に読む設定から grants を読みます。そのため、どの分岐を使う場合も、3b の切り替えで再起動する前と、戻すために再起動する前のそれぞれで、起動時に読む設定（3b なら §10 の §1 の専用の設定ファイル、戻す場合は前の unit が読む設定）の grants が空であることを、ファイルの中身で確かめて記録します。空であることを確かめられなければ、再起動はしません（(c) なら Conclair principal は止めたままです）。このスレッドに報告します。
 
 (a) か (b) を選んだ後でも、次のどれかが起きたら、その場で (c) に移ります。
 
@@ -200,7 +207,7 @@ root は slot の python を起動しません。依存パッケージ由来の 
 | §2 の手順 1〜4 | そのまま行います。手順 3 の確認は 2 つです。(1) peer uid：Magickit の専用 uid は通り、旧 uid（`{{USER_SERVICES}}`）は拒否されること。(2) relay の自動既読（今すでに動いている既存の機能）が切り替えの後も動くこと。どちらも今回の配備の確認で、段階 2 に移す operator_end の確認（手順 6、§4、§5）とは別です。(1) が失敗したら uid 境界の違反として §8 に従い、§3 は使いません。(2) だけが失敗したら §3 で戻します |
 | §2 の手順 5（grants を設定して再起動） | **今回は行いません。** grants は空のままです。段階 2 まで行いません |
 | §2 の手順 6（再起動後の再確認と、operator_end の 404 確認） | **今回は行いません。** 手順 5 の再起動が無いので、再確認の対象がありません。404 の確認は呼び出す入口が無いのでできません。中継の段階 2 を有効にするときの条件に移ります（T-magickit-session-operator-end-relay） |
-| §3（手順 3 の戻し方） | 有効です。ただし uid 境界の違反（旧 uid からの接続が拒否されない、など。§3 の「戻す条件」の 3 つ目の例を含みます）には使わず、§8 の「uid 境界の違反」に従います。§8 の再開の条件がそろうまで §3 には戻りません。§3 で Conclair を再起動する前に、§9 の (c) の「再起動の前の条件」を満たします |
+| §3（手順 3 の戻し方） | 有効です。ただし uid 境界の違反（旧 uid からの接続が拒否されない、など。§3 の「戻す条件」の 3 つ目の例を含みます）には使わず、§8 の「uid 境界の違反」に従います。§3 に戻るのは、§8 の 6 の別に承認された復旧の手順に従う場合だけです。§3 で Conclair を再起動する前に、§9 の「再起動の前の条件」を満たします |
 | §4（手順 6 で失敗したときの処理） | **今回は使いません。** 手順 6 を行わないためです。grants は最初から空なので、§4 の 1 が目指す状態に、前もって寄せてあります |
 | §5（手順 6 の合格条件） | **今回は使いません。** 段階 2 の条件として残します |
 
