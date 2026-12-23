@@ -1408,6 +1408,9 @@ service_health()
 chatroom spirrow-codepyxis `T-codepyxis-v1` の段階 3（裁定 msg-064・msg-065、Takahito 承認済み 2026-12-18）。
 CodePyxis 側の規則は spirrow-codepyxis の `docs/design.md` 7・13・14 章。
 
+> **実インフラ値の書き方**: `{{USER_SERVICES}}` は [[platform:infra-registry]] に登録された値を指す（`docs/deploy-hardening.md` 冒頭と同じ規約）。
+> `<CODEPYXIS_SOCKET>` は registry に項目が無い値の伏せ字で、実際の値は稼働設定 `config/magickit_config.yaml` の `codepyxis.socket` にある。
+
 | ツール | 面 | 用途 |
 |--------|----|------|
 | `codepyxis_search` | 両方 | 知見をキーワードで探す（段階 4 まで埋め込みなし）。結果に引用は入らない |
