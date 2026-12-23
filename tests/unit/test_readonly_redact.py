@@ -865,7 +865,8 @@ def test_authorization_inside_a_quoted_path_takes_the_whole_path(text: str) -> N
     for leaked in ("alice", "private", "project", "tenant42", "abc", "secretval", "privatebox"):
         assert leaked not in out
     assert out.startswith("open ")
-    assert "<PATH_1><REDACTED>" in out
+    assert out.split(" ", 1)[1][1:].startswith("<REDACTED>")
+    assert "<PATH_" not in out
 
 
 def test_authorization_after_a_quoted_path_keeps_the_path_rule() -> None:
@@ -893,9 +894,45 @@ def test_path_number_does_not_depend_on_the_credential() -> None:
         '"/home/alice/Authorization=xyz"\n'
         '"/home/alice/Authorization=abc"'
     )
-    assert out.split("\n") == ['"<PATH_1><REDACTED>'] * 3
+    assert out.split("\n") == ['"<REDACTED>'] * 3
     for leaked in ("alice", "abc", "xyz"):
         assert leaked not in out
+
+
+# --- PR #201 gate round 7 (local) ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "first, second",
+    [
+        ("Bearer abc", "Bearer xyz"),
+        ("password=abcdef", "password=uvwxyz"),
+        ("ghp_" + "a" * 30, "ghp_" + "b" * 30),
+    ],
+)
+def test_credential_before_the_header_does_not_number_the_path(first: str, second: str) -> None:
+    """Obj-7-1: a credential before the header inside a quoted path yields no numbered PATH."""
+    lines = [
+        f'"/home/alice/{first} Authorization=constant"',
+        f'"/home/alice/{second} Authorization=constant"',
+        f'"/home/alice/{first} Authorization=constant"',
+    ]
+    out = _text("\n".join(lines))
+    assert out.split("\n") == ['"<REDACTED>'] * 3
+    for leaked in (first, second, "alice", "constant"):
+        assert leaked not in out
+
+
+def test_json_inside_many_urls_scans_linearly() -> None:
+    """Obj-7-2: skipped JSON inside successive URLs does not re-walk ended spans."""
+    import time
+
+    text = "https://svc.invalid/x?ids=[1] " * 10_000
+    started = time.perf_counter()
+    out = _text(text)
+    elapsed = time.perf_counter() - started
+    assert out == "<ENDPOINT_1> " * 10_000
+    assert elapsed < 5.0
 
 
 def test_many_paths_and_headers_scan_linearly() -> None:

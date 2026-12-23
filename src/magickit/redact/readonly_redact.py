@@ -484,15 +484,17 @@ class Redactor:
         """Replace each Authorization value through its line end, unioned with a quoted path.
 
         If the header name starts inside a quoted host path, the path from its first character
-        through the header's line end is replaced (``"<PATH_n><REDACTED>``): the header's
-        replacement would otherwise consume the path's closing quote and leave the path to the
-        unquoted fallback, which stops at the first space. Both spans are measured on ``text``.
+        through the header's line end is replaced (``"<REDACTED>``): the header's replacement
+        would otherwise consume the path's closing quote and leave the path to the unquoted
+        fallback, which stops at the first space. Both spans are measured on ``text``.
 
-        The path's placeholder number is keyed on the path text BEFORE the header name only, so
-        it never depends on the credential: two paths differing only in the credential get the
-        same number, and a role cannot test a guessed credential by comparing numbers (PR #201
-        gate round 6, Obj-6-1;
-        tests/unit/test_readonly_redact.py::test_path_number_does_not_depend_on_the_credential).
+        That union gets the fixed marker, never a numbered ``PATH`` placeholder: any part of the
+        path can hold a credential (the one after ``Authorization`` or, before it, a ``Bearer x``
+        the later rules have not yet seen), and a number keyed on it would let a role test a
+        guessed credential by comparing numbers. Path correlation is given up for this case
+        (PR #201 gate round 6, Obj-6-1; round 7, Obj-7-1, fix_cut;
+        tests/unit/test_readonly_redact.py::test_path_number_does_not_depend_on_the_credential,
+        tests/unit/test_readonly_redact.py::test_credential_before_the_header_does_not_number_the_path).
         Paths and headers are both in position order, so one advancing index finds the covering
         path (round 6, Obj-6-2;
         tests/unit/test_readonly_redact.py::test_many_paths_and_headers_scan_linearly).
@@ -507,8 +509,7 @@ class Redactor:
             cover = paths[k] if k < len(paths) and paths[k][0] <= m.start() else None
             if cover is not None and cover[0] >= last:
                 pieces.append(text[last : cover[0]])
-                prefix = text[cover[0] : m.start()]
-                pieces.append(self.placeholder("PATH", prefix) + REDACTED)
+                pieces.append(REDACTED)
             else:
                 pieces.append(text[last : m.start(2)])
                 pieces.append(REDACTED)
@@ -673,6 +674,12 @@ class Redactor:
             # Only spans starting before ``end`` can contain or overlap ``[start, end)``; they are
             # a run from ``lo`` in the start-ordered list (PR #201 gate round 6, Obj-6-3;
             # tests/unit/test_readonly_redact.py::test_many_small_json_values_scan_linearly).
+            # Candidate starts only increase, so a span ending at or before ``start`` can never
+            # matter again: the leading run of those is dropped, which keeps successive
+            # skipped candidates from re-walking ended spans (round 7, Obj-7-2;
+            # tests/unit/test_readonly_redact.py::test_json_inside_many_urls_scans_linearly).
+            while lo < len(spans) and spans[lo][1] <= start:
+                lo += 1
             near = lo
             while near < len(spans) and spans[near][0] < end:
                 near += 1
