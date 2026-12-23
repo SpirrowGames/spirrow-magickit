@@ -1386,7 +1386,7 @@ service_health()
 #      "cognilens": {...}, "prismind": {...}, "lexora": {...}, "conclair": {...},
 #      "github_mcp": {"status": "healthy", "operation_count": 35, ...},
 #      "verimend": {"status": "healthy", "response_time_ms": 3.1, "url": "..."},
-#      "codepyxis": {"status": "healthy", "response_time_ms": 4.0, "socket": "/run/codepyxis/codepyxis.sock"}}}
+#      "codepyxis": {"status": "healthy", "response_time_ms": 4.0, "socket": "<CODEPYXIS_SOCKET>"}}}
 # github_mcp は GITHUB_MCP_PAT 未設定時 status="disabled"（表示はするが健全性比率からは除外）
 # verimend は board.verimend_url の GET /health。200 → healthy、それ以外 → unhealthy、
 # 例外 → error。比率に数える。board.verimend_url が空なら status="disabled"（比率の外）
@@ -1408,6 +1408,9 @@ service_health()
 chatroom spirrow-codepyxis `T-codepyxis-v1` の段階 3（裁定 msg-064・msg-065、Takahito 承認済み 2026-12-18）。
 CodePyxis 側の規則は spirrow-codepyxis の `docs/design.md` 7・13・14 章。
 
+> **実インフラ値の書き方**: `{{USER_SERVICES}}` は [[platform:infra-registry]] に登録された値を指す（`docs/deploy-hardening.md` 冒頭と同じ規約）。
+> `<CODEPYXIS_SOCKET>` は registry に項目が無い値の伏せ字で、実際の値は稼働設定 `config/magickit_config.yaml` の `codepyxis.socket` にある。
+
 | ツール | 面 | 用途 |
 |--------|----|------|
 | `codepyxis_search` | 両方 | 知見をキーワードで探す（段階 4 まで埋め込みなし）。結果に引用は入らない |
@@ -1418,13 +1421,13 @@ CodePyxis 側の規則は spirrow-codepyxis の `docs/design.md` 7・13・14 章
 | `codepyxis_verify_finding` | 両方 | 他の identity の知見を検証済み・反証にする（反証は根拠が必須） |
 | `codepyxis_flag_finding` | 両方 | 疑義の申し立てと解決 |
 
-- **CodePyxis への道は Unix socket 1 本** (`codepyxis.socket`、本番は `/run/codepyxis/codepyxis.sock`)。
-  CodePyxis は接続相手の uid (`SO_PEERCRED`) を確かめ、Magickit の実行ユーザー (sgadmin) を中継として許す。
+- **CodePyxis への道は Unix socket 1 本** (`codepyxis.socket`、本番は `<CODEPYXIS_SOCKET>`)。
+  CodePyxis は接続相手の uid (`SO_PEERCRED`) を確かめ、Magickit の実行ユーザー (`{{USER_SERVICES}}`) を中継として許す。
   空なら全ツールが、引数や登録簿を見る前に `CodePyxisNotConfigured` を返す
 - **書き込みは入口を名乗る**。認証のある面は `X-CodePyxis-Entry: public` と、アクセストークンから取った
   検証済みの主体 (`google:<email>`) を `X-CodePyxis-Principal` で送る。主体が取れなければ
   `PrincipalUnavailable` で送らない。無認証の面は `tailnet` だけを送る。CodePyxis は両方を追記だけの
-  監査に残す。これは「Magickit がそう言った」以上の保証ではない (sgadmin のどのプロセスでも socket に届く)
+  監査に残す。これは「Magickit がそう言った」以上の保証ではない (`{{USER_SERVICES}}` のどのプロセスでも socket に届く)
 - **書き込みは identity / role / embodiment が必須**。identity は自己申告 (chatroom と同じ)。role は
   chatroom の段 1 (`_check_role_allowed`) で identity の `allowed_roles` と照合する。**登録簿に無い
   identity は拒否** (`IdentityNotRegistered`) — chatroom の投稿は role を落として通すが、CodePyxis は
