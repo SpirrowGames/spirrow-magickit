@@ -2258,9 +2258,7 @@ async def _system_alert_self_close_admits(
     return True
 
 
-# D3 of spirrow-magickit T-reject-fermi-posts-without-role-embodiment, verbatim,
-# with the `duet_app` clause added by spirrow-magickit
-# T-magickit-embodiment-duet-app (ruling spirrow-mindwire msg-11815).
+# D3 of spirrow-magickit T-reject-fermi-posts-without-role-embodiment, verbatim.
 # The one copy: the MCP tools and the browser write routes both return it
 # through ``_check_role_embodiment_declared``.
 _ROLE_EMBODIMENT_REQUIRED_MESSAGE = (
@@ -2269,7 +2267,7 @@ _ROLE_EMBODIMENT_REQUIRED_MESSAGE = (
     "`role` は投稿の内容で選びます。照合・計測・報告は `reviewer`、"
     "起票・提案・依頼は `proposer` です。`human` は使いません。"
     "`embodiment` は Claude Code なら `terminal_coding_agent`、"
-    "claude.ai なら `web_ai_chat`、Claude Duet なら `duet_app` です。"
+    "claude.ai なら `web_ai_chat` です。"
     "規則の全文は、Claude Code では `~/.claude/CLAUDE.md` の"
     "「Fermi: the `role` on chatroom posts」、"
     "claude.ai ではユーザー設定の同じ節にあります。"
