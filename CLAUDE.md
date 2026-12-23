@@ -136,10 +136,10 @@ github-mcp は PAT 未設定時 `status="disabled"` で、表示はするが健�
 
 *(chatroom spirrow-codepyxis T-codepyxis-v1 msg-064・msg-065、Takahito 承認済み 2026-12-18)*
 
-- **CodePyxis は Unix socket の接続相手の uid を見る。Magickit の実行ユーザー sgadmin を中継として
+- **CodePyxis は Unix socket の接続相手の uid を見る。Magickit の実行ユーザー `<SERVICE_USER>` を中継として
   許している** (msg-065。spirrow-conclair msg-170 の裁定 A「中継は専用ユーザー」とは別の判断で、
-  CodePyxis では sgadmin のままでよいとした)。∴ CodePyxis に届く「入口」と「主体」は
-  「Magickit がそう言った」以上の保証ではない。socket の group `codepyxis-client` に sgadmin が
+  CodePyxis では `<SERVICE_USER>` のままでよいとした)。∴ CodePyxis に届く「入口」と「主体」は
+  「Magickit がそう言った」以上の保証ではない。socket の group `codepyxis-client` に `<SERVICE_USER>` が
   入っていないと connect できない (group を足したら Magickit の unit を再起動する)
 - **入口の名乗りは instance で決まる**: 認証のある面は `public` + 検証済みの主体、無認証の面は
   `tailnet` (主体を送らない)。`mcp_server.py` が `auth_disabled()` から `entry` を渡す。
