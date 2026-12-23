@@ -884,3 +884,41 @@ def test_many_small_json_values_scan_linearly() -> None:
     elapsed = time.perf_counter() - started
     assert out == text
     assert elapsed < 5.0
+
+
+def test_path_number_does_not_depend_on_the_credential() -> None:
+    """Obj-6-1: changing only the credential in a quoted path leaves its number unchanged."""
+    out = _text(
+        '"/home/alice/Authorization=abc"\n'
+        '"/home/alice/Authorization=xyz"\n'
+        '"/home/alice/Authorization=abc"'
+    )
+    assert out.split("\n") == ['"<PATH_1><REDACTED>'] * 3
+    for leaked in ("alice", "abc", "xyz"):
+        assert leaked not in out
+
+
+def test_many_paths_and_headers_scan_linearly() -> None:
+    """Obj-6-2: each header finds its covering path with one advancing index."""
+    import time
+
+    text = '"/home/alice/project" Authorization: Bearer abc\n' * 10_000
+    started = time.perf_counter()
+    out = _text(text)
+    elapsed = time.perf_counter() - started
+    assert out.count("<PATH_1>") == 10_000
+    assert "abc" not in out and "alice" not in out
+    assert elapsed < 5.0
+
+
+def test_many_json_values_before_many_urls_scan_linearly() -> None:
+    """Obj-6-3: spans after the JSON values are not visited once per value."""
+    import time
+
+    text = "{} " * 5_000 + "https://svc.invalid/x " * 10_000
+    started = time.perf_counter()
+    out = _text(text)
+    elapsed = time.perf_counter() - started
+    assert "svc.invalid" not in out
+    assert out.startswith("{} " * 5_000)
+    assert elapsed < 5.0

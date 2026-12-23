@@ -487,15 +487,28 @@ class Redactor:
         through the header's line end is replaced (``"<PATH_n><REDACTED>``): the header's
         replacement would otherwise consume the path's closing quote and leave the path to the
         unquoted fallback, which stops at the first space. Both spans are measured on ``text``.
+
+        The path's placeholder number is keyed on the path text BEFORE the header name only, so
+        it never depends on the credential: two paths differing only in the credential get the
+        same number, and a role cannot test a guessed credential by comparing numbers (PR #201
+        gate round 6, Obj-6-1;
+        tests/unit/test_readonly_redact.py::test_path_number_does_not_depend_on_the_credential).
+        Paths and headers are both in position order, so one advancing index finds the covering
+        path (round 6, Obj-6-2;
+        tests/unit/test_readonly_redact.py::test_many_paths_and_headers_scan_linearly).
         """
-        paths = [(m.start(2), m.end(), m.group(2)) for m in _QUOTED_HOST_PATH.finditer(text)]
+        paths = [(m.start(2), m.end()) for m in _QUOTED_HOST_PATH.finditer(text)]
         pieces: list[str] = []
         last = 0
+        k = 0
         for m in _AUTH_HEADER.finditer(text):
-            cover = next((p for p in paths if p[0] <= m.start() < p[1]), None)
+            while k < len(paths) and paths[k][1] <= m.start():
+                k += 1  # quoted paths do not overlap one another: an ended one never covers again
+            cover = paths[k] if k < len(paths) and paths[k][0] <= m.start() else None
             if cover is not None and cover[0] >= last:
                 pieces.append(text[last : cover[0]])
-                pieces.append(self.placeholder("PATH", cover[2]) + REDACTED)
+                prefix = text[cover[0] : m.start()]
+                pieces.append(self.placeholder("PATH", prefix) + REDACTED)
             else:
                 pieces.append(text[last : m.start(2)])
                 pieces.append(REDACTED)
@@ -621,7 +634,8 @@ class Redactor:
         # then be skipped as "inside the span" with no trigger left in the plain text to remove
         # it (PR #201 gate round 4, Obj-4-1;
         # tests/unit/test_readonly_redact.py::test_authorization_in_one_object_does_not_hide_the_next).
-        protected, auth_values = _protected_spans(value, 0)
+        spans = _protected_spans(value, 0)
+        lo = 0  # spans[:lo] start before ``plain_from`` and are spent
         # An Authorization value runs to the end of its line. JSON that starts inside it is part
         # of it (``username="a[1]"``): wholly inside, the header rule replaces it with the rest
         # of the line; running past the line end, it fails closed. JSON that starts before the
@@ -656,6 +670,14 @@ class Redactor:
             if not isinstance(parsed, dict | list):
                 pos = start + 1
                 continue
+            # Only spans starting before ``end`` can contain or overlap ``[start, end)``; they are
+            # a run from ``lo`` in the start-ordered list (PR #201 gate round 6, Obj-6-3;
+            # tests/unit/test_readonly_redact.py::test_many_small_json_values_scan_linearly).
+            near = lo
+            while near < len(spans) and spans[near][0] < end:
+                near += 1
+            protected = [(a, b) for a, b, auth in spans[lo:near] if not auth]
+            auth_values = [(a, b) for a, b, auth in spans[lo:near] if auth]
             if any(a <= start and end <= b for a, b in protected):
                 pos = start + 1
                 continue  # wholly inside the span: its own rule replaces it with the span
@@ -682,27 +704,29 @@ class Redactor:
             # remaining spans are just filtered (PR #201 gate round 4, Obj-4-1, and round 5,
             # Obj-5-2; tests/unit/test_readonly_redact.py::test_authorization_in_one_object_does_not_hide_the_next,
             # tests/unit/test_readonly_redact.py::test_many_small_json_values_scan_linearly).
-            if any(a < end < b for a, b in protected + auth_values):
-                protected, auth_values = _protected_spans(value, plain_from)
+            if any(b > end for _, b, _ in spans[lo:near]):
+                spans = _protected_spans(value, plain_from)
+                lo = 0
             else:
-                protected = [(a, b) for a, b in protected if a >= end]
-                auth_values = [(a, b) for a, b in auth_values if a >= end]
+                lo = near
         pieces.append(self.text(value[plain_from:]))
         return "".join(pieces)
 
 
-def _protected_spans(
-    value: str, offset: int
-) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
-    """URL / quoted-path spans and Authorization value spans of ``value[offset:]``, in ``value``.
+def _protected_spans(value: str, offset: int) -> list[tuple[int, int, bool]]:
+    """URL / quoted-path / Authorization value spans of ``value[offset:]``, in ``value``.
 
-    Measured on the slice, as the plain-text rules see it after ``offset``.
+    Measured on the slice, as the plain-text rules see it after ``offset``. Each entry is
+    ``(start, end, is_authorization)``, the list ordered by start.
     """
     rest = value[offset:]
-    protected = [(a + offset, b + offset) for a, b in _url_spans(rest)]
-    protected += [(m.start() + offset, m.end() + offset) for m in _QUOTED_HOST_PATH.finditer(rest)]
-    auth_values = [(m.start(2) + offset, m.end(2) + offset) for m in _AUTH_HEADER.finditer(rest)]
-    return protected, auth_values
+    spans = [(a + offset, b + offset, False) for a, b in _url_spans(rest)]
+    for m in _QUOTED_HOST_PATH.finditer(rest):
+        spans.append((m.start() + offset, m.end() + offset, False))
+    for m in _AUTH_HEADER.finditer(rest):
+        spans.append((m.start(2) + offset, m.end(2) + offset, True))
+    spans.sort()
+    return spans
 
 
 def redact_result(value: Any, *, redactor_factory: Callable[[], Redactor] = Redactor) -> Any:
