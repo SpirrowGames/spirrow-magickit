@@ -1419,12 +1419,12 @@ CodePyxis 側の規則は spirrow-codepyxis の `docs/design.md` 7・13・14 章
 | `codepyxis_flag_finding` | 両方 | 疑義の申し立てと解決 |
 
 - **CodePyxis への道は Unix socket 1 本** (`codepyxis.socket`、本番は `<CODEPYXIS_SOCKET>`)。
-  CodePyxis は接続相手の uid (`SO_PEERCRED`) を確かめ、Magickit の実行ユーザー (`<SERVICE_USER>`) を中継として許す。
+  CodePyxis は接続相手の uid (`SO_PEERCRED`) を確かめ、Magickit の実行ユーザー (`{{USER_SERVICES}}`) を中継として許す。
   空なら全ツールが、引数や登録簿を見る前に `CodePyxisNotConfigured` を返す
 - **書き込みは入口を名乗る**。認証のある面は `X-CodePyxis-Entry: public` と、アクセストークンから取った
   検証済みの主体 (`google:<email>`) を `X-CodePyxis-Principal` で送る。主体が取れなければ
   `PrincipalUnavailable` で送らない。無認証の面は `tailnet` だけを送る。CodePyxis は両方を追記だけの
-  監査に残す。これは「Magickit がそう言った」以上の保証ではない (`<SERVICE_USER>` のどのプロセスでも socket に届く)
+  監査に残す。これは「Magickit がそう言った」以上の保証ではない (`{{USER_SERVICES}}` のどのプロセスでも socket に届く)
 - **書き込みは identity / role / embodiment が必須**。identity は自己申告 (chatroom と同じ)。role は
   chatroom の段 1 (`_check_role_allowed`) で identity の `allowed_roles` と照合する。**登録簿に無い
   identity は拒否** (`IdentityNotRegistered`) — chatroom の投稿は role を落として通すが、CodePyxis は
