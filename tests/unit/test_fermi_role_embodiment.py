@@ -32,6 +32,8 @@ from magickit.mcp.tools import chatroom as chatroom_tools
 
 # D3 (Fermi msg-2262), split only at points where the original has no space,
 # so the adjacent literals concatenate to the exact agreed text.
+# The `duet_app` clause PR #194 added was withdrawn by
+# T-magickit-embodiment-duet-app-correction (see the constant's comment).
 D3_TEXT = (
     "Fermi の投稿には `role` と `embodiment` の明示が必要です"
     "（spirrow-mindwire T-fermi-declares-role）。"
@@ -513,6 +515,13 @@ async def test_mcp_post_duet_app_is_forwarded_and_read_back_unchanged(world, too
     stand-in for Conclair). It is not a cross-project integration test;
     actual storage in Conclair is R-2b's evidence
     (spirrow-conclair/T-conclair-embodiment-duet-app).
+
+    The author is Noether, not Fermi: under D-6 of spirrow-mindwire
+    T-noether-duet-background-identity Fermi does not post from Duet, so this
+    test pins neither acceptance nor refusal of a Fermi ``duet_app`` post
+    (T-magickit-embodiment-duet-app-correction). Fermi's declared ``role`` and
+    ``embodiment`` surviving the write is pinned by
+    ``test_mcp_post_declared_succeeds`` / ``test_ui_post_declared_succeeds``.
     """
     world.seed_thread(owner="Noether")
     result = await _mcp_post(tools, author="Noether", embodiment="duet_app")
@@ -750,12 +759,19 @@ async def test_ui_post_declared_succeeds(world, client) -> None:
     )
     assert response.status_code == 200, response.text
     assert world.conclair.threads["T-1"]["msg_count"] == 2
+    msg = world.conclair.messages[-1]
+    assert (msg["author"], msg["role"], msg["embodiment"]) == (
+        "Fermi",
+        "reviewer",
+        "web_ai_chat",
+    )
 
 
 @pytest.mark.asyncio
 async def test_ui_post_duet_app_is_stored_as_given(world, client) -> None:
     """R-2a (a), browser route: ``embodiment=duet_app`` reaches the (fake)
-    Conclair unchanged. Same evidence boundary as the MCP test above."""
+    Conclair unchanged. Same evidence boundary, and the same reason for the
+    Noether author, as the MCP test above."""
     world.seed_thread(owner="Noether")
     response = await client.post(
         "/ui/projects/p/threads/T-1/messages",

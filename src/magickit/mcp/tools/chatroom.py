@@ -2259,6 +2259,10 @@ async def _system_alert_self_close_admits(
 
 
 # D3 of spirrow-magickit T-reject-fermi-posts-without-role-embodiment, verbatim.
+# A `duet_app` clause added by spirrow-magickit T-magickit-embodiment-duet-app
+# (PR #194) was withdrawn by spirrow-magickit
+# T-magickit-embodiment-duet-app-correction: under D-6 of spirrow-mindwire
+# T-noether-duet-background-identity (msg-12638) Fermi does not post from Duet.
 # The one copy: the MCP tools and the browser write routes both return it
 # through ``_check_role_embodiment_declared``.
 _ROLE_EMBODIMENT_REQUIRED_MESSAGE = (
