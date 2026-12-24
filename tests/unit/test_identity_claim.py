@@ -699,8 +699,10 @@ async def test_12_mcp_release_refusals(env: Env):
 async def test_12b_owner_checks_come_before_stale(env: Env):
     """Release and heartbeat check the owner before the state: a non-owner's
     refusal (``not_owner`` / ``owner_unknown`` / ``unauthenticated``) does not
-    carry the claim's lifecycle state. The refusal code itself still tells
-    an existing claim from ``not_found`` and whether an owner is recorded."""
+    carry the claim's lifecycle state. ``not_owner`` and ``owner_unknown``
+    still tell an existing claim from ``not_found`` and whether an owner is
+    recorded; ``unauthenticated`` (release) is answered before the store is
+    opened, so it reveals neither (test 20)."""
     env.principal = None
     null_row = await env.claim("r-null", identity="Bohr")
     env.principal = ALICE
