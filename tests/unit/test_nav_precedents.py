@@ -38,10 +38,12 @@ def _badge(html: str, badge_id: str) -> str:
     属性の並び・空白・aria-label の文言には依存しない。
     """
     m = re.search(
-        r'<span\b([^>]*\bid="' + re.escape(badge_id) + r'"[^>]*)>([^<]*)</span>', html
+        r'<span(?=\s)([^>]*\sid="' + re.escape(badge_id) + r'"[^>]*)>([^<]*)</span>',
+        html,
     )
     assert m, f"badge {badge_id} not rendered"
-    assert 'hx-swap-oob="true"' in m.group(1)
+    # 属性名は空白の直後で照合する（``data-id=`` / ``x-hx-swap-oob=`` を受け付けない）。
+    assert re.search(r'\shx-swap-oob="true"', m.group(1))
     return m.group(2)
 
 
