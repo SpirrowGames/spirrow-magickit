@@ -15,22 +15,34 @@
 
 from __future__ import annotations
 
+import re
+
 import httpx
 import pytest
 
 from magickit.core import discretion_precedents as dp
 from magickit.main import create_app
 from magickit.core import board_lanes
-from magickit.web import board, stops_view
+from magickit.web import board, nav, stops_view
 from magickit.web import precedents as pw
 from tests.unit.test_board import _FrozenClock, _no_deploys
 from tests.unit.test_inbox import _ledger, _nav, _nav_adapter
 from tests.unit.test_precedents_view import _candidate
 
 PRECEDENTS_HREF = 'href="/dashboard/precedents"'
-BADGE = 'id="nav-count-precedents" aria-label="承認待ちの判例の候補の件数" hx-swap-oob="true">'
-TODO_BADGE = 'id="nav-count-todo" aria-label="未対応の件数" hx-swap-oob="true">'
-STOPS_BADGE = 'id="nav-count-stops" aria-label="止まっているものと動きのないループの件数"'
+
+
+def _badge(html: str, badge_id: str) -> str:
+    """``id`` で選んだバッジ ``<span>`` の文字。OOB で差し替わることも確かめる。
+
+    属性の並び・空白・aria-label の文言には依存しない。
+    """
+    m = re.search(
+        r'<span\b([^>]*\bid="' + re.escape(badge_id) + r'"[^>]*)>([^<]*)</span>', html
+    )
+    assert m, f"badge {badge_id} not rendered"
+    assert 'hx-swap-oob="true"' in m.group(1)
+    return m.group(2)
 
 
 @pytest.fixture(autouse=True)
@@ -38,7 +50,7 @@ def _one_clock(monkeypatch):
     monkeypatch.setattr(board, "datetime", _FrozenClock)
     monkeypatch.setattr(board_lanes, "datetime", _FrozenClock)
     board._forget_cache()
-    stops_view._CACHE = None
+    monkeypatch.setattr(stops_view, "_CACHE", None)
     yield
     board._forget_cache()
 
@@ -101,15 +113,27 @@ async def test_the_precedents_badge_counts_current_candidates_only(
 
     html = await _nav(temp_db_path, monkeypatch, _nav_adapter())
 
-    assert BADGE + "2<" in html
-    assert TODO_BADGE in html and STOPS_BADGE in html
+    assert _badge(html, "nav-count-precedents") == "2"
+    _badge(html, "nav-count-todo")
+    _badge(html, "nav-count-stops")
 
 
-async def test_no_candidates_shows_no_precedents_badge(temp_db_path, monkeypatch):
+async def test_no_candidates_shows_no_precedents_badge(
+    temp_db_path, monkeypatch, isolated_precedent_stores
+):
+    """空の store は例外ではなく 0 を返し、0 は空のバッジになる。
+
+    ``_precedent_candidates`` は例外を None に変え、None も空に描画されるので、
+    描画だけでは「読めた 0」と「読めなかった」を区別できない。先に 0 を確かめる。
+    """
+    store, _ = isolated_precedent_stores
     _no_deploys(monkeypatch)
+    assert await store.count_current(dp.STATUS_CANDIDATE) == 0
+    assert await nav._precedent_candidates() == 0
+
     html = await _nav(temp_db_path, monkeypatch, _nav_adapter())
 
-    assert BADGE + "<" in html
+    assert _badge(html, "nav-count-precedents") == ""
 
 
 async def test_a_failing_precedent_store_blanks_only_its_badge(temp_db_path, monkeypatch):
@@ -127,6 +151,6 @@ async def test_a_failing_precedent_store_blanks_only_its_badge(temp_db_path, mon
     await _put_material(temp_db_path)
     html = await _nav(temp_db_path, monkeypatch, _nav_adapter())
 
-    assert BADGE + "<" in html
-    assert TODO_BADGE + "1<" in html
-    assert html.split(STOPS_BADGE)[1].split("</span>")[0].endswith(">3")
+    assert _badge(html, "nav-count-precedents") == ""
+    assert _badge(html, "nav-count-todo") == "1"
+    assert _badge(html, "nav-count-stops") == "3"
