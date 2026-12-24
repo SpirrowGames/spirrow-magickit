@@ -146,12 +146,21 @@ def _stored(row: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-#: Columns never returned over MCP: they hold ``google:<email>``.
-_HIDDEN_COLUMNS = ("principal", "released_by")
+#: The only row fields ``identity_claim_list`` returns over MCP. An allowlist,
+#: so a column added to the store later stays private until it is named here;
+#: ``principal`` and ``released_by`` (``google:<email>``) are never in it.
+#: Pinned by tests/unit/test_identity_claim.py::test_17_principal_never_in_answers
+#: and ::test_list_row_fields_are_the_allowlist.
+_PUBLIC_ROW_FIELDS = (
+    "request_id", "claim_id", "project", "identity_key", "identity_raw",
+    "thread_id", "executor", "state", "instance_id", "cc_session_uuid",
+    "claimed_at", "last_heartbeat_at", "blocked_by", "released_at",
+    "release_via", "release_reason", "liveness",
+)
 
 
 def _public_row(row: dict[str, Any]) -> dict[str, Any]:
-    out = {k: v for k, v in row.items() if k not in _HIDDEN_COLUMNS}
+    out = {k: row[k] for k in _PUBLIC_ROW_FIELDS if k in row}
     out["owner_bound"] = row.get("principal") is not None
     return out
 

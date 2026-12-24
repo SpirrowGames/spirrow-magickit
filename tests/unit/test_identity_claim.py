@@ -2,8 +2,8 @@
 
 Test numbers follow T48 v4 §4 (1-5, 9-11, 13) and design v2 §5 (5b, 5c, 9b,
 13b, 10b, 14). Stage 2 (Bohr v1 msg-3698 §6, v2 msg-3749 §4, v3 msg-3751 §4)
-adds 11 (rewritten), 12, 15-18 and 20-23; 19 (M-4) is in
-test_chatroom_relay.py. Every store here is built on one temp SQLite file; "restart"
+adds 11 (rewritten), 12, 12b, 15-18 and 20-23; 19 (M-4) is in
+test_chatroom_relay_auth_integration.py. Every store here is built on one temp SQLite file; "restart"
 means a new store instance on the same file, the way a new process sees it.
 """
 
@@ -492,7 +492,7 @@ async def test_identity_spelling_variant_is_not_a_mismatch(env: Env):
     assert again["claim_id"] == first["claim_id"]
 
 
-# --- 11: MCP release disabled, CLI releases -------------------------------
+# --- 11: owner releases over MCP, CLI releases -----------------------------
 
 
 async def test_11_owner_release_and_cli_release(env: Env):
@@ -696,6 +696,42 @@ async def test_12_mcp_release_refusals(env: Env):
     assert len(await env.store().read_audit()) == 1
 
 
+async def test_12b_owner_checks_come_before_stale(env: Env):
+    """Release and heartbeat check the owner before the state: a non-owner
+    learns nothing about an inactive claim, not even that it is inactive."""
+    env.principal = None
+    null_row = await env.claim("r-null", identity="Bohr")
+    env.principal = ALICE
+    mine = await env.claim("r-a")
+    release = env.tools["identity_release"]
+    hb = env.tools["identity_heartbeat"]
+    assert (await release(claim_id=mine["claim_id"], reason="x"))["ok"] is True
+    res = await env.store().release_by_human(
+        null_row["claim_id"], released_by="takahito", reason="host")
+    assert res["result"] == "released"
+    # (caller, claim, release error, heartbeat error); a caller with no
+    # principal never gets past `unauthenticated` on release (test 20).
+    cases = [(BOB, mine, "not_owner", "not_owner"),
+             (None, mine, "unauthenticated", "not_owner"),
+             (ALICE, null_row, "owner_unknown", "owner_unknown"),
+             (BOB, null_row, "owner_unknown", "owner_unknown")]
+    for who, claim, rel_error, hb_error in cases:
+        env.principal = who
+        for out, error in (
+                (await release(claim_id=claim["claim_id"], reason="x"), rel_error),
+                (await hb(claim_id=claim["claim_id"]), hb_error)):
+            assert out["ok"] is False and out["error"] == error, (who, out)
+            assert "state" not in out, (who, out)
+    # The owner of each still gets stale.
+    env.principal = ALICE
+    assert (await release(claim_id=mine["claim_id"], reason="x"))["error"] == "stale"
+    assert (await hb(claim_id=mine["claim_id"]))["error"] == "stale"
+    env.principal = None
+    assert (await hb(claim_id=null_row["claim_id"]))["error"] == "stale"
+    assert {r["request_id"]: r["state"] for r in _rows(env.db)} == {
+        "r-null": "released_by_human", "r-a": "released"}
+
+
 @pytest.mark.parametrize("prismind", ["registered", "down"])
 async def test_15_owner_released_resend_stays_released(env: Env, prismind):
     env.principal = ALICE
@@ -763,6 +799,15 @@ async def test_17_principal_never_in_answers(env: Env):
     listed = answers[-1]["claims"][0]
     assert "principal" not in listed and "released_by" not in listed
     assert listed["owner_bound"] is True
+
+
+async def test_list_row_fields_are_the_allowlist(env: Env):
+    env.principal = ALICE
+    await env.claim("r-1")
+    listed = (await env.tools["identity_claim_list"]())["claims"][0]
+    assert set(listed) <= set(claim_tools._PUBLIC_ROW_FIELDS) | {"owner_bound"}
+    assert "principal" not in claim_tools._PUBLIC_ROW_FIELDS
+    assert "released_by" not in claim_tools._PUBLIC_ROW_FIELDS
 
 
 async def test_18_heartbeat_owner_checks(env: Env):

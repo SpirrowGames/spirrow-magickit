@@ -309,7 +309,9 @@ async def test_19_relay_credential_reaches_the_claim_tools(claim_mcp: Any) -> No
     """T48 stage 2 test 19 (M-4 extension, ruling A msg-3744): through the
     production auth provider, the relay credential calls the 4 claim tools
     but not ``identity_claim_list``; an ordinary credential keeps every claim
-    tool, cannot see the relay's claim, and still may not relay."""
+    tool and can enumerate the relay's claim through ``identity_claim_list``,
+    but cannot fetch it through the owner-only lookup or release it, and still
+    may not relay."""
     claim_args = {
         "project": "spirrow-magickit",
         "identity": "Heisenberg",
