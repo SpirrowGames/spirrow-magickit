@@ -1,0 +1,132 @@
+"""サイドバーの「判例」— T-precedents-page-not-linked-from-dashboard。
+
+正本: Bohr 設計 v1 (msg-3772) B-1〜B-3。起票は Fermi msg-3762。
+
+固定すること:
+
+- どのページのサイドバーにも ``/dashboard/precedents`` へのリンクが 1 つあり、
+  判例のページ以外ではそれに ``aria-current`` が付かない (B-3 1)。
+- 判例のページでは ``aria-current="page"`` が 1 つだけで、判例のリンクに付く (B-3 2)。
+- ``/dashboard/_nav_counts`` は current が candidate の判例だけを数える。
+  candidate から active に移った判例の旧い candidate 行は数えない。0 件と
+  読めなかったときは空 (``0`` と書かない)。判例が読めなくても他の 2 つの
+  バッジはそのまま返る (B-3 3)。
+"""
+
+from __future__ import annotations
+
+import httpx
+import pytest
+
+from magickit.core import discretion_precedents as dp
+from magickit.main import create_app
+from magickit.core import board_lanes
+from magickit.web import board, stops_view
+from magickit.web import precedents as pw
+from tests.unit.test_board import _FrozenClock, _no_deploys
+from tests.unit.test_inbox import _ledger, _nav, _nav_adapter
+from tests.unit.test_precedents_view import _candidate
+
+PRECEDENTS_HREF = 'href="/dashboard/precedents"'
+BADGE = 'id="nav-count-precedents" aria-label="承認待ちの判例の候補の件数" hx-swap-oob="true">'
+TODO_BADGE = 'id="nav-count-todo" aria-label="未対応の件数" hx-swap-oob="true">'
+STOPS_BADGE = 'id="nav-count-stops" aria-label="止まっているものと動きのないループの件数"'
+
+
+@pytest.fixture(autouse=True)
+def _one_clock(monkeypatch):
+    monkeypatch.setattr(board, "datetime", _FrozenClock)
+    monkeypatch.setattr(board_lanes, "datetime", _FrozenClock)
+    board._forget_cache()
+    stops_view._CACHE = None
+    yield
+    board._forget_cache()
+
+
+async def _get(path: str) -> str:
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=create_app()), base_url="http://test"
+    ) as client:
+        r = await client.get(path)
+    assert r.status_code == 200, r.text
+    return r.text
+
+
+def _precedents_link(html: str) -> str:
+    """判例のリンクの ``<a ...>`` 開始タグ。"""
+    assert html.count(PRECEDENTS_HREF) == 1
+    start = html.rfind("<a ", 0, html.index(PRECEDENTS_HREF))
+    return html[start : html.index(">", html.index(PRECEDENTS_HREF)) + 1]
+
+
+@pytest.mark.parametrize("path", ["/dashboard/tasks", "/dashboard/decisions"])
+async def test_every_page_links_the_precedents_page(monkeypatch, path):
+    _no_deploys(monkeypatch)
+    html = await _get(path)
+
+    link = _precedents_link(html)
+    assert 'class="sidebar-link"' in link
+    assert "aria-current" not in link
+    assert "<span>判例</span>" in html
+
+
+async def test_the_precedents_page_marks_its_own_link(monkeypatch):
+    _no_deploys(monkeypatch)
+    html = await _get("/dashboard/precedents")
+
+    assert html.count('aria-current="page"') == 1
+    link = _precedents_link(html)
+    assert 'aria-current="page"' in link
+    assert "is-active" in link
+
+
+async def test_the_precedents_badge_counts_current_candidates_only(
+    temp_db_path, monkeypatch, isolated_precedent_stores
+):
+    """候補 2 件 + 有効 1 件 (rev 1 は candidate の旧行を持つ) → 2。"""
+    store, _ = isolated_precedent_stores
+    monkeypatch.setattr(pw, "_max_active", lambda: dp.DEFAULT_MAX_ACTIVE)
+    _no_deploys(monkeypatch)
+    await _candidate(store)
+    await _candidate(store)
+    approved = await _candidate(store)
+    await pw.transition(
+        precedent_id=approved["precedent_id"], expected_rev=1, to_status=dp.STATUS_ACTIVE,
+        approver="takahito@example.com", approved_via="dashboard_tailnet",
+    )
+    history = await store.list_rows(history=True)
+    assert [r["status"] for r in history if r["precedent_id"] == approved["precedent_id"]] == [
+        dp.STATUS_CANDIDATE, dp.STATUS_ACTIVE,
+    ]
+
+    html = await _nav(temp_db_path, monkeypatch, _nav_adapter())
+
+    assert BADGE + "2<" in html
+    assert TODO_BADGE in html and STOPS_BADGE in html
+
+
+async def test_no_candidates_shows_no_precedents_badge(temp_db_path, monkeypatch):
+    _no_deploys(monkeypatch)
+    html = await _nav(temp_db_path, monkeypatch, _nav_adapter())
+
+    assert BADGE + "<" in html
+
+
+async def test_a_failing_precedent_store_blanks_only_its_badge(temp_db_path, monkeypatch):
+    """判例が読めなくても、やること 1・停止 3 はそのまま出る (test_inbox と同じ種)。"""
+    _no_deploys(monkeypatch)
+    await _ledger(temp_db_path, ["thread:p/T-1", "pr:o/r#1"])
+
+    class _Broken:
+        async def count_current(self, status):
+            raise RuntimeError("db gone")
+
+    monkeypatch.setattr(pw, "_get_store", lambda: _Broken())
+    from tests.unit.test_board import _put_material
+
+    await _put_material(temp_db_path)
+    html = await _nav(temp_db_path, monkeypatch, _nav_adapter())
+
+    assert BADGE + "<" in html
+    assert TODO_BADGE + "1<" in html
+    assert html.split(STOPS_BADGE)[1].split("</span>")[0].endswith(">3")
