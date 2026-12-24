@@ -547,22 +547,51 @@ _ASK_OR_TIER_C_LINE_RE = re.compile(r"^\s*(?:ASK|TIER-C)\s*:", re.IGNORECASE)
 #: 通常のカードにする (fail-closed)。宛先が role の節も同じ扱い。
 _CHOICE_REQUEST_RE = re.compile(
     r"[?？]|どちら|いずれ|ますか|ですか|でしょうか|選んで|選択|決めて|判断して"
-    r"|\bwhich\b|\bwhether\b|\bchoose\b|\bdecide\b",
+    r"|\bwhich\b|\bwhether\b|\bchoose\b|\bdecide\b"
+    # 疑問符の無い依頼・呼びかけ (PR #226 round 1 finding 2)。role 宛ての依頼も
+    # 当たるが、誰への依頼かを本文から確定できないので通常カードにする。
+    r"|ください|下さい|ご指定|ご指示|ご確認|ご判断|お願い|指定して|教えて"
+    r"|さん[、,，\s]|\bplease\b",
     re.IGNORECASE,
 )
+#: 3 役の投稿が「人への問いは無い」と自ら宣言する行 (最終行の直前に置く)。
+#: 自由記述の role 投稿は、この宣言があるときだけ「既知の進行通知の形」として
+#: 扱う (PR #226 round 1 finding 2 fix_cut)。
+_TIER_C_CHECK_NONE_RE = re.compile(r"^\s*TIER-C-CHECK:\s*none\s*$", re.IGNORECASE)
 _NEXT_ROLE_LINE_RE = re.compile(
     rf"^\s*{re.escape(decisions_module._NEXT_KEYWORD)}\s*(\S+)\s*$"
 )
 
 
-def _relay_principal() -> str:
-    """設定の ``chatroom_relay_principal`` (読めなければ空)。"""
+#: ``relay_principal`` を渡さなかったとき (設定から読む) の印。
+_LOOKUP = object()
+
+
+def _relay_principal() -> str | None:
+    """設定の ``chatroom_relay_principal``。読めた空の設定は ``""``、読めなかった
+    ときは ``None`` (PR #226 round 1 finding 3: 区別して、読めなければ判定しない)。
+
+    Pinned by ``tests/unit/test_escalation_fallback_labels.py::
+    test_relay_lookup_failure_declines_stall``.
+    """
     try:
         from magickit.config import get_settings
 
         return str(get_settings().chatroom_relay_principal or "")
     except Exception:  # noqa: BLE001
-        return ""
+        return None
+
+
+def _has_stop_evidence(head_row: dict[str, Any] | None) -> bool:
+    """条件 1 (停止の根拠) の唯一の定義。表示と route の再計算の両方が使う。
+
+    Pinned by ``tests/unit/test_escalation_fallback_labels.py::
+    test_stop_evidence_predicate``.
+    """
+    if not isinstance(head_row, dict):
+        return False
+    reason = head_row.get("stop_reason")
+    return isinstance(reason, str) and reason in STALL_STOP_REASONS
 
 
 def _is_human_decide(msg: dict[str, Any], authors: frozenset[str], relay: str) -> bool:
@@ -596,13 +625,23 @@ def _is_human_decide(msg: dict[str, Any], authors: frozenset[str], relay: str) -
     return principal.startswith((PRINCIPAL_PREFIX, PRINCIPAL_GOOGLE_PREFIX))
 
 
-def _role_handoff(content: str) -> str | None:
-    """最終行が ``NEXT: <role>`` (human ではない) ならその宛先。"""
+def _role_handoff(content: str, authors: frozenset[str]) -> str | None:
+    """最終行が ``NEXT: <role>`` で、宛先がこのスレッドの 3 役のどれかならその宛先。
+
+    宛先は ``authors`` (casefold 済み) と照合する。``nobody``・``unknown``・
+    ``Heisenberg,`` のような未知・崩れた宛先は ``None`` (PR #226 round 1
+    finding 1)。
+
+    Pinned by ``tests/unit/test_escalation_fallback_labels.py::
+    test_unknown_or_malformed_recipient_is_not_a_handoff``.
+    """
     last = _final_line(content)
     if _HUMAN_HANDOFF_LINE_RE.match(last):
         return None
     hit = _NEXT_ROLE_LINE_RE.match(last)
-    return hit.group(1) if hit else None
+    if not hit or hit.group(1).casefold() not in authors:
+        return None
+    return hit.group(1)
 
 
 def _no_new_question(msg: dict[str, Any], authors: frozenset[str]) -> bool:
@@ -611,8 +650,10 @@ def _no_new_question(msg: dict[str, Any], authors: frozenset[str]) -> bool:
     - 最終行が ``NEXT: human`` の投稿は、作者に関係なく偽 (Obj-5-1: 途中の
       停止通知も含む)。作者の判定より先に見る。
     - :data:`SYSTEM_AUTHORS` の投稿は真。
-    - 3 役の投稿は、最終行が ``NEXT: <role>``、``ASK:`` / ``TIER-C:`` の行が
-      無く、選択を求める節かもしれない行も無いときだけ真 (Obj-4-2)。
+    - 3 役の投稿は、最終行が 3 役宛ての ``NEXT: <role>``、その直前の行が
+      ``TIER-C-CHECK: none`` (人への問いは無いという作者の宣言)、``ASK:`` /
+      ``TIER-C:`` の行が無く、選択・依頼かもしれない行も無いときだけ真
+      (Obj-4-2、PR #226 round 1 finding 2)。
     - それ以外 (人・作者不明) は偽。
     """
     content = str(msg.get("content") or "")
@@ -621,10 +662,16 @@ def _no_new_question(msg: dict[str, Any], authors: frozenset[str]) -> bool:
     author = _msg_author(msg).casefold()
     if author in SYSTEM_AUTHORS:
         return True
-    if author not in authors or _role_handoff(content) is None:
+    if author not in authors or _role_handoff(content, authors) is None:
         return False
-    body = content.splitlines()[:-1] if content else []
-    for line in body:
+    body = [
+        line
+        for line in content.splitlines()
+        if line.strip() and not _TRAILING_COMMENT_LINE_RE.match(line)
+    ][:-1]
+    if not body or not _TIER_C_CHECK_NONE_RE.match(body[-1]):
+        return False
+    for line in body[:-1]:
         if _TRAILING_COMMENT_LINE_RE.match(line):
             continue
         if _ASK_OR_TIER_C_LINE_RE.match(line) or _CHOICE_REQUEST_RE.search(line):
@@ -652,7 +699,7 @@ def _stalled_after_decide(
     head_row: dict[str, Any] | None,
     authors: frozenset[str],
     *,
-    relay_principal: str | None = None,
+    relay_principal: str | None | object = _LOOKUP,
 ) -> StalledAfterDecide:
     """設計 v5 §C の判定 (唯一の定義)。確かめられない条件は偽 (fail-closed)。
 
@@ -672,10 +719,13 @@ def _stalled_after_decide(
     t_idx = _index_of(messages, str(target.get("msg_id") or ""))
     if t_idx is None:
         return none
-    next_to = _role_handoff(str(target.get("content") or ""))
+    next_to = _role_handoff(str(target.get("content") or ""), authors)
     if next_to is None:
         return none
-    relay = _relay_principal() if relay_principal is None else relay_principal
+    relay = _relay_principal() if relay_principal is _LOOKUP else relay_principal
+    if not isinstance(relay, str):
+        # relay の設定を読めなかった: relay の decide を除外できないので判定しない
+        return none
     d_idx = next(
         (
             i
@@ -688,10 +738,9 @@ def _stalled_after_decide(
         return none
     if not all(_no_new_question(msg, authors) for msg in messages[d_idx + 1 : t_idx + 1]):
         return none
-    reason = (head_row or {}).get("stop_reason") if isinstance(head_row, dict) else None
     return StalledAfterDecide(
         decided=True,
-        stalled=isinstance(reason, str) and reason in STALL_STOP_REASONS,
+        stalled=_has_stop_evidence(head_row),
         decide_msg_id=str(messages[d_idx].get("msg_id") or ""),
         next_to=next_to,
     )
@@ -1358,9 +1407,9 @@ def _route_with_stall(route: str, decided: bool, head_row: dict[str, Any] | None
     Pinned by ``tests/unit/test_escalation_fallback_labels.py::
     test_stalled_route_yields_to_later_go_gate_put``.
     """
-    if route == ROUTE_NEXT_HUMAN or not decided or not isinstance(head_row, dict):
+    if route == ROUTE_NEXT_HUMAN or not decided:
         return route
-    if head_row.get("stop_reason") in STALL_STOP_REASONS:
+    if _has_stop_evidence(head_row):
         return ROUTE_STALLED_AFTER_DECIDE
     return route
 

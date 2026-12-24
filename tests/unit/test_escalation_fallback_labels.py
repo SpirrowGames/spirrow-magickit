@@ -519,7 +519,7 @@ def test_stop_notice_between_decide_and_target_keeps_normal_card():
     # Obj-5-1: 途中の round_cap 通知 (NEXT: human) は作者より先に除外する
     msgs = decided_then(
         m("msg-3", "conductor-relay", "Conductor stop — round_cap\n\nNEXT: human"),
-        m("msg-4", "Bohr", "続けます\n\nNEXT: Heisenberg"),
+        m("msg-4", "Bohr", "続けます\n\nTIER-C-CHECK: none\nNEXT: Heisenberg"),
         m("msg-5", "conductor-relay", STOP_NOTICE),
     )
     assert not stall(msgs, "msg-4").decided
@@ -646,3 +646,89 @@ async def test_go_gate_card_keeps_choices_and_shows_marker(
     assert "data-go-gate" in html
     assert "data-stalled-after-decide" not in html
     assert 'class="table table-stack decision-choice-table"' in html
+
+
+# ===========================================================================
+# PR #226 round 1 findings 1〜4
+# ===========================================================================
+
+GO_BODY = "異議なし、実装へ\n\nTIER-C-CHECK: none\nNEXT: {to}"
+
+
+def test_unknown_or_malformed_recipient_is_not_a_handoff():
+    # finding 1: 宛先は 3 役と照合する
+    assert el._role_handoff("x\nNEXT: Heisenberg", AUTHORS) == "Heisenberg"
+    assert el._role_handoff("x\nNEXT: heisenberg", AUTHORS) == "heisenberg"
+    for to in ("nobody", "unknown", "Heisenberg,", "human"):
+        assert el._role_handoff(f"x\nNEXT: {to}", AUTHORS) is None, to
+        msgs = decided_then(
+            m("msg-3", "Einstein", GO_BODY.format(to=to)),
+            m("msg-4", "conductor-relay", STOP_NOTICE),
+        )
+        r = stall(msgs, "msg-3", stop_reason="round_cap")
+        assert (r.decided, r.stalled) == (False, False), to
+
+
+def test_imperative_human_request_without_question_mark_keeps_normal_card():
+    # finding 2: 疑問符の無い依頼。TIER-C-CHECK: none があっても通常カード
+    for body in (
+        "Takahitoさん、A案かB案かご指定ください。\nHeisenbergは両案の差分を確認してください。"
+        "\n\nNEXT: Heisenberg",
+        "Takahitoさん、A案かB案かご指定ください。\nHeisenbergは両案の差分を確認してください。"
+        "\n\nTIER-C-CHECK: none\nNEXT: Heisenberg",
+        "A 案でお願いします\n\nTIER-C-CHECK: none\nNEXT: Heisenberg",
+        "Please pick A or B.\n\nTIER-C-CHECK: none\nNEXT: Heisenberg",
+    ):
+        msgs = decided_then(m("msg-3", "Einstein", body), m("msg-4", "conductor-relay", STOP_NOTICE))
+        assert not stall(msgs, "msg-3").decided, body
+
+
+def test_role_post_without_no_question_declaration_keeps_normal_card():
+    # finding 2 fix_cut: 自由記述の role 投稿は TIER-C-CHECK: none の宣言が要る
+    msgs = decided_then(
+        m("msg-3", "Einstein", "異議なし、実装へ\n\nNEXT: Heisenberg"),
+        m("msg-4", "conductor-relay", STOP_NOTICE),
+    )
+    assert not stall(msgs, "msg-3").decided
+    msgs[2] = m("msg-3", "Einstein", GO_BODY.format(to="Heisenberg") + "\n\n<!-- source: x -->")
+    assert stall(msgs, "msg-3").stalled
+
+
+def test_relay_lookup_failure_declines_stall(monkeypatch):
+    # finding 3: 設定を読めないときは relay の decide を除外できない ∴ 判定しない
+    import magickit.config as config
+
+    def boom():
+        raise RuntimeError("settings unavailable")
+
+    monkeypatch.setattr(config, "get_settings", boom)
+    assert el._relay_principal() is None
+    go = m("msg-3", "Einstein", GO_BODY.format(to="Heisenberg"))
+    relay_decide = [
+        m("msg-2", "Takahito", "A", type="decide", authenticated_principal="google:relay@x"),
+        go,
+        m("msg-4", "conductor-relay", STOP_NOTICE),
+    ]
+    target = relay_decide[1]
+    r = el._stalled_after_decide(relay_decide, target, {"stop_reason": "round_cap"}, AUTHORS)
+    assert (r.decided, r.stalled) == (False, False)
+    # 人の decide でも、読めなければ判定しない (fail-closed)
+    msgs = decided_then(go, m("msg-4", "conductor-relay", STOP_NOTICE))
+    r = el._stalled_after_decide(msgs, msgs[2], {"stop_reason": "round_cap"}, AUTHORS)
+    assert (r.decided, r.stalled) == (False, False)
+    # 読めた空の設定は判定する
+    r = el._stalled_after_decide(
+        msgs, msgs[2], {"stop_reason": "round_cap"}, AUTHORS, relay_principal=""
+    )
+    assert (r.decided, r.stalled) == (True, True)
+
+
+def test_stop_evidence_predicate():
+    # finding 4: 表示と route の再計算が同じ判定を使う
+    for reason in ("no_progress_to_human", "round_cap"):
+        assert el._has_stop_evidence({"stop_reason": reason})
+        assert el._route_with_stall("x", True, {"stop_reason": reason}) == el.ROUTE_STALLED_AFTER_DECIDE
+    for row in (None, {}, {"stop_reason": None}, {"stop_reason": ["round_cap"]},
+                {"stop_reason": "go_gate_to_human"}, {"stop_reason": "human"}, "round_cap"):
+        assert not el._has_stop_evidence(row), row
+        assert el._route_with_stall("x", True, row) == "x", row
