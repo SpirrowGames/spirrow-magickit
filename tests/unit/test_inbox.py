@@ -693,7 +693,7 @@ async def test_every_page_has_the_sidebar_with_the_current_page_marked(
     assert html.count('aria-current="page"') == 1
     current = html.split('aria-current="page"')[1].split("</a>")[0]
     assert f"<span>{active}</span>" in current
-    for label in ("稼働状況", "やること", "停止", "PR", "Chatroom", "Deploys", "Projects", "Tasks"):
+    for label in ("稼働状況", "やること", "停止", "判例", "PR", "Chatroom", "Deploys", "Projects", "Tasks"):
         assert f"<span>{label}</span>" in html
     assert "検索・移動" in html and "Ctrl K" in html
     assert 'hx-get="/dashboard/_nav_counts"' in html
