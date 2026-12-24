@@ -1,0 +1,165 @@
+name: service-user environment
+
+# T-magickit-runs-as-dedicated-service-user r9 §E7 2 (msg-3292), part 2 of
+# the PR #207 split: build the manifest's dependency set into a slot with the
+# installer, run as root exactly as in production, then start Magickit from it
+# through the installer's own `switch` (systemd drop-in, dedicated user) and
+# check the running process with the installer's `verify` and independently.
+# Heavy, so it runs only when one of the paths below changes. The light
+# regeneration check (§E7 1) is not here:
+# tests/unit/test_service_user_manifest.py::test_committed_manifest_is_what_the_lockfile_generates
+# runs in the gate on every PR.
+#
+# What this proves is that the installation works on this runner. The
+# services host stays unverified until P1 records its real values
+# (target.json is not checked against it).
+on:
+  pull_request:
+    paths:
+      - uv.lock
+      - ops/service_user/manifest.json
+      - ops/service_user/gen_manifest.py
+      - ops/service_user/target.json
+      - ops/service_user/install_slot.py
+      - src/magickit/runtime_identity.py
+      - src/magickit/api/routes.py
+      - src/magickit/main.py
+      - .github/workflows/service-user-env.yml
+
+env:
+  INSTALLER_DIR: /usr/local/lib/magickit-install-slot
+  MIRROR: /srv/magickit-ci/mirror.git
+  # /srv, not /opt: the runner image leaves /opt group/other-writable, which
+  # the installer's trusted-chain check refuses.
+  SLOTS: /srv/magickit-ci/slots
+  WHEELS: /var/cache/magickit-ci/wheels
+  UNIT: magickit-ci.service
+  DROPIN: /etc/systemd/system/magickit-ci.service.d/20-slot.conf
+  SVC_USER: magickit-ci
+  HEALTH_URL: http://127.0.0.1:18113/health
+
+jobs:
+  build-and-start:
+    # ubuntu-24.04 has glibc 2.39, the target's (ops/service_user/target.json).
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Python at the target's exact version
+        id: base
+        run: |
+          ver=$(python3 -I -c "import json;print(json.load(open('ops/service_user/target.json'))['python_full_version'])")
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ steps.base.outputs.version }}
+
+      - name: Base python path
+        run: echo "BASE=$(python -I -c 'import os,sys;print(os.path.realpath(sys.executable))')" >> "$GITHUB_ENV"
+
+      - name: Fetch the manifest's wheels and check their sha256
+        run: |
+          mkdir -p "$RUNNER_TEMP/wheels"
+          "$BASE" -I -c "
+          import json,hashlib,sys,urllib.request,pathlib
+          m=json.load(open('ops/service_user/manifest.json'))
+          d=pathlib.Path(sys.argv[1])
+          for w in m['wheels']:
+              data=urllib.request.urlopen(w['url'],timeout=60).read()
+              assert hashlib.sha256(data).hexdigest()==w['sha256'],w['filename']
+              (d/w['filename']).write_bytes(data)
+          print(len(m['wheels']),'wheels')
+          " "$RUNNER_TEMP/wheels"
+
+      - name: Root-owned installer, mirror, wheels and slots directory
+        run: |
+          sha=$(git rev-parse HEAD)
+          echo "SHA=$sha" >> "$GITHUB_ENV"
+          echo "SLOT=$SLOTS/$sha" >> "$GITHUB_ENV"
+          sudo install -d -o root -g root -m 755 "$INSTALLER_DIR" "$(dirname "$MIRROR")" "$SLOTS" "$WHEELS"
+          sudo install -o root -g root -m 644 ops/service_user/install_slot.py ops/service_user/gen_manifest.py "$INSTALLER_DIR/"
+          sudo install -o root -g root -m 644 "$RUNNER_TEMP"/wheels/*.whl "$WHEELS/"
+          # --no-local: a local clone may hard-link the runner-owned object files
+          # into the mirror, which then is not root-owned (PR #212 advisory 8)
+          # and fails the installer's mirror check. A --no-local clone copies
+          # only refs/heads/*, so the checked-out commit gets a branch first.
+          git update-ref refs/heads/ci-slot-head "$sha"
+          sudo git -c safe.directory='*' clone -q --no-local --bare "$GITHUB_WORKSPACE" "$MIRROR"
+          test -z "$(sudo find "$MIRROR" ! -user root)"
+          sudo git --git-dir="$MIRROR" update-ref refs/heads/main "$sha"
+
+      - name: Install a slot as root (-I -S)
+        run: |
+          cd /
+          sudo "$BASE" -I -S "$INSTALLER_DIR/install_slot.py" install \
+            --sha "$SHA" --mirror "$MIRROR" --slots "$SLOTS" --wheels "$WHEELS"
+          test -f "$SLOT/INSTALL-RECORD.json"
+          test -z "$(sudo find "$SLOTS" -mindepth 1 -maxdepth 1 -name '.staging-*')"
+
+      - name: Base unit and dedicated user
+        run: |
+          sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin "$SVC_USER"
+          sudo install -d -o root -g root -m 755 "$(dirname "$DROPIN")"
+          sudo tee /etc/systemd/system/$UNIT > /dev/null <<'EOF'
+          [Unit]
+          Description=Magickit (service-user CI)
+          [Service]
+          Type=simple
+          StateDirectory=magickit-ci
+          Environment=MAGICKIT_HOST=127.0.0.1 MAGICKIT_PORT=18113
+          Environment=MAGICKIT_DB_PATH=/var/lib/magickit-ci/magickit.db
+          Environment=MAGICKIT_ARCHIVE_PATH=/var/lib/magickit-ci/archives
+          Environment=MAGICKIT_CONCLAIR_IDENTITY_SYNC_STATE_PATH=/var/lib/magickit-ci/conclair_identity_sync.json
+          ExecStart=/bin/false
+          EOF
+
+      - name: Switch to the slot (production entry point and working directory)
+        run: |
+          cd /
+          sudo "$BASE" -I -S "$INSTALLER_DIR/install_slot.py" switch \
+            --sha "$SHA" --slots "$SLOTS" --dropin "$DROPIN" --unit "$UNIT" --user "$SVC_USER"
+          cat "$DROPIN"
+          for i in $(seq 1 60); do
+            if curl -fsS "$HEALTH_URL" -o "$RUNNER_TEMP/health.json"; then break; fi
+            sleep 1
+          done
+          cat "$RUNNER_TEMP/health.json"
+
+      - name: Verify with the installer (r7 §F5)
+        run: |
+          cd /
+          sudo "$BASE" -I -S "$INSTALLER_DIR/install_slot.py" verify \
+            --sha "$SHA" --dropin "$DROPIN" --unit "$UNIT" --health-url "$HEALTH_URL"
+
+      - name: Verify independently of the installer
+        run: |
+          pid=$(systemctl show -p MainPID --value "$UNIT")
+          echo "MainPID=$pid"
+          test "$pid" -gt 0
+          # The process systemd runs is the slot interpreter, as the dedicated user.
+          # /proc/<pid>/cwd of another user's process is readable only by root,
+          # so it is read under sudo; each value is printed before it is compared.
+          cmdline=$(tr '\0' ' ' < "/proc/$pid/cmdline")
+          owner=$(stat -c %U "/proc/$pid")
+          cwd=$(sudo readlink "/proc/$pid/cwd")
+          printf 'cmdline=%s\nowner=%s\ncwd=%s\n' "$cmdline" "$owner" "$cwd"
+          test "$cmdline" = "$SLOT/venv/bin/python -I -m magickit.main "
+          test "$owner" = "$SVC_USER"
+          test "$cwd" = "$SLOT"
+          curl -fsS "$HEALTH_URL" -o "$RUNNER_TEMP/health2.json"
+          "$BASE" -I -c "
+          import json,sys
+          h=json.load(open(sys.argv[1]))
+          assert h['pid']==int(sys.argv[2]), (h, sys.argv[2])
+          assert h['revision']==sys.argv[3], h
+          assert h['module_path']=='magickit/__init__.py', h
+          print('pid', h['pid'], 'started from the slot at', h['revision'])
+          " "$RUNNER_TEMP/health2.json" "$pid" "$SHA"
+          test "$(systemctl show -p MainPID --value "$UNIT")" = "$pid"
+
+      - name: Service log
+        if: always()
+        run: sudo journalctl -u "$UNIT" --no-pager -n 200 || true
