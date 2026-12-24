@@ -697,8 +697,10 @@ async def test_12_mcp_release_refusals(env: Env):
 
 
 async def test_12b_owner_checks_come_before_stale(env: Env):
-    """Release and heartbeat check the owner before the state: a non-owner
-    learns nothing about an inactive claim, not even that it is inactive."""
+    """Release and heartbeat check the owner before the state: a non-owner's
+    refusal (``not_owner`` / ``owner_unknown`` / ``unauthenticated``) does not
+    carry the claim's lifecycle state. The refusal code itself still tells
+    an existing claim from ``not_found`` and whether an owner is recorded."""
     env.principal = None
     null_row = await env.claim("r-null", identity="Bohr")
     env.principal = ALICE
@@ -808,6 +810,17 @@ async def test_list_row_fields_are_the_allowlist(env: Env):
     assert set(listed) <= set(claim_tools._PUBLIC_ROW_FIELDS) | {"owner_bound"}
     assert "principal" not in claim_tools._PUBLIC_ROW_FIELDS
     assert "released_by" not in claim_tools._PUBLIC_ROW_FIELDS
+
+
+def test_public_row_drops_unknown_columns():
+    """A column the allowlist does not name stays private by default."""
+    row = {"request_id": "r-1", "state": "active", "principal": ALICE,
+           "released_by": ALICE, "future_secret_column": "s3cret"}
+    out = claim_tools._public_row(row)
+    assert out["request_id"] == "r-1" and out["state"] == "active"
+    assert "future_secret_column" not in out
+    assert "principal" not in out and "released_by" not in out
+    assert out["owner_bound"] is True
 
 
 async def test_18_heartbeat_owner_checks(env: Env):
