@@ -1616,6 +1616,12 @@ async def build_judgement_context(
             material=material,
             submitted=submitted_label if is_post_rerender else None,
         )
+    # 既決のあとの停止 (T-fallback-cards-get-label-form-and-route 設計 v5 §C):
+    # 停止の記録があるときだけ、既に決めた問いの選択肢を出さない。
+    stalled_next_to = None
+    if esc_fields and esc_fields.get("stall_state") == "stalled":
+        choice_options = []
+        stalled_next_to = esc_fields.get("stall_next_to")
 
     # 判例のヒント (T-precedent-hints-on-decision-cards 設計 v4 C)。新鮮な材料で、
     # 書けるスレッドのときだけ。提案・参考・定型文・送信権の状態を 1 つの関数
@@ -1683,6 +1689,12 @@ async def build_judgement_context(
     # を有効にして描く。入れるのはこの分岐だけ (JS は使わない)。id が合わない・
     # 提案が無い・送信権がある → 入れずに無効の文を出す。
     # Pinned by tests/unit/test_precedent_hints_web.py::test_draft_adoption_prefills_form.
+    if (
+        stalled_next_to
+        and not is_post_rerender
+        and stalled_next_to in participant_choices
+    ):
+        selected_target = stalled_next_to
     adopted_value = ""
     if adopt_proposal_id and not is_post_rerender:
         from magickit.web import decision_precedent_hints as _dph_web

@@ -588,3 +588,61 @@ async def test_stalled_route_yields_to_later_go_gate_put(
     assert row["route_revised"] is True
     s = (await _request("GET", f"/v1/escalation-labels/summary?project={PROJECT}")).json()
     assert s["by_route"] == {"go_gate_to_human": 1}
+
+
+async def put_with_options(store_factory, head: str, **kw: Any) -> None:
+    await store_factory().put_material(
+        project=PROJECT, thread_id=THREAD, head_msg_id=head, signature=None,
+        question="q?",
+        options=[{"id": "A", "label": "L-A", "gain": "g", "loss": "l"},
+                 {"id": "B", "label": "L-B", "gain": "g", "loss": "l"}],
+        recommendation=None, recommendation_reason=None, unknowns=None, **kw,
+    )
+
+
+@pytest.mark.asyncio
+async def test_stalled_card_hides_choices_and_prefills_next(
+    isolated_material_store, isolated_label_store, monkeypatch
+):
+    from magickit.web import decisions as decisions_web
+
+    async def registered(_messages, _parked):
+        return ["Bohr", "Heisenberg"], set(), False
+
+    monkeypatch.setattr(el, "_relay_principal", lambda: "google:relay@x")
+    monkeypatch.setattr(decisions_web, "_participant_choices_registered", registered)
+    await put_with_options(isolated_material_store, "msg-4", stop_reason="no_progress_to_human")
+    r = await page_get(fake_adapter(stalled_thread()))
+    assert r.status_code == 200, r.text
+    html = r.text
+    assert "data-stalled-after-decide" in html
+    assert 'class="table table-stack decision-choice-table"' not in html
+    assert "直近の決定" in html and "msg-2" in html
+    assert 'name="_esc_label"' in html  # ラベル欄は残る
+    assert "data-go-gate" not in html
+    assert re.search(r'<option value="Heisenberg"[^>]*\bselected\b', html)
+
+
+@pytest.mark.asyncio
+async def test_decided_without_stop_record_only_notes_latest_decide(
+    isolated_material_store, isolated_label_store, monkeypatch
+):
+    monkeypatch.setattr(el, "_relay_principal", lambda: "google:relay@x")
+    await put_with_options(isolated_material_store, "msg-4", stop_reason="human")
+    html = (await page_get(fake_adapter(stalled_thread()))).text
+    assert "data-latest-decide" in html
+    assert "data-stalled-after-decide" not in html
+    assert 'class="table table-stack decision-choice-table"' in html
+
+
+@pytest.mark.asyncio
+async def test_go_gate_card_keeps_choices_and_shows_marker(
+    isolated_material_store, isolated_label_store, monkeypatch
+):
+    # Obj-4-1: 承認待ちは推定の停止より先。radio は残り、印が出る
+    monkeypatch.setattr(el, "_relay_principal", lambda: "google:relay@x")
+    await put_with_options(isolated_material_store, "msg-4", stop_reason="go_gate_to_human")
+    html = (await page_get(fake_adapter(stalled_thread()))).text
+    assert "data-go-gate" in html
+    assert "data-stalled-after-decide" not in html
+    assert 'class="table table-stack decision-choice-table"' in html

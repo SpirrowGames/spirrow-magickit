@@ -2163,9 +2163,16 @@ async def build_judgement_label_fields(
     rule_kind, rules = await _rule_catalog_for(material)
     authors = _label_authors()
     head_row = _head_row_from_material(material) if event.fallback else None
-    route = _route_for_event(target, authors, head_row)
+    stall = (
+        _stalled_after_decide(messages, target, head_row, authors)
+        if event.fallback
+        else StalledAfterDecide(decided=False, stalled=False)
+    )
+    route = _route_with_stall(
+        _route_for_event(target, authors, head_row), stall.decided, head_row
+    )
     lane = _card_lane({}, None, target_id, messages, authors, material)
-    return _field_context(
+    fields = _field_context(
         target_msg_id=target_id,
         escalated_by=_msg_author(target),
         current=current,
@@ -2179,6 +2186,38 @@ async def build_judgement_label_fields(
         operator_task=_operator_task_for(material, lane.task_row),
         rules_version=_rules_version_for(material),
     )
+    fields.update(_stall_display(stall, target, material))
+    return fields
+
+
+def _stall_display(
+    stall: StalledAfterDecide, target: dict[str, Any], material: dict[str, Any] | None
+) -> dict[str, Any]:
+    """判断カードの表示 (設計 v4 §B、v5 §C の 3 つの場合)。
+
+    - ``stall_state == "stalled"``: 停止カード。選択肢の radio は出さず、
+      返信欄の宛先に ``stall_next_to`` を入れる (``web/decisions.py``)。
+    - ``stall_state == "decided"``: 停止の根拠が無い。「直近の決定：msg-X」
+      だけを出し、カードは変えない (Obj-5-2: 同じ問いへの回答とは断定しない)。
+    - ``stall_state is None``: 今と同じカード。
+    - ``go_gate``: 材料の ``stop_reason == "go_gate_to_human"`` (§B の印)。
+
+    Pinned by ``tests/unit/test_escalation_fallback_labels.py::
+    test_stalled_card_hides_choices_and_prefills_next`` and ``::
+    test_decided_without_stop_record_only_notes_latest_decide``.
+    """
+    state = "stalled" if stall.stalled else ("decided" if stall.decided else None)
+    return {
+        "stall_state": state,
+        "stall_decide_msg_id": stall.decide_msg_id or None,
+        "stall_next_to": stall.next_to or None,
+        "stall_last_next": (
+            _final_line(str(target.get("content") or "")).strip() if state else None
+        ),
+        "stall_since": (str(target.get("created_at") or "") or None) if state else None,
+        "go_gate": isinstance(material, dict)
+        and material.get("stop_reason") == "go_gate_to_human",
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -2312,7 +2351,15 @@ async def _render_label_page(
         ctx["verdict"] = VERIFY_REJECTED
     elif verdict in (VERIFY_FOUND, VERIFY_FOUND_FALLBACK) and found is not None:
         rule_kind, rules = await _rule_catalog_for(material)
-        route = _route_for_event(found, authors, candidates.get(norm_anchor or ""))
+        page_head_row = candidates.get(norm_anchor or "")
+        page_stall = (
+            _stalled_after_decide(messages or [], found, page_head_row, authors)
+            if verdict == VERIFY_FOUND_FALLBACK
+            else StalledAfterDecide(decided=False, stalled=False)
+        )
+        route = _route_with_stall(
+            _route_for_event(found, authors, page_head_row), page_stall.decided, page_head_row
+        )
         lane = _card_lane(candidates, norm_anchor, target, messages, authors, material)
         ctx["fields"] = _field_context(
             target_msg_id=target,
