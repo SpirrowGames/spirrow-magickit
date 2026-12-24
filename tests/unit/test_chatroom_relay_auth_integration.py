@@ -283,3 +283,73 @@ async def test_codepyxis_public_writes_carry_the_token_principal(
     assert out == {"id": "F-9", "state": "draft"}
     assert [r.headers[cp.ENTRY_HEADER] for r in sent] == ["public"]
     assert [r.headers[cp.PRINCIPAL_HEADER] for r in sent] == [expected]
+
+
+@pytest.fixture
+def claim_mcp(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> Any:
+    """The production server with the identity-claim tools on (T48 stage 2).
+
+    Only Prismind's identity check is faked, and the claim store is pointed
+    at a temp SQLite file; the principal comes from the real token.
+    """
+    from magickit.identity_claim import tools as claim_tools
+    from magickit.identity_claim.store import IdentityClaimStore
+
+    async def registered(identity: str) -> tuple[str, str]:
+        return "registered", ""
+
+    db = str(tmp_path / "claims.db")
+    monkeypatch.setenv("MAGICKIT_IDENTITY_CLAIM_ENABLED", "1")
+    monkeypatch.setattr(claim_tools, "_verify_identity", registered)
+    monkeypatch.setattr(claim_tools, "_make_store", lambda settings: IdentityClaimStore(db))
+    yield from build_authed_mcp(monkeypatch, tmp_path)
+
+
+async def test_19_relay_credential_reaches_the_claim_tools(claim_mcp: Any) -> None:
+    """T48 stage 2 test 19 (M-4 extension, ruling A msg-3744): through the
+    production auth provider, the relay credential calls the 4 claim tools
+    but not ``identity_claim_list``; an ordinary credential keeps every claim
+    tool and can enumerate the relay's claim through ``identity_claim_list``,
+    but cannot fetch it through the owner-only lookup or release it, and still
+    may not relay."""
+    claim_args = {
+        "project": "spirrow-magickit",
+        "identity": "Heisenberg",
+        "thread_id": "T-1",
+        "executor": "ex-1",
+        "request_id": "r-relay-1",
+    }
+    async with _serving(claim_mcp) as app:
+        relay_token = await _mint(claim_mcp.auth, "g-relay")
+        human_token = await _mint(claim_mcp.auth, "g-human")
+        async with _client(app, relay_token) as c:
+            claimed = (await c.call_tool("identity_claim", claim_args)).data
+            assert claimed["state"] == "active" and claimed["owner_bound"] is True
+            claim_id = claimed["claim_id"]
+            looked = (await c.call_tool(
+                "identity_claim_lookup", {"request_id": "r-relay-1"})).data
+            assert looked["found"] is True and looked["claim_id"] == claim_id
+            beat = (await c.call_tool("identity_heartbeat", {"claim_id": claim_id})).data
+            assert beat["ok"] is True
+            with pytest.raises(ToolError, match="may only call"):
+                await c.call_tool("identity_claim_list", {})
+            with pytest.raises(ToolError, match="may only call"):
+                await c.call_tool("chatroom_post_message", {})
+
+        async with _client(app, human_token) as c:
+            listed = (await c.call_tool("identity_claim_list", {})).data
+            assert [r["claim_id"] for r in listed["claims"]] == [claim_id]
+            assert "relay@example.com" not in repr(listed)
+            other = (await c.call_tool(
+                "identity_claim_lookup", {"request_id": "r-relay-1"})).data
+            assert other["error"] == "not_owner" and "claim_id" not in other
+            refused = (await c.call_tool(
+                "identity_release", {"claim_id": claim_id, "reason": "x"})).data
+            assert refused["error"] == "not_owner"
+            with pytest.raises(ToolError, match="requires the relay credential"):
+                await c.call_tool(RELAY_TOOL_NAME, _RELAY_ARGS)
+
+        async with _client(app, relay_token) as c:
+            released = (await c.call_tool(
+                "identity_release", {"claim_id": claim_id, "reason": "turn ended"})).data
+            assert released == {"ok": True, "state": "released", "claim_id": claim_id}
