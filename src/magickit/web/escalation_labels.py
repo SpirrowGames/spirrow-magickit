@@ -313,7 +313,13 @@ ROUTE_STOP_REASONS: dict[str, str] = {
     "self_handoff_to_human": "self_handoff",
     "round_cap": "round_cap",
     "empty_thread": "empty_thread",
+    # 設計 v4 §A: Decider が設計の go を人の承認に回した停止 (mindwire #737)。
+    "go_gate_to_human": "go_gate_to_human",
 }
+#: 設計 v5 §C: 既決のあと、ループが止まっている (:func:`_stalled_after_decide`)。
+ROUTE_STALLED_AFTER_DECIDE = "stalled_after_decide"
+#: 設計 v5 §C 条件 1: 停止を示す根拠になる ``stop_reason`` (conductor の停止記録)。
+STALL_STOP_REASONS: frozenset[str] = frozenset({"no_progress_to_human", "round_cap"})
 ROUTE_VALUES: frozenset[str] = frozenset(
     {
         ROUTE_NEXT_HUMAN,
@@ -321,6 +327,7 @@ ROUTE_VALUES: frozenset[str] = frozenset(
         *ROUTE_PARKED_LANES,
         ROUTE_HUMAN_GATE,
         *ROUTE_STOP_REASONS.values(),
+        ROUTE_STALLED_AFTER_DECIDE,
         ROUTE_OTHER,
         ROUTE_UNRECORDED,
     }
@@ -527,6 +534,167 @@ def _target_for_anchor(
         return None
     status, msg = _walk_to_target(messages, idx, authors)
     return msg if status == _WALK_FOUND else None
+
+
+# ---------------------------------------------------------------------------
+# 設計 v5 §C: 既決のあと、ループが止まっている (stalled_after_decide)
+# ---------------------------------------------------------------------------
+
+#: 人への問いの行 (設計 v5 §C 条件 3)。
+_ASK_OR_TIER_C_LINE_RE = re.compile(r"^\s*(?:ASK|TIER-C)\s*:", re.IGNORECASE)
+#: 選択を求める節かもしれない行 (Obj-4-2 fix_min)。誰に向けた問いかは本文から
+#: 確実には分からないので、当てはまる行が 1 つでもあれば「判別できない」として
+#: 通常のカードにする (fail-closed)。宛先が role の節も同じ扱い。
+_CHOICE_REQUEST_RE = re.compile(
+    r"[?？]|どちら|いずれ|ますか|ですか|でしょうか|選んで|選択|決めて|判断して"
+    r"|\bwhich\b|\bwhether\b|\bchoose\b|\bdecide\b",
+    re.IGNORECASE,
+)
+_NEXT_ROLE_LINE_RE = re.compile(
+    rf"^\s*{re.escape(decisions_module._NEXT_KEYWORD)}\s*(\S+)\s*$"
+)
+
+
+def _relay_principal() -> str:
+    """設定の ``chatroom_relay_principal`` (読めなければ空)。"""
+    try:
+        from magickit.config import get_settings
+
+        return str(get_settings().chatroom_relay_principal or "")
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _is_human_decide(msg: dict[str, Any], authors: frozenset[str], relay: str) -> bool:
+    """人の decide か (設計 v5 §C 条件 2、Obj-4-4 / Obj-5-3)。
+
+    ``authenticated_principal`` が空でないだけでは人とは限らない (relay の投稿
+    にも付く: ``mcp/tools/chatroom_relay.py``)。次をすべて満たすときだけ真:
+    ``type == "decide"``、``relay_origin`` が空、author が :data:`SYSTEM_AUTHORS`
+    でも 3 役でもない、principal が ``tailnet:`` (``web/identity.PRINCIPAL_PREFIX``)
+    か ``google:`` (``core/chatroom_relay.PRINCIPAL_GOOGLE_PREFIX``) で始まり、
+    設定の relay principal ではない。
+
+    Pinned by ``tests/unit/test_escalation_fallback_labels.py::
+    test_human_decide_predicate``.
+    """
+    from magickit.core.chatroom_relay import PRINCIPAL_GOOGLE_PREFIX
+    from magickit.web.identity import PRINCIPAL_PREFIX
+
+    if not isinstance(msg, dict) or msg.get("type") != "decide":
+        return False
+    if msg.get("relay_origin"):
+        return False
+    author = _msg_author(msg).casefold()
+    if not author or author in SYSTEM_AUTHORS or author in authors:
+        return False
+    principal = msg.get("authenticated_principal")
+    if not isinstance(principal, str) or not principal:
+        return False
+    if relay and principal == relay:
+        return False
+    return principal.startswith((PRINCIPAL_PREFIX, PRINCIPAL_GOOGLE_PREFIX))
+
+
+def _role_handoff(content: str) -> str | None:
+    """最終行が ``NEXT: <role>`` (human ではない) ならその宛先。"""
+    last = _final_line(content)
+    if _HUMAN_HANDOFF_LINE_RE.match(last):
+        return None
+    hit = _NEXT_ROLE_LINE_RE.match(last)
+    return hit.group(1) if hit else None
+
+
+def _no_new_question(msg: dict[str, Any], authors: frozenset[str]) -> bool:
+    """decide のあとの投稿に、新しい問いが無いと確認できるか (条件 3)。
+
+    - 最終行が ``NEXT: human`` の投稿は、作者に関係なく偽 (Obj-5-1: 途中の
+      停止通知も含む)。作者の判定より先に見る。
+    - :data:`SYSTEM_AUTHORS` の投稿は真。
+    - 3 役の投稿は、最終行が ``NEXT: <role>``、``ASK:`` / ``TIER-C:`` の行が
+      無く、選択を求める節かもしれない行も無いときだけ真 (Obj-4-2)。
+    - それ以外 (人・作者不明) は偽。
+    """
+    content = str(msg.get("content") or "")
+    if _HUMAN_HANDOFF_LINE_RE.match(_final_line(content)):
+        return False
+    author = _msg_author(msg).casefold()
+    if author in SYSTEM_AUTHORS:
+        return True
+    if author not in authors or _role_handoff(content) is None:
+        return False
+    body = content.splitlines()[:-1] if content else []
+    for line in body:
+        if _TRAILING_COMMENT_LINE_RE.match(line):
+            continue
+        if _ASK_OR_TIER_C_LINE_RE.match(line) or _CHOICE_REQUEST_RE.search(line):
+            return False
+    return True
+
+
+@dataclass
+class StalledAfterDecide:
+    """:func:`_stalled_after_decide` の結果。
+
+    - ``decided``: 条件 2〜4 が真 (保存時に ``route_detail`` に残す値)。
+    - ``stalled``: それに加えて条件 1 (今の heads 行に停止の根拠) も真。
+    """
+
+    decided: bool
+    stalled: bool
+    decide_msg_id: str = ""
+    next_to: str = ""
+
+
+def _stalled_after_decide(
+    messages: list[dict[str, Any]],
+    target: dict[str, Any] | None,
+    head_row: dict[str, Any] | None,
+    authors: frozenset[str],
+    *,
+    relay_principal: str | None = None,
+) -> StalledAfterDecide:
+    """設計 v5 §C の判定 (唯一の定義)。確かめられない条件は偽 (fail-closed)。
+
+    1. 停止の根拠: ``head_row["stop_reason"]`` が :data:`STALL_STOP_REASONS`。
+    2. 人の decide: target より前に :func:`_is_human_decide` の投稿がある。
+    3. 新しい問いが無い: 最も新しい decide のあとから target まで (target を
+       含む) の投稿がすべて :func:`_no_new_question`。今の停止通知 (head) は
+       target より後にあるので区間の外。
+    4. 宛先: target の最終行が ``NEXT: <role>``。
+
+    Pinned by ``tests/unit/test_escalation_fallback_labels.py::
+    test_stalled_after_decide_table``.
+    """
+    none = StalledAfterDecide(decided=False, stalled=False)
+    if not messages or not isinstance(target, dict):
+        return none
+    t_idx = _index_of(messages, str(target.get("msg_id") or ""))
+    if t_idx is None:
+        return none
+    next_to = _role_handoff(str(target.get("content") or ""))
+    if next_to is None:
+        return none
+    relay = _relay_principal() if relay_principal is None else relay_principal
+    d_idx = next(
+        (
+            i
+            for i in range(t_idx - 1, -1, -1)
+            if _is_human_decide(messages[i], authors, relay)
+        ),
+        None,
+    )
+    if d_idx is None:
+        return none
+    if not all(_no_new_question(msg, authors) for msg in messages[d_idx + 1 : t_idx + 1]):
+        return none
+    reason = (head_row or {}).get("stop_reason") if isinstance(head_row, dict) else None
+    return StalledAfterDecide(
+        decided=True,
+        stalled=isinstance(reason, str) and reason in STALL_STOP_REASONS,
+        decide_msg_id=str(messages[d_idx].get("msg_id") or ""),
+        next_to=next_to,
+    )
 
 
 @dataclass
@@ -1179,6 +1347,24 @@ def _route_for_event(
     return _route_from_head(head_row)
 
 
+def _route_with_stall(route: str, decided: bool, head_row: dict[str, Any] | None) -> str:
+    """設計 v5 §C の読み順: 規則 1 → ``stalled_after_decide`` → 規則 2〜7。
+
+    ``route`` は :func:`_route_for_event` (規則 1〜7) の値。``decided`` は保存時の
+    条件 2〜4 の結果。今の heads 行が条件 1 (:data:`STALL_STOP_REASONS`) を
+    満たすときだけ ``stalled_after_decide`` にする。``go_gate_to_human`` などの
+    明示的な停止理由は条件 1 を満たさないので、推定の停止より先に来る (Obj-4-1)。
+
+    Pinned by ``tests/unit/test_escalation_fallback_labels.py::
+    test_stalled_route_yields_to_later_go_gate_put``.
+    """
+    if route == ROUTE_NEXT_HUMAN or not decided or not isinstance(head_row, dict):
+        return route
+    if head_row.get("stop_reason") in STALL_STOP_REASONS:
+        return ROUTE_STALLED_AFTER_DECIDE
+    return route
+
+
 def _head_row_from_material(material: dict[str, Any] | None) -> dict[str, Any] | None:
     """今の材料を heads 行と同じ形にする (heads 表より前に PUT された材料の救済)。
 
@@ -1409,7 +1595,10 @@ async def _write_label(
         )
         return LabelOutcome(ok=False, error=ERR_STORE)
     head_row = candidates.get(anchor)
-    route = _route_for_event(found, authors, head_row)
+    stall = _stalled_after_decide(messages or [], found, head_row, authors)
+    route = _route_with_stall(
+        _route_for_event(found, authors, head_row), stall.decided, head_row
+    )
     operator_work = _card_lane(
         candidates, anchor, target, messages, authors, material
     ).operator_work
@@ -1460,6 +1649,7 @@ async def _write_label(
         "route_detail": {
             "stop_reason": (head_row or {}).get("stop_reason"),
             "anchor_author": anchor_author or None,
+            "stalled_after_decide": stall.decided,
         },
         "heads_revision": (head_row or {}).get("revision"),
         "cause": cause,
@@ -2274,8 +2464,10 @@ def _with_current_route(
       (それまでの述語では ``NEXT: human`` の msg にしか書けなかった)。
     - ``route_at_save == next_human`` → 規則 1 は target の本文だけで決まる
       ので変わらない。
-    - それ以外 → anchor の heads 行の今の値から規則 2〜7。heads 行が無ければ
-      保存時の値のまま。
+    - それ以外 → anchor の heads 行の今の値から規則 2〜7。保存時の
+      ``route_detail.stalled_after_decide`` が真で、今の heads 行が停止の根拠を
+      持てば ``stalled_after_decide`` (:func:`_route_with_stall`)。heads 行が
+      無ければ保存時の値のまま。
     - ``route_revised``: 今の ``route`` と ``route_at_save`` が違う。
 
     Pinned by ``tests/unit/test_escalation_fallback_labels.py::
@@ -2289,10 +2481,12 @@ def _with_current_route(
         head_row = heads.get(
             (str(r.get("project")), str(r.get("thread_id")), str(anchor))
         )
+        detail = r.get("route_detail")
+        decided = isinstance(detail, dict) and detail.get("stalled_after_decide") is True
         if saved == ROUTE_NEXT_HUMAN or head_row is None:
             route = saved
         else:
-            route = _route_from_head(head_row)
+            route = _route_with_stall(_route_from_head(head_row), decided, head_row)
         r["anchor_msg_id"] = anchor
         r["route_at_save"] = saved
         r["route"] = route

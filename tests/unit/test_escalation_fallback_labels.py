@@ -164,7 +164,9 @@ async def test_fallback_label_saved_with_anchor_and_route(isolated_material_stor
     assert row["anchor_msg_id"] == "msg-3"
     assert row["escalated_by"] == "Heisenberg"
     assert row["route_at_save"] == el.ROUTE_HUMAN_GATE
-    assert row["route_detail"] == {"stop_reason": "human", "anchor_author": "pr-gate-relay"}
+    assert row["route_detail"] == {
+        "stop_reason": "human", "anchor_author": "pr-gate-relay", "stalled_after_decide": False,
+    }
     assert row["heads_revision"] == 1
     assert row["snapshot_source"] == el.SNAPSHOT_FRESH
     assert row["jev_p"] == 0.4
@@ -425,3 +427,164 @@ async def test_label_page_normalizes_explicit_anchor_before_history(isolated_mat
         rf'value="{el.LABEL_BORDERLINE}"\s*checked', html
     ), "current selection must come from the normalized event"
     assert "label-history" in html
+
+
+# ===========================================================================
+# 設計 v5 §C: stalled_after_decide (Obj-4-1〜4-4、Obj-5-1、Obj-5-3)
+# ===========================================================================
+
+HUMAN_DECIDE = {"type": "decide", "authenticated_principal": "tailnet:takahito@example"}
+STOP_NOTICE = "Conductor stop — no_progress_to_human\n\nNEXT: human"
+
+
+def decided_then(*after: dict[str, Any]) -> list[dict[str, Any]]:
+    return [
+        m("msg-1", "Bohr", "案です\n\nNEXT: human"),
+        m("msg-2", "Takahito", "A で", **HUMAN_DECIDE),
+        *after,
+    ]
+
+
+def stall(msgs, target_id, stop_reason="no_progress_to_human", relay="google:relay@x"):
+    target = next(x for x in msgs if x["msg_id"] == target_id)
+    return el._stalled_after_decide(
+        msgs, target, {"stop_reason": stop_reason}, AUTHORS, relay_principal=relay
+    )
+
+
+def test_human_decide_predicate():
+    relay = "google:relay@x"
+    ok = m("msg-1", "Takahito", "x", **HUMAN_DECIDE)
+    assert el._is_human_decide(ok, AUTHORS, relay)
+    google = m("msg-1", "Takahito", "x", type="decide", authenticated_principal="google:t@x")
+    assert el._is_human_decide(google, AUTHORS, relay)
+    cases = [
+        m("msg-1", "Takahito", "x", type="decide", authenticated_principal=relay),
+        m("msg-1", "Takahito", "x", type="decide", authenticated_principal=""),
+        m("msg-1", "Takahito", "x", type="decide", authenticated_principal="key:abc"),
+        m("msg-1", "Takahito", "x", **HUMAN_DECIDE, relay_origin={"persona": "Bohr"}),
+        m("msg-1", "Bohr", "x", **HUMAN_DECIDE),
+        m("msg-1", "conductor-relay", "x", **HUMAN_DECIDE),
+        m("msg-1", "Takahito", "x", type="post",
+          authenticated_principal="tailnet:takahito@example"),
+    ]
+    for msg in cases:
+        assert not el._is_human_decide(msg, AUTHORS, relay), msg
+
+
+def test_stalled_after_decide_table():
+    go = m("msg-3", "Einstein", "異議なし、実装へ\n\nTIER-C-CHECK: none\nNEXT: Heisenberg")
+    msgs = decided_then(go, m("msg-4", "conductor-relay", STOP_NOTICE))
+    r = stall(msgs, "msg-3")
+    assert (r.decided, r.stalled, r.decide_msg_id, r.next_to) == (True, True, "msg-2", "Heisenberg")
+    # 停止の根拠が無い (D0 型 / 正常な受け渡し) → 既決だけ、停止ではない
+    for reason in ("human", "", None, "go_gate_to_human"):
+        r = stall(msgs, "msg-3", stop_reason=reason)
+        assert (r.decided, r.stalled) == (True, False), reason
+    # ASK: / TIER-C: がある
+    for line in ("ASK: どうしますか", "TIER-C: cost"):
+        bad = m("msg-3", "Einstein", f"x\n{line}\nNEXT: Heisenberg")
+        assert not stall(decided_then(bad), "msg-3").decided, line
+    # decide が無い / relay の decide
+    assert not stall([go], "msg-3").decided
+    relay_decide = [m("msg-2", "Takahito", "A", type="decide",
+                      authenticated_principal="google:relay@x"), go]
+    assert not stall(relay_decide, "msg-3").decided
+    # target が NEXT: human
+    assert not stall(decided_then(esc("msg-3")), "msg-3").decided
+
+
+def test_untagged_choice_addressed_to_human_keeps_normal_card():
+    # Obj-4-2: 人への選択の節が role 宛ての投稿にある
+    body = (
+        "Takahito さんに決めていただきたい点が残っています。A と B のどちらを採用しますか。\n\n"
+        "Heisenberg はそれまで両案の差分を確認してください。\n\nNEXT: Heisenberg"
+    )
+    msgs = decided_then(m("msg-3", "Einstein", body))
+    assert not stall(msgs, "msg-3").decided
+    # 同じ節が NEXT: human で終わる投稿にある
+    msgs = decided_then(m("msg-3", "Einstein", body.replace("NEXT: Heisenberg", "NEXT: human")))
+    assert not stall(msgs, "msg-3").decided
+
+
+def test_untagged_choice_addressed_to_role_keeps_normal_card():
+    # Obj-4-2: role 宛ての選択の節も、誰への問いかを本文から確定できないので通常
+    body = "Heisenberg、実装は A と B のどちらの方式で進めますか。\n\nNEXT: Heisenberg"
+    msgs = decided_then(m("msg-3", "Einstein", body), m("msg-4", "conductor-relay", STOP_NOTICE))
+    r = stall(msgs, "msg-3")
+    assert (r.decided, r.stalled) == (False, False)
+
+
+def test_stop_notice_between_decide_and_target_keeps_normal_card():
+    # Obj-5-1: 途中の round_cap 通知 (NEXT: human) は作者より先に除外する
+    msgs = decided_then(
+        m("msg-3", "conductor-relay", "Conductor stop — round_cap\n\nNEXT: human"),
+        m("msg-4", "Bohr", "続けます\n\nNEXT: Heisenberg"),
+        m("msg-5", "conductor-relay", STOP_NOTICE),
+    )
+    assert not stall(msgs, "msg-4").decided
+    # 途中のシステム投稿が NEXT: human でなければ通る
+    msgs[2] = m("msg-3", "pr-gate-relay", "VERDICT: APPROVE\n\nNEXT: Bohr")
+    assert stall(msgs, "msg-4").stalled
+
+
+def test_route_rules_include_go_gate_and_stall():
+    assert el._route_from_head({"stop_reason": "go_gate_to_human"}) == "go_gate_to_human"
+    assert {"go_gate_to_human", "stalled_after_decide"} <= el.ROUTE_VALUES
+    assert el._route_with_stall("no_progress", True, {"stop_reason": "no_progress_to_human"}) == (
+        "stalled_after_decide"
+    )
+    assert el._route_with_stall("go_gate_to_human", True, {"stop_reason": "go_gate_to_human"}) == (
+        "go_gate_to_human"
+    )
+    assert el._route_with_stall("no_progress", False, {"stop_reason": "no_progress_to_human"}) == (
+        "no_progress"
+    )
+    assert el._route_with_stall("next_human", True, {"stop_reason": "round_cap"}) == "next_human"
+
+
+def stalled_thread() -> list[dict[str, Any]]:
+    return decided_then(
+        m("msg-3", "Einstein", "異議なし\n\nTIER-C-CHECK: none\nNEXT: Heisenberg"),
+        m("msg-4", "conductor-relay", STOP_NOTICE),
+    )
+
+
+@pytest.mark.asyncio
+async def test_stalled_route_saved_and_summarised(
+    isolated_material_store, isolated_label_store, monkeypatch
+):
+    monkeypatch.setattr(el, "_relay_principal", lambda: "google:relay@x")
+    await put_material(isolated_material_store, "msg-4", stop_reason="no_progress_to_human")
+    r = await label_post(fake_adapter(stalled_thread()), {
+        "_esc_label": el.LABEL_SHOULD_NOT_ASK, "_esc_target": "msg-3", "_esc_anchor": "msg-4",
+        "_esc_cause": el.CAUSE_DISCRETION,
+    })
+    assert r.status_code == 303, r.text
+    [row] = await export_rows()
+    assert row["route_at_save"] == "stalled_after_decide"
+    assert row["route_detail"]["stalled_after_decide"] is True
+    assert row["route"] == "stalled_after_decide"
+    s = (await _request("GET", f"/v1/escalation-labels/summary?project={PROJECT}")).json()
+    assert s["by_route"] == {"stalled_after_decide": 1}
+
+
+@pytest.mark.asyncio
+async def test_stalled_route_yields_to_later_go_gate_put(
+    isolated_material_store, isolated_label_store, monkeypatch
+):
+    # Obj-4-1: 保存後に同じ head が go_gate_to_human で再 PUT される → 集計は直る
+    monkeypatch.setattr(el, "_relay_principal", lambda: "google:relay@x")
+    await put_material(isolated_material_store, "msg-4", stop_reason="no_progress_to_human")
+    r = await label_post(fake_adapter(stalled_thread()), {
+        "_esc_label": el.LABEL_SHOULD_NOT_ASK, "_esc_target": "msg-3", "_esc_anchor": "msg-4",
+        "_esc_cause": el.CAUSE_DISCRETION,
+    })
+    assert r.status_code == 303, r.text
+    await put_material(isolated_material_store, "msg-4", stop_reason="go_gate_to_human")
+    [row] = await export_rows()
+    assert row["route_at_save"] == "stalled_after_decide"
+    assert row["route"] == "go_gate_to_human"
+    assert row["route_revised"] is True
+    s = (await _request("GET", f"/v1/escalation-labels/summary?project={PROJECT}")).json()
+    assert s["by_route"] == {"go_gate_to_human": 1}
