@@ -1,4 +1,25 @@
-"""Identity-claim MCP tools (T48 stage 1, design v2 §2 / §2').
+"""Identity-claim MCP tools (T48 stage 1 design v2 §2 / §2'; stage 2 v1-v3).
+
+Stage 2 (T-T48-stage1-identity-exclusive-claim, Bohr v1 msg-3698, v2
+msg-3749, v3 msg-3751; ruling A msg-3744):
+
+- ``principal`` is set by the server from the verified token
+  (:func:`_current_principal`), never from an argument, and is part of the
+  resend match. It is never returned; answers carry ``owner_bound`` instead,
+  and ``released_by`` is not returned either. Pin:
+  ``tests/unit/test_identity_claim.py::test_17_principal_never_in_answers``.
+- ``identity_claim_lookup`` refuses a row whose principal is NULL
+  (``owner_unknown``, whatever the caller) and then a row whose principal
+  is not the caller's (``not_owner``); a refusal carries no ``claim_id``
+  and no ``state``. Pin: ``::test_21_lookup_owner_checks``.
+- ``identity_heartbeat`` uses the owner rule ``row.principal IS caller``.
+  Pin: ``::test_18_heartbeat_owner_checks``.
+- ``identity_release`` releases only the caller's own active claim; the
+  order is ``unauthenticated`` (store not opened) -> ``not_found`` ->
+  ``owner_unknown`` -> ``not_owner`` -> ``stale``. Pin:
+  ``::test_12_mcp_release_refusals``.
+- :data:`RELAY_CLAIM_TOOLS` is the set the relay credential may call besides
+  ``chatroom_relay_post`` (M-4, :mod:`magickit.mcp.tools.chatroom_relay`).
 
 Registered only when ``identity_claim_enabled`` is true; with it off this
 module adds nothing to the MCP tool list. Pin:
@@ -61,11 +82,29 @@ _STORED_FIELDS = (
     "claimed_at",
 )
 
-_RELEASE_DISABLED_MESSAGE = (
-    "identity_release is disabled on MCP in stage 1. A claim is released on "
-    "the Magickit host with `python -m magickit.identity_claim.recover "
-    "<claim_id> --by <name> --reason <text>`."
-)
+#: Claim tools the relay credential may call (M-4 extension, contract
+#: msg-2358; ruling A msg-3744). ``identity_claim_list`` is deliberately not
+#: here. The middleware imports this set, so there is one definition. Pin:
+#: tests/unit/test_chatroom_relay.py::test_scope_relay_principal_may_call_claim_tools
+RELAY_CLAIM_TOOLS = frozenset({
+    "identity_claim",
+    "identity_claim_lookup",
+    "identity_heartbeat",
+    "identity_release",
+})
+
+_OWNER_MESSAGES = {
+    "owner_unknown": "the claim has no recorded owner; release it on the host "
+                     "with `python -m magickit.identity_claim.recover`",
+    "not_owner": "the claim belongs to another principal",
+}
+
+
+def _current_principal() -> str | None:
+    """The verified principal of this MCP request, or None. Tests patch this."""
+    from magickit.mcp.tools.chatroom_relay import current_principal  # noqa: PLC0415
+
+    return current_principal()
 
 
 def _error(error: str, message: str, **extra: Any) -> dict[str, Any]:
@@ -103,6 +142,17 @@ def _stored(row: dict[str, Any]) -> dict[str, Any]:
     out = {k: row[k] for k in _STORED_FIELDS}
     if row.get("claim_id"):
         out["claim_id"] = row["claim_id"]
+    out["owner_bound"] = row.get("principal") is not None
+    return out
+
+
+#: Columns never returned over MCP: they hold ``google:<email>``.
+_HIDDEN_COLUMNS = ("principal", "released_by")
+
+
+def _public_row(row: dict[str, Any]) -> dict[str, Any]:
+    out = {k: v for k, v in row.items() if k not in _HIDDEN_COLUMNS}
+    out["owner_bound"] = row.get("principal") is not None
     return out
 
 
@@ -115,6 +165,7 @@ async def identity_claim_flow(
     executor: str,
     request_id: str,
     instance_id: str = "",
+    principal: str | None = None,
     stale_seconds: int,
 ) -> dict[str, Any]:
     """The body of ``identity_claim``, callable without MCP."""
@@ -130,7 +181,8 @@ async def identity_claim_flow(
     if not identity_key:
         return _error("invalid_argument", "identity has an empty ADR-11 key")
     args = {"project": project, "identity_key": identity_key,
-            "thread_id": thread_id, "executor": executor}
+            "thread_id": thread_id, "executor": executor,
+            "principal": principal}
 
     # Step 2: a judged request is answered from the database. No Prismind.
     existing = await store.get_by_request(request_id)
@@ -190,6 +242,80 @@ def _answer_existing(row: dict[str, Any], args: dict[str, Any]) -> dict[str, Any
     return {"ok": True, "state": row["state"], "outcome": "replayed", **_stored(row)}
 
 
+async def lookup_flow(
+    store: IdentityClaimStore, request_id: str, principal: str | None
+) -> dict[str, Any]:
+    """The body of ``identity_claim_lookup`` (stage 2 v3 §2).
+
+    1. the row's principal is NULL -> ``owner_unknown``, whatever the caller;
+    2. it is not the caller's (a tailnet caller has None) -> ``not_owner``;
+    3. else the stored answer. A refusal carries no claim_id and no state.
+    Pin: tests/unit/test_identity_claim.py::test_21_lookup_owner_checks
+    """
+    if not isinstance(request_id, str) or not _REQUEST_ID_RE.fullmatch(request_id):
+        return _error("invalid_request_id",
+                      f"request_id must match {REQUEST_ID_PATTERN}")
+    row = await store.get_by_request(request_id)
+    if row is None:
+        return {"ok": True, "found": False}
+    if row["principal"] is None:
+        return _error("owner_unknown", _OWNER_MESSAGES["owner_unknown"])
+    if row["principal"] != principal:
+        return _error("not_owner", _OWNER_MESSAGES["not_owner"])
+    return {"ok": True, "found": True, "state": row["state"], **_stored(row)}
+
+
+async def heartbeat_flow(
+    store: IdentityClaimStore, claim_id: str, cc_session_uuid: str,
+    principal: str | None,
+) -> dict[str, Any]:
+    if not isinstance(claim_id, str) or not claim_id.strip():
+        return _error("invalid_argument", "claim_id must be a non-empty string")
+    result = await store.heartbeat(claim_id, cc_session_uuid or None,
+                                   principal=principal)
+    kind = result["result"]
+    if kind == "ok":
+        return {"ok": True, "state": "active",
+                "last_heartbeat_at": result["row"]["last_heartbeat_at"]}
+    if kind in _OWNER_MESSAGES:
+        return _error(kind, _OWNER_MESSAGES[kind])
+    if kind == "stale":
+        return _error("stale", "the claim is not active",
+                      state=result["row"]["state"])
+    return _error("not_found", "no such claim_id")
+
+
+async def release_flow(
+    make_store: Any, claim_id: str, reason: str, principal: str | None
+) -> dict[str, Any]:
+    """The body of ``identity_release`` (stage 2 v1 §3).
+
+    No principal -> ``unauthenticated`` before the store is opened (the
+    tailnet instance always stops here). Pin:
+    tests/unit/test_identity_claim.py::test_20_tailnet_release_is_unauthenticated
+    """
+    if not principal:
+        return _error("unauthenticated",
+                      "identity_release needs a verified principal; on the "
+                      "host use `python -m magickit.identity_claim.recover`")
+    if not isinstance(claim_id, str) or not claim_id.strip():
+        return _error("invalid_argument", "claim_id must be a non-empty string")
+    if not isinstance(reason, str) or not reason.strip():
+        return _error("invalid_argument", "reason must be a non-empty string")
+    result = await make_store().release_by_owner(
+        claim_id, principal=principal, reason=reason)
+    kind = result["result"]
+    if kind == "released":
+        logger.info("identity claim released by owner", claim_id=claim_id)
+        return {"ok": True, "state": "released", "claim_id": claim_id}
+    if kind in _OWNER_MESSAGES:
+        return _error(kind, _OWNER_MESSAGES[kind])
+    if kind == "stale":
+        return _error("stale", "the claim is not active",
+                      state=result["row"]["state"])
+    return _error("not_found", "no such claim_id")
+
+
 def register_tools(mcp: FastMCP, settings: Settings) -> None:
     if not settings.identity_claim_enabled:
         return
@@ -240,26 +366,27 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
             _make_store(settings),
             project=project, identity=identity, thread_id=thread_id,
             executor=executor, request_id=request_id, instance_id=instance_id,
-            stale_seconds=stale_seconds,
+            principal=_current_principal(), stale_seconds=stale_seconds,
         )
 
     @mcp.tool()
     async def identity_claim_lookup(request_id: str) -> dict[str, Any]:
-        """The stored answer for `request_id`, without taking anything.
+        """The stored answer for `request_id`, to its owner only.
+
+        A row with no recorded owner is `owner_unknown` and another
+        principal's row is `not_owner`; neither carries claim_id or state.
+        On the tailnet instance, recover a lost answer by resending
+        `identity_claim` with the same request_id and arguments.
 
         Returns:
             {"ok": true, "found": false} or
             {"ok": true, "found": true, "state", "request_id", "project",
              "identity_key", "thread_id", "executor", "claimed_at",
-             "claim_id"?}
+             "owner_bound", "claim_id"?} or
+            {"ok": false, "error": "owner_unknown"|"not_owner"|"invalid_request_id"}
         """
-        if not isinstance(request_id, str) or not _REQUEST_ID_RE.fullmatch(request_id):
-            return _error("invalid_request_id",
-                          f"request_id must match {REQUEST_ID_PATTERN}")
-        row = await _make_store(settings).get_by_request(request_id)
-        if row is None:
-            return {"ok": True, "found": False}
-        return {"ok": True, "found": True, "state": row["state"], **_stored(row)}
+        return await lookup_flow(_make_store(settings), request_id,
+                                 _current_principal())
 
     @mcp.tool()
     async def identity_heartbeat(
@@ -267,23 +394,17 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
     ) -> dict[str, Any]:
         """Report that the holder of `claim_id` is alive.
 
+        Only the claim's owner may: a claim with no recorded owner accepts a
+        heartbeat only from a caller with no principal.
+
         Returns:
             {"ok": true, "state": "active", "last_heartbeat_at"} or
             {"ok": false, "error": "stale", "state"} when the claim is no
-            longer active, or {"ok": false, "error": "not_found"}.
+            longer active, {"ok": false, "error": "owner_unknown"|"not_owner"},
+            or {"ok": false, "error": "not_found"}.
         """
-        if not isinstance(claim_id, str) or not claim_id.strip():
-            return _error("invalid_argument", "claim_id must be a non-empty string")
-        result = await _make_store(settings).heartbeat(
-            claim_id, cc_session_uuid or None
-        )
-        if result["result"] == "ok":
-            return {"ok": True, "state": "active",
-                    "last_heartbeat_at": result["row"]["last_heartbeat_at"]}
-        if result["result"] == "stale":
-            return _error("stale", "the claim is not active",
-                          state=result["row"]["state"])
-        return _error("not_found", "no such claim_id")
+        return await heartbeat_flow(_make_store(settings), claim_id,
+                                    cc_session_uuid, _current_principal())
 
     @mcp.tool()
     async def identity_claim_list(
@@ -316,14 +437,18 @@ def register_tools(mcp: FastMCP, settings: Settings) -> None:
             )
         except ClaimStoreError as exc:
             return _error(exc.error, exc.message)
+        page["claims"] = [_public_row(r) for r in page["claims"]]
         return {"ok": True, **page}
 
     @mcp.tool()
-    async def identity_release(claim_id: str = "", reason: str = "") -> dict[str, Any]:
-        """Disabled in stage 1: always `release_disabled`.
+    async def identity_release(claim_id: str, reason: str) -> dict[str, Any]:
+        """Release your own active claim (`state` -> `released`).
 
-        The arguments are not read, and the store is not opened, so the
-        answer says nothing about whether `claim_id` exists. Release is on
-        the host: `python -m magickit.identity_claim.recover`.
+        Needs a verified principal equal to the one recorded when the claim
+        was taken. Refusals, in order: `unauthenticated` (no principal; the
+        store is not opened), `not_found`, `owner_unknown` (no recorded
+        owner: release it on the host with
+        `python -m magickit.identity_claim.recover`), `not_owner`, `stale`.
         """
-        return _error("release_disabled", _RELEASE_DISABLED_MESSAGE)
+        return await release_flow(lambda: _make_store(settings), claim_id,
+                                  reason, _current_principal())

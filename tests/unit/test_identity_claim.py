@@ -1,7 +1,9 @@
 """T48 stage 1: identity exclusive claim (design v2, T-T48-stage1-identity-exclusive-claim).
 
 Test numbers follow T48 v4 §4 (1-5, 9-11, 13) and design v2 §5 (5b, 5c, 9b,
-13b, 10b, 14). Every store here is built on one temp SQLite file; "restart"
+13b, 10b, 14). Stage 2 (Bohr v1 msg-3698 §6, v2 msg-3749 §4, v3 msg-3751 §4)
+adds 11 (rewritten), 12, 15-18 and 20-23; 19 (M-4) is in
+test_chatroom_relay.py and test_chatroom_relay_auth_integration.py. Every store here is built on one temp SQLite file; "restart"
 means a new store instance on the same file, the way a new process sees it.
 """
 
@@ -25,6 +27,8 @@ from magickit.identity_claim.store import IdentityClaimStore
 from magickit.mcp.tools import chatroom as chatroom_tools
 
 T0 = datetime(2026, 12, 9, 6, 0, 0, tzinfo=UTC)
+ALICE = "google:alice@example.com"
+BOB = "google:bob@example.com"
 STALE = 300
 TOOL_NAMES = {
     "identity_claim",
@@ -94,6 +98,9 @@ class Env:
     def __init__(self, db: str, clock: Clock, verifier: Verifier,
                  tools: dict[str, Any]) -> None:
         self.db, self.clock, self.verifier, self.tools = db, clock, verifier, tools
+        #: The verified principal the next tool call runs under (None = the
+        #: tailnet instance / no token).
+        self.principal: str | None = None
 
     def store(self) -> IdentityClaimStore:
         return IdentityClaimStore(self.db, clock=self.clock)
@@ -119,7 +126,9 @@ def env(monkeypatch, tmp_path: Path) -> Env:
                         lambda settings: IdentityClaimStore(db, clock=clock))
     settings = Settings(identity_claim_enabled=True, db_path=db,
                         identity_claim_stale_seconds=STALE)
-    return Env(db, clock, verifier, _capture(settings))
+    out = Env(db, clock, verifier, _capture(settings))
+    monkeypatch.setattr(claim_tools, "_current_principal", lambda: out.principal)
+    return out
 
 
 # --- registration --------------------------------------------------------
@@ -397,6 +406,8 @@ async def test_lookup_refuses_trailing_newline_request_id(env: Env):
 
 
 async def test_replay_after_lost_response(env: Env):
+    # Lookup answers only the owner (stage 2 v3 §2), so run as one.
+    env.principal = ALICE
     first = await env.claim("r-1")
     assert first["state"] == "active" and first["outcome"] == "claimed"
     again = await env.claim("r-1")
@@ -484,35 +495,35 @@ async def test_identity_spelling_variant_is_not_a_mismatch(env: Env):
 # --- 11: MCP release disabled, CLI releases -------------------------------
 
 
-async def test_mcp_release_is_disabled_and_cli_releases(env: Env, monkeypatch):
+async def test_11_owner_release_and_cli_release(env: Env):
+    env.principal = ALICE
     first = await env.claim("r-1")
-    before = _rows(env.db)
+    out = await env.tools["identity_release"](claim_id=first["claim_id"],
+                                              reason="turn ended")
+    assert out == {"ok": True, "state": "released", "claim_id": first["claim_id"]}
+    row = _rows(env.db)[0]
+    assert row["state"] == "released"
+    assert row["released_by"] == ALICE and row["release_via"] == "mcp"
+    assert row["release_reason"] == "turn ended"
+    audit = await env.store().read_audit()
+    assert [a["event"] for a in audit] == ["released"]
+    assert audit[0]["fields"]["via"] == "mcp"
 
-    def no_store(settings):
-        raise AssertionError("identity_release opened the store")
-
-    monkeypatch.setattr(claim_tools, "_make_store", no_store)
-    for kwargs in ({"claim_id": first["claim_id"], "reason": "done"},
-                   {"claim_id": "nope"}, {}):
-        out = await env.tools["identity_release"](**kwargs)
-        assert out["ok"] is False and out["error"] == "release_disabled"
-    assert _rows(env.db) == before
-
+    # The host CLI still releases (a claim with no recorded owner here).
+    env.principal = None
+    second = await env.claim("r-2", thread_id="T-2", identity="Bohr")
     store = env.store()
     code = await asyncio.to_thread(
         recover.main,
-        [first["claim_id"], "--by", "takahito", "--reason", "stuck"], store)
+        [second["claim_id"], "--by", "takahito", "--reason", "stuck"], store)
     assert code == 0
-    row = _rows(env.db)[0]
+    row = next(r for r in _rows(env.db) if r["request_id"] == "r-2")
     assert row["state"] == "released_by_human"
     assert row["released_by"] == "takahito"
     assert row["release_via"] == "host-cli"
-    assert row["release_reason"] == "stuck"
     audit = await store.read_audit()
-    assert len(audit) == 1
-    assert audit[0]["event"] == "released_by_human"
-    assert audit[0]["fields"]["actor"] == "takahito"
-    assert audit[0]["fields"]["via"] == "host-cli"
+    assert [a["event"] for a in audit] == ["released", "released_by_human"]
+    assert audit[1]["fields"]["actor"] == "takahito"
 
 
 @pytest.mark.parametrize("argv", [
@@ -546,10 +557,21 @@ async def test_cli_list_reports_truncation(env: Env, capsys):
     assert '"truncated": true' in out and '"next_cursor": "' in out
 
 
-def test_release_tool_takes_no_store_path():
-    src = inspect.getsource(claim_tools.register_tools)
-    body = src[src.index("async def identity_release"):]
-    assert "_make_store" not in body
+async def test_20_tailnet_release_is_unauthenticated(env: Env, monkeypatch):
+    env.principal = None
+    first = await env.claim("r-1")
+    before = _rows(env.db)
+
+    def no_store(settings):
+        raise AssertionError("identity_release opened the store")
+
+    monkeypatch.setattr(claim_tools, "_make_store", no_store)
+    for kwargs in ({"claim_id": first["claim_id"], "reason": "done"},
+                   {"claim_id": "nope", "reason": ""}):
+        out = await env.tools["identity_release"](**kwargs)
+        assert out["ok"] is False and out["error"] == "unauthenticated"
+        assert "state" not in out and "claim_id" not in out
+    assert _rows(env.db) == before
 
 
 # --- 13, 13b: tombstones outlive restarts and time ------------------------
@@ -634,3 +656,171 @@ async def test_principal_is_null_in_stage_1(env: Env):
     await env.claim("r-1")
     await env.claim("r-2", thread_id="T-2")
     assert {r["principal"] for r in _rows(env.db)} == {None}
+
+
+# --- stage 2: owner checks ------------------------------------------------
+
+
+async def test_principal_recorded_from_the_token(env: Env):
+    env.principal = ALICE
+    out = await env.claim("r-1")
+    assert out["owner_bound"] is True
+    assert _rows(env.db)[0]["principal"] == ALICE
+
+
+async def test_12_mcp_release_refusals(env: Env):
+    env.principal = None
+    null_row = await env.claim("r-null", identity="Bohr")
+    env.principal = ALICE
+    mine = await env.claim("r-a")
+    release = env.tools["identity_release"]
+
+    out = await release(claim_id="nope", reason="x")
+    assert out["error"] == "not_found"
+    # No recorded owner: refused even to a (human) principal.
+    for who in (ALICE, "google:takahito@example.com"):
+        env.principal = who
+        out = await release(claim_id=null_row["claim_id"], reason="x")
+        assert out["error"] == "owner_unknown" and "state" not in out
+    env.principal = BOB
+    out = await release(claim_id=mine["claim_id"], reason="x")
+    assert out["error"] == "not_owner" and "state" not in out
+    env.principal = ALICE
+    out = await release(claim_id=mine["claim_id"], reason="  ")
+    assert out["error"] == "invalid_argument"
+    assert (await release(claim_id=mine["claim_id"], reason="x"))["ok"] is True
+    out = await release(claim_id=mine["claim_id"], reason="x")
+    assert out["error"] == "stale" and out["state"] == "released"
+    assert {r["request_id"]: r["state"] for r in _rows(env.db)} == {
+        "r-null": "active", "r-a": "released"}
+    assert len(await env.store().read_audit()) == 1
+
+
+@pytest.mark.parametrize("prismind", ["registered", "down"])
+async def test_15_owner_released_resend_stays_released(env: Env, prismind):
+    env.principal = ALICE
+    first = await env.claim("r-1")
+    await env.tools["identity_release"](claim_id=first["claim_id"], reason="x")
+    env.verifier.mode = prismind
+    again = await env.claim("r-1")
+    assert again["state"] == "released" and again["outcome"] == "replayed"
+    assert again["claim_id"] == first["claim_id"]
+    assert len(_rows(env.db)) == 1
+    env.verifier.mode = "registered"
+    fresh = await env.claim("r-2")
+    assert fresh["state"] == "active" and fresh["claim_id"] != first["claim_id"]
+
+
+async def test_16_concurrent_mcp_and_cli_release_one_wins(env: Env):
+    env.principal = ALICE
+    first = await env.claim("r-1")
+    cid = first["claim_id"]
+    mcp_out, cli_out = await asyncio.gather(
+        env.tools["identity_release"](claim_id=cid, reason="mcp"),
+        env.store().release_by_human(cid, released_by="takahito", reason="cli"),
+    )
+    wins = [mcp_out.get("ok") is True, cli_out["result"] == "released"]
+    assert sum(wins) == 1
+    if wins[0]:
+        assert cli_out["result"] == "stale"
+    else:
+        assert mcp_out["error"] == "stale"
+    assert len(await env.store().read_audit()) == 1
+
+
+async def test_17_other_principal_resend_is_mismatch(env: Env):
+    env.principal = ALICE
+    await env.claim("r-1")
+    for who in (BOB, None):
+        env.principal = who
+        out = await env.claim("r-1")
+        assert out["error"] == "request_id_mismatch"
+        assert out["fields"] == ["principal"]
+        assert "claim_id" not in out and "state" not in out
+
+
+def test_17_principal_is_not_an_argument():
+    for name in ("identity_claim", "identity_claim_lookup",
+                 "identity_heartbeat", "identity_release"):
+        src = inspect.getsource(claim_tools.register_tools)
+        sig = src[src.index(f"async def {name}("):]
+        sig = sig[:sig.index(")")]
+        assert "principal" not in sig, name
+
+
+async def test_17_principal_never_in_answers(env: Env):
+    env.principal = ALICE
+    first = await env.claim("r-1")
+    await env.tools["identity_heartbeat"](claim_id=first["claim_id"])
+    answers = [first, await env.tools["identity_release"](
+        claim_id=first["claim_id"], reason="x")]
+    answers.append(await env.claim("r-1"))
+    answers.append(await env.tools["identity_claim_lookup"](request_id="r-1"))
+    answers.append(await env.tools["identity_claim_list"](include_inactive=True))
+    assert _rows(env.db)[0]["released_by"] == ALICE
+    for out in answers:
+        assert "alice@example.com" not in repr(out)
+    listed = answers[-1]["claims"][0]
+    assert "principal" not in listed and "released_by" not in listed
+    assert listed["owner_bound"] is True
+
+
+async def test_18_heartbeat_owner_checks(env: Env):
+    env.principal = None
+    null_row = await env.claim("r-null", identity="Bohr")
+    env.principal = ALICE
+    mine = await env.claim("r-a")
+    hb = env.tools["identity_heartbeat"]
+    env.clock.advance(seconds=10)
+    cases = [(BOB, mine, "not_owner"), (ALICE, null_row, "owner_unknown"),
+             (None, mine, "not_owner")]
+    for who, claim, error in cases:
+        env.principal = who
+        out = await hb(claim_id=claim["claim_id"])
+        assert out["ok"] is False and out["error"] == error
+    assert {r["last_heartbeat_at"] for r in _rows(env.db)} == {None}
+    # Owners still beat: a NULL claim from a caller with no principal, too.
+    env.principal = None
+    assert (await hb(claim_id=null_row["claim_id"]))["ok"] is True
+    env.principal = ALICE
+    assert (await hb(claim_id=mine["claim_id"]))["ok"] is True
+
+
+async def test_21_lookup_owner_checks(env: Env):
+    env.principal = None
+    await env.claim("r-null", identity="Bohr")
+    env.principal = ALICE
+    mine = await env.claim("r-a")
+    look = env.tools["identity_claim_lookup"]
+    cases = [(BOB, "r-a", "not_owner"), (ALICE, "r-null", "owner_unknown"),
+             (None, "r-null", "owner_unknown"), (None, "r-a", "not_owner")]
+    for who, rid, error in cases:
+        env.principal = who
+        out = await look(request_id=rid)
+        assert out == {"ok": False, "error": error, "message": out["message"]}
+    env.principal = ALICE
+    out = await look(request_id="r-a")
+    assert out["found"] is True and out["claim_id"] == mine["claim_id"]
+    assert out["state"] == "active"
+
+
+async def test_22_same_principal_other_request_is_refused(env: Env):
+    env.principal = ALICE
+    first = await env.claim("r-1")
+    second = await env.claim("r-2", thread_id="T-2")
+    assert second["state"] == "refused"
+    assert first["claim_id"] not in repr(second)
+    # The same request_id and arguments is an idempotent resend, unchanged.
+    again = await env.claim("r-1")
+    assert again["outcome"] == "replayed" and again["claim_id"] == first["claim_id"]
+
+
+@pytest.mark.parametrize("prismind", ["registered", "down"])
+async def test_23_tailnet_recovers_by_resend(env: Env, prismind):
+    env.principal = None
+    first = await env.claim("r-1")
+    env.verifier.mode = prismind
+    again = await env.claim("r-1")
+    assert again["outcome"] == "replayed" and again["claim_id"] == first["claim_id"]
+    out = await env.claim("r-1", executor="ex-2")
+    assert out["error"] == "request_id_mismatch"
