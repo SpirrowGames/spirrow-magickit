@@ -3,7 +3,7 @@
 Test numbers follow T48 v4 §4 (1-5, 9-11, 13) and design v2 §5 (5b, 5c, 9b,
 13b, 10b, 14). Stage 2 (Bohr v1 msg-3698 §6, v2 msg-3749 §4, v3 msg-3751 §4)
 adds 11 (rewritten), 12, 15-18 and 20-23; 19 (M-4) is in
-test_chatroom_relay.py and test_chatroom_relay_auth_integration.py. Every store here is built on one temp SQLite file; "restart"
+test_chatroom_relay.py. Every store here is built on one temp SQLite file; "restart"
 means a new store instance on the same file, the way a new process sees it.
 """
 
