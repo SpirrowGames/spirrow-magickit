@@ -72,9 +72,9 @@ root は slot の python を起動しません。依存パッケージ由来の 
       ```
       OUT="$(mktemp -d "$HOME/magickit-p1/<sha>.XXXXXXXX")" || exit 1
       ```
-   3. 実行は、絶対パスで、cwd を `$OUT` にして行います。出力の 2 つのファイルは、その新しいディレクトリの中に、上書きしない形（`set -C`）で作ります。inventory の終了コードを変数に取って記録し、その値をそのまま返します。
+   3. 実行は、絶対パスで、cwd を `$OUT` にして行います。出力の 2 つのファイルは、その新しいディレクトリの中に、上書きしない形（`set -C`）で作ります。inventory の終了コードを変数に取って記録し、その値をそのまま返します。inventory の呼び出しは `if` の条件に置きます。シェルで `set -e`（errexit）が有効でも、終了コード 3 でシェルが止まらず、`exit-code` が必ず記録されるようにするためです（PR #221 の round 4 advisory）。
       ```
-      cd "$OUT" && set -C && sudo /usr/bin/python3 -I -S /usr/local/lib/magickit-inventory/<sha>/inventory.py --config /usr/local/lib/magickit-inventory/<sha>/inventory.json > "$OUT/p1.json"; rc=$?; echo "exit=$rc" > "$OUT/exit-code" && (exit "$rc")
+      cd "$OUT" && set -C && if sudo /usr/bin/python3 -I -S /usr/local/lib/magickit-inventory/<sha>/inventory.py --config /usr/local/lib/magickit-inventory/<sha>/inventory.json > "$OUT/p1.json"; then rc=0; else rc=$?; fi; echo "exit=$rc" > "$OUT/exit-code" && (exit "$rc")
       ```
    4. 先に進むかどうかは、`$OUT/exit-code` に記録した値で決めます（下の、終了コード 3 で手順 2 に進まない、という規則）。シェルが返す値も同じ値ですが、判断の根拠は記録した値です。
 6. P1 を貼るときは、指定した sha、手順 3 の blob の値、手順 2 と手順 5 の `stat` の結果、`$OUT` の名前も書きます。
