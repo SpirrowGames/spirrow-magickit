@@ -169,6 +169,24 @@
      `table-stack` + `data-label` で 390px では行がカードに畳まれる ∴
      狭い画面でも横スクロールにならない.
   #}
+  {# 設計 v4 §B / v5 §C (T-fallback-cards-get-label-form-and-route)。 #}
+  {% if esc and esc.go_gate %}
+  <p class="decision-go-gate" data-go-gate>設計の go が人の承認待ち: naysayer が設計を通し、実装に進めてよいかを人に回しています。</p>
+  {% endif %}
+  {% if esc and esc.stall_state == "stalled" %}
+  <div class="decision-stalled" data-stalled-after-decide>
+    <p><strong>停止（既決のあと、ループが動いていない）</strong></p>
+    <ul>
+      <li>手番: {{ esc.stall_next_to }}</li>
+      <li>最後の NEXT: <code>{{ esc.stall_last_next }}</code></li>
+      {% if esc.stall_since %}<li>止まった投稿の時刻: {{ esc.stall_since }}</li>{% endif %}
+      <li>直近の決定: <a href="#{{ esc.stall_decide_msg_id }}">{{ esc.stall_decide_msg_id }}</a></li>
+    </ul>
+    <p>選択肢は出しません。宛先を確かめて、自由記述で起こしてください。</p>
+  </div>
+  {% elif esc and esc.stall_state == "decided" %}
+  <p class="decision-latest-decide" data-latest-decide>直近の決定: <a href="#{{ esc.stall_decide_msg_id }}">{{ esc.stall_decide_msg_id }}</a></p>
+  {% endif %}
   <div class="decision-choices">
     {% if choice_options %}
     <table class="table table-stack decision-choice-table">
