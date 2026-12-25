@@ -126,8 +126,9 @@ class Settings(BaseSettings):
     # Takahito's ruling msg-3875 withdrew D-3 / PR-A3, so Conclair's requests
     # 1/2 and PR-A3 are no longer prerequisites). Turning it on is a
     # production config change made on ONE instance only, once all four hold:
-    #   (1) production Prismind's deployed_sha contains b0ae02e
-    #       (``list_identities``, prismind#73);
+    #   (1) b0ae02e (``list_identities``, prismind#73) is an ancestor of, or
+    #       equal to, production Prismind's deployed_sha
+    #       (``git merge-base --is-ancestor b0ae02e <deployed_sha>``);
     #   (2) production Magickit contains this sender (PR-A1);
     #   (3) Conclair's ``PUT /v1/identities`` (conclair#44) is in production;
     #   (4) Takahito's instruction for the production enable -- and for any
