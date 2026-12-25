@@ -1689,12 +1689,18 @@ async def build_judgement_context(
     # を有効にして描く。入れるのはこの分岐だけ (JS は使わない)。id が合わない・
     # 提案が無い・送信権がある → 入れずに無効の文を出す。
     # Pinned by tests/unit/test_precedent_hints_web.py::test_draft_adoption_prefills_form.
-    if (
-        stalled_next_to
-        and not is_post_rerender
-        and stalled_next_to in participant_choices
-    ):
-        selected_target = stalled_next_to
+    # 宛先の綴りは大文字小文字を無視して照合済み (escalation_labels._role_handoff)
+    # ∴ 登録された候補のうち、大文字小文字を無視して一意に一致するものを選ぶ
+    # (PR #226 round 2 finding 1)。Pinned by tests/unit/
+    # test_escalation_fallback_labels.py::test_stop_card_prefills_lowercase_handoff.
+    if stalled_next_to and not is_post_rerender:
+        stalled_matches = [
+            name
+            for name in participant_choices
+            if name.casefold() == str(stalled_next_to).casefold()
+        ]
+        if len(stalled_matches) == 1:
+            selected_target = stalled_matches[0]
     adopted_value = ""
     if adopt_proposal_id and not is_post_rerender:
         from magickit.web import decision_precedent_hints as _dph_web

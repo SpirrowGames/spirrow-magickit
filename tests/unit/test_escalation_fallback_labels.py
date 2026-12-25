@@ -473,7 +473,7 @@ def test_human_decide_predicate():
 
 
 def test_stalled_after_decide_table():
-    go = m("msg-3", "Einstein", "異議なし、実装へ\n\nTIER-C-CHECK: none\nNEXT: Heisenberg")
+    go = m("msg-3", "Einstein", "TIER-C-CHECK: none\nNEXT: Heisenberg")
     msgs = decided_then(go, m("msg-4", "conductor-relay", STOP_NOTICE))
     r = stall(msgs, "msg-3")
     assert (r.decided, r.stalled, r.decide_msg_id, r.next_to) == (True, True, "msg-2", "Heisenberg")
@@ -482,8 +482,9 @@ def test_stalled_after_decide_table():
         r = stall(msgs, "msg-3", stop_reason=reason)
         assert (r.decided, r.stalled) == (True, False), reason
     # ASK: / TIER-C: がある
-    for line in ("ASK: どうしますか", "TIER-C: cost"):
-        bad = m("msg-3", "Einstein", f"x\n{line}\nNEXT: Heisenberg")
+    # (round 2 finding 3: 宣言と宛先は正しく、語の表にも当たらない印だけの行)
+    for line in ("ASK: A or B", "TIER-C: cost"):
+        bad = m("msg-3", "Einstein", f"{line}\nTIER-C-CHECK: none\nNEXT: Heisenberg")
         assert not stall(decided_then(bad), "msg-3").decided, line
     # decide が無い / relay の decide
     assert not stall([go], "msg-3").decided
@@ -509,7 +510,10 @@ def test_untagged_choice_addressed_to_human_keeps_normal_card():
 
 def test_untagged_choice_addressed_to_role_keeps_normal_card():
     # Obj-4-2: role 宛ての選択の節も、誰への問いかを本文から確定できないので通常
-    body = "Heisenberg、実装は A と B のどちらの方式で進めますか。\n\nNEXT: Heisenberg"
+    body = (
+        "Heisenberg、実装は A と B のどちらの方式で進めますか。"
+        "\n\nTIER-C-CHECK: none\nNEXT: Heisenberg"
+    )
     msgs = decided_then(m("msg-3", "Einstein", body), m("msg-4", "conductor-relay", STOP_NOTICE))
     r = stall(msgs, "msg-3")
     assert (r.decided, r.stalled) == (False, False)
@@ -519,7 +523,7 @@ def test_stop_notice_between_decide_and_target_keeps_normal_card():
     # Obj-5-1: 途中の round_cap 通知 (NEXT: human) は作者より先に除外する
     msgs = decided_then(
         m("msg-3", "conductor-relay", "Conductor stop — round_cap\n\nNEXT: human"),
-        m("msg-4", "Bohr", "続けます\n\nTIER-C-CHECK: none\nNEXT: Heisenberg"),
+        m("msg-4", "Bohr", "TIER-C-CHECK: none\nNEXT: Heisenberg"),
         m("msg-5", "conductor-relay", STOP_NOTICE),
     )
     assert not stall(msgs, "msg-4").decided
@@ -545,7 +549,7 @@ def test_route_rules_include_go_gate_and_stall():
 
 def stalled_thread() -> list[dict[str, Any]]:
     return decided_then(
-        m("msg-3", "Einstein", "異議なし\n\nTIER-C-CHECK: none\nNEXT: Heisenberg"),
+        m("msg-3", "Einstein", "TIER-C-CHECK: none\nNEXT: Heisenberg"),
         m("msg-4", "conductor-relay", STOP_NOTICE),
     )
 
@@ -652,7 +656,7 @@ async def test_go_gate_card_keeps_choices_and_shows_marker(
 # PR #226 round 1 findings 1〜4
 # ===========================================================================
 
-GO_BODY = "異議なし、実装へ\n\nTIER-C-CHECK: none\nNEXT: {to}"
+GO_BODY = "TIER-C-CHECK: none\nNEXT: {to}"
 
 
 def test_unknown_or_malformed_recipient_is_not_a_handoff():
@@ -690,7 +694,9 @@ def test_role_post_without_no_question_declaration_keeps_normal_card():
         m("msg-4", "conductor-relay", STOP_NOTICE),
     )
     assert not stall(msgs, "msg-3").decided
-    msgs[2] = m("msg-3", "Einstein", GO_BODY.format(to="Heisenberg") + "\n\n<!-- source: x -->")
+    msgs[2] = m(
+        "msg-3", "Einstein", "\n" + GO_BODY.format(to="Heisenberg") + "\n\n<!-- source: x -->"
+    )
     assert stall(msgs, "msg-3").stalled
 
 
@@ -732,3 +738,57 @@ def test_stop_evidence_predicate():
                 {"stop_reason": "go_gate_to_human"}, {"stop_reason": "human"}, "round_cap"):
         assert not el._has_stop_evidence(row), row
         assert el._route_with_stall("x", True, row) == "x", row
+
+
+# ===========================================================================
+# PR #226 round 2 findings 1〜3
+# ===========================================================================
+
+
+def test_role_post_with_any_prose_keeps_normal_card():
+    # finding 2 fix_cut: 宣言があっても、自由記述の行が 1 行でもあれば通常カード
+    for body in (
+        "Takahito, pick A or B.\n\nTIER-C-CHECK: none\nNEXT: Heisenberg",
+        "Takahito、A か B を。\n\nTIER-C-CHECK: none\nNEXT: Heisenberg",
+        "異議なし、実装へ\n\nTIER-C-CHECK: none\nNEXT: Heisenberg",
+        "TIER-C-CHECK: none\nTakahito, pick A or B.\nNEXT: Heisenberg",
+    ):
+        msgs = decided_then(m("msg-3", "Einstein", body), m("msg-4", "conductor-relay", STOP_NOTICE))
+        r = stall(msgs, "msg-3", stop_reason="round_cap")
+        assert (r.decided, r.stalled) == (False, False), body
+
+
+def test_structured_question_marker_with_declaration_keeps_normal_card():
+    # finding 3: 印の行だけで判定が偽になる (宣言・宛先は正しい)
+    ok = decided_then(m("msg-3", "Einstein", GO_BODY.format(to="Heisenberg")),
+                      m("msg-4", "conductor-relay", STOP_NOTICE))
+    assert stall(ok, "msg-3").stalled
+    for line in ("ASK: A or B", "TIER-C: cost"):
+        msgs = decided_then(
+            m("msg-3", "Einstein", f"{line}\nTIER-C-CHECK: none\nNEXT: Heisenberg"),
+            m("msg-4", "conductor-relay", STOP_NOTICE),
+        )
+        assert not stall(msgs, "msg-3").decided, line
+
+
+@pytest.mark.asyncio
+async def test_stop_card_prefills_lowercase_handoff(
+    isolated_material_store, isolated_label_store, monkeypatch
+):
+    # finding 1: NEXT: heisenberg は登録された綴り Heisenberg に解決して入れる
+    from magickit.web import decisions as decisions_web
+
+    async def registered(_messages, _parked):
+        return ["Bohr", "Heisenberg"], set(), False
+
+    monkeypatch.setattr(el, "_relay_principal", lambda: "google:relay@x")
+    monkeypatch.setattr(decisions_web, "_participant_choices_registered", registered)
+    await put_with_options(isolated_material_store, "msg-4", stop_reason="no_progress_to_human")
+    thread = decided_then(
+        m("msg-3", "Einstein", GO_BODY.format(to="heisenberg")),
+        m("msg-4", "conductor-relay", STOP_NOTICE),
+    )
+    html = (await page_get(fake_adapter(thread))).text
+    assert "data-stalled-after-decide" in html
+    assert 'class="table table-stack decision-choice-table"' not in html
+    assert re.search(r'<option value="Heisenberg"[^>]*\bselected\b', html)

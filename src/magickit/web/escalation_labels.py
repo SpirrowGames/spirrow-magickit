@@ -540,20 +540,11 @@ def _target_for_anchor(
 # 設計 v5 §C: 既決のあと、ループが止まっている (stalled_after_decide)
 # ---------------------------------------------------------------------------
 
-#: 人への問いの行 (設計 v5 §C 条件 3)。
-_ASK_OR_TIER_C_LINE_RE = re.compile(r"^\s*(?:ASK|TIER-C)\s*:", re.IGNORECASE)
-#: 選択を求める節かもしれない行 (Obj-4-2 fix_min)。誰に向けた問いかは本文から
-#: 確実には分からないので、当てはまる行が 1 つでもあれば「判別できない」として
-#: 通常のカードにする (fail-closed)。宛先が role の節も同じ扱い。
-_CHOICE_REQUEST_RE = re.compile(
-    r"[?？]|どちら|いずれ|ますか|ですか|でしょうか|選んで|選択|決めて|判断して"
-    r"|\bwhich\b|\bwhether\b|\bchoose\b|\bdecide\b"
-    # 疑問符の無い依頼・呼びかけ (PR #226 round 1 finding 2)。role 宛ての依頼も
-    # 当たるが、誰への依頼かを本文から確定できないので通常カードにする。
-    r"|ください|下さい|ご指定|ご指示|ご確認|ご判断|お願い|指定して|教えて"
-    r"|さん[、,，\s]|\bplease\b",
-    re.IGNORECASE,
-)
+# 条件 3 の role 投稿は「既知の進行通知の形」に限る (PR #226 round 2 finding 2
+# fix_cut)。本文の自由記述から「人への新しい問いが無い」ことを語の検索で確かめる
+# ことはできない (round 1・2 で、どの語の表にも当たらない依頼が見つかった) ので、
+# 語の表は持たない。自由記述・``ASK:``・``TIER-C:`` の行が 1 行でもあれば、
+# 宣言があっても通常のカード (+「直近の決定」の 1 行) にする。
 #: 3 役の投稿が「人への問いは無い」と自ら宣言する行 (最終行の直前に置く)。
 #: 自由記述の role 投稿は、この宣言があるときだけ「既知の進行通知の形」として
 #: 扱う (PR #226 round 1 finding 2 fix_cut)。
@@ -650,11 +641,15 @@ def _no_new_question(msg: dict[str, Any], authors: frozenset[str]) -> bool:
     - 最終行が ``NEXT: human`` の投稿は、作者に関係なく偽 (Obj-5-1: 途中の
       停止通知も含む)。作者の判定より先に見る。
     - :data:`SYSTEM_AUTHORS` の投稿は真。
-    - 3 役の投稿は、最終行が 3 役宛ての ``NEXT: <role>``、その直前の行が
-      ``TIER-C-CHECK: none`` (人への問いは無いという作者の宣言)、``ASK:`` /
-      ``TIER-C:`` の行が無く、選択・依頼かもしれない行も無いときだけ真
-      (Obj-4-2、PR #226 round 1 finding 2)。
+    - 3 役の投稿は、空行とコメント行を除いた本文が ``TIER-C-CHECK: none`` と
+      3 役宛ての ``NEXT: <role>`` の 2 行だけのときに真 (既知の進行通知の形)。
+      自由記述の行・``ASK:`` / ``TIER-C:`` の行が 1 行でもあれば、宣言があっても
+      偽 (Obj-4-2、PR #226 round 2 finding 2 fix_cut)。
     - それ以外 (人・作者不明) は偽。
+
+    Pinned by ``tests/unit/test_escalation_fallback_labels.py::
+    test_role_post_with_any_prose_keeps_normal_card`` and
+    ``test_structured_question_marker_with_declaration_keeps_normal_card``.
     """
     content = str(msg.get("content") or "")
     if _HUMAN_HANDOFF_LINE_RE.match(_final_line(content)):
@@ -669,14 +664,7 @@ def _no_new_question(msg: dict[str, Any], authors: frozenset[str]) -> bool:
         for line in content.splitlines()
         if line.strip() and not _TRAILING_COMMENT_LINE_RE.match(line)
     ][:-1]
-    if not body or not _TIER_C_CHECK_NONE_RE.match(body[-1]):
-        return False
-    for line in body[:-1]:
-        if _TRAILING_COMMENT_LINE_RE.match(line):
-            continue
-        if _ASK_OR_TIER_C_LINE_RE.match(line) or _CHOICE_REQUEST_RE.search(line):
-            return False
-    return True
+    return len(body) == 1 and bool(_TIER_C_CHECK_NONE_RE.match(body[0]))
 
 
 @dataclass
