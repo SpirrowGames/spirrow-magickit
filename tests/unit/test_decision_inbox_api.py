@@ -354,18 +354,18 @@ async def test_sql_trace_catches_ddl_on_an_independent_connection(
     db: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Negative control: the trace sees DDL from a connection this module never opened,
-    including an existing store getter's ``CREATE TABLE IF NOT EXISTS`` on an initialised DB."""
+    a ``CREATE TABLE IF NOT EXISTS`` on an initialised DB that leaves the bytes unchanged.
+
+    (The store getter itself reads through ``mode=ro`` since develop's PR #229, so it no
+    longer serves as the DDL source here.)"""
     await _put_material(db, "T-a", "msg-10")
     traced = _trace_every_connection(monkeypatch)
     before = open(db, "rb").read()
-    await DecisionMaterialStore(db_path=db).get_material(project=P, thread_id="T-a")
-    assert open(db, "rb").read() == before  # the bytes do not show it ...
-    assert any(not s.lstrip().upper().startswith("SELECT") for s in traced)  # ... the trace does
-    traced.clear()
     conn = sqlite3.connect(db)
     conn.execute("CREATE TABLE IF NOT EXISTS decision_materials (x)")
     conn.close()
-    assert any(s.lstrip().upper().startswith("CREATE") for s in traced)
+    assert open(db, "rb").read() == before  # the bytes do not show it ...
+    assert any(s.lstrip().upper().startswith("CREATE") for s in traced)  # ... the trace does
 
 
 async def test_tools_never_mark_read(db: str, registered: None) -> None:

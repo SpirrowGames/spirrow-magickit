@@ -21,6 +21,7 @@ from magickit.mcp.tools import (
     chatroom_relay,
     codepyxis,
     decision_inbox,
+    decision_material,
     deploy,
     document,
     document_maintenance,
@@ -261,6 +262,11 @@ rather than calling individual services separately.""",
     # plumbing on the spirrow-docs checkout. Both instances, like host.
     tierc_rules.register_tools(mcp, settings)
 
+    # T-decision-material-readonly-tool: one thread's stored decision
+    # material as five fixed fields. SELECT only, so both instances; the
+    # schema is created once in main(), not on a read.
+    decision_material.register_tools(mcp, settings)
+
     # ADR-2026-10-09-23 unit 4 (Magickit side). INV-0: registers nothing
     # unless settings.executor_pool_enabled is true.
     executor.register_tools(mcp, settings)
@@ -302,6 +308,14 @@ def main() -> None:
         transport=transport_mode,
         auth_disabled=auth_disabled(),
     )
+
+    # T-decision-material-readonly-tool §4/§5: the decision-material and
+    # label read paths are SELECT only, so the schema is made here, once,
+    # before serving (the web app does the same in its lifespan).
+    from magickit.core.escalation_labels import EscalationLabelStore
+
+    decision_material.ensure_schema()
+    EscalationLabelStore(db_path=settings.db_path).ensure_schema()
 
     if transport_mode == "http":
         # stateless_http=True: each POST /mcp is an independent transport,
