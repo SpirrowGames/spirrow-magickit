@@ -545,9 +545,9 @@ def _target_for_anchor(
 # ことはできない (round 1・2 で、どの語の表にも当たらない依頼が見つかった) ので、
 # 語の表は持たない。自由記述・``ASK:``・``TIER-C:`` の行が 1 行でもあれば、
 # 宣言があっても通常のカード (+「直近の決定」の 1 行) にする。
-#: 3 役の投稿が「人への問いは無い」と自ら宣言する行 (最終行の直前に置く)。
-#: 自由記述の role 投稿は、この宣言があるときだけ「既知の進行通知の形」として
-#: 扱う (PR #226 round 1 finding 2 fix_cut)。
+#: 3 役の投稿が「人への問いは無い」と自ら宣言する行。既知の進行通知の形は、
+#: 空行とコメント行を除いた本文がこの行と最終行の ``NEXT: <role>`` の 2 行だけの
+#: もの (PR #226 round 2 finding 2 fix_cut)。
 _TIER_C_CHECK_NONE_RE = re.compile(r"^\s*TIER-C-CHECK:\s*none\s*$", re.IGNORECASE)
 _NEXT_ROLE_LINE_RE = re.compile(
     rf"^\s*{re.escape(decisions_module._NEXT_KEYWORD)}\s*(\S+)\s*$"

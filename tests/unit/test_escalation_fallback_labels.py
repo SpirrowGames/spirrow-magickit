@@ -792,3 +792,36 @@ async def test_stop_card_prefills_lowercase_handoff(
     assert "data-stalled-after-decide" in html
     assert 'class="table table-stack decision-choice-table"' not in html
     assert re.search(r'<option value="Heisenberg"[^>]*\bselected\b', html)
+
+
+async def test_stop_card_ambiguous_casefold_recipient_keeps_original_selection(
+    isolated_material_store, isolated_label_store, monkeypatch
+):
+    # round 3 finding 1: 大文字小文字を無視すると 2 人に当たる宛先は入れない。
+    # 一意でないときは、停止でない普通のカードと同じ宛先の選択のままにする。
+    from magickit.web import decisions as decisions_web
+
+    async def registered(_messages, _parked):
+        return ["Bohr", "Heisenberg", "HEISENBERG"], set(), False
+
+    monkeypatch.setattr(el, "_relay_principal", lambda: "google:relay@x")
+    monkeypatch.setattr(decisions_web, "_participant_choices_registered", registered)
+    thread = decided_then(
+        m("msg-3", "Einstein", GO_BODY.format(to="heisenberg")),
+        m("msg-4", "conductor-relay", STOP_NOTICE),
+    )
+
+    def selected(html):
+        return re.findall(r'<option value="([^"]*)"[^>]*\bselected\b', html)
+
+    # 基準: 停止の根拠が無い (stop_reason が human) ので、停止カードではない
+    await put_with_options(isolated_material_store, "msg-4", stop_reason="human")
+    baseline = (await page_get(fake_adapter(thread))).text
+    assert "data-stalled-after-decide" not in baseline
+
+    await put_with_options(isolated_material_store, "msg-4", stop_reason="no_progress_to_human")
+    html = (await page_get(fake_adapter(thread))).text
+    assert "data-stalled-after-decide" in html
+    assert selected(html) == selected(baseline)
+    assert not re.search(r'<option value="Heisenberg"[^>]*\bselected\b', html)
+    assert not re.search(r'<option value="HEISENBERG"[^>]*\bselected\b', html)
