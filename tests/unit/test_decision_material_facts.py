@@ -261,6 +261,18 @@ async def test_h_head_or_hash_out_of_shape(env, head, rules_hash):
     assert await _call_unchanged(env, THREAD) == "value_out_of_shape"
 
 
+@pytest.mark.parametrize("stored_hash", ["", b"", b"\x00" * 32])
+async def test_h_empty_or_blob_hash_is_out_of_shape_not_legacy(env, stored_hash):
+    """A non-NULL hash outside the pattern is never folded into NULL (legacy)."""
+    await _put(env["material"], THREAD, "msg-10", rules_hash=H1, rules=SIX)
+    with sqlite3.connect(env["db"]) as conn:
+        conn.execute(
+            "UPDATE decision_materials SET rules_hash = ? WHERE thread_id = ?",
+            (stored_hash, THREAD),
+        )
+    assert await _call_unchanged(env, THREAD) == "value_out_of_shape"
+
+
 async def test_catalog_id_beyond_narrowing_is_out_of_shape(env):
     wide = [{"id": "rule_1234567890", "text": "十桁。"}]
     await _put(env["material"], THREAD, "msg-10", rules_hash=H1, rules=wide)
@@ -509,7 +521,7 @@ async def test_parity_with_page_checkboxes(env, _page, case):
     assert facts["stored_rule_choices"] == list(derive_rule_choices(rules).ids)
 
 
-async def test_label_page_get_paths_write_nothing(env, _page):
+async def test_label_page_get_paths_write_nothing(env, _page, monkeypatch):
     """``label`` GET runs ``_anchor_candidates`` / ``latest_target`` / ``history``."""
     await _put(env["material"], THREAD, "msg-2", rules_hash=H1, rules=SIX)
     await env["labels"].append({
@@ -517,9 +529,32 @@ async def test_label_page_get_paths_write_nothing(env, _page):
         "label": "should_ask", "reason_tags": ["rule_1"], "snapshot_source": "material",
     })
     adapter = fake_adapter([esc("msg-2")])
-    for query in ("", "?msg=msg-2"):
+    # Wrapping spies: the real SQLite reads still run under the write hook,
+    # and the test proves each intended lookup was actually awaited.
+    awaited: list[str] = []
+    store_cls = type(env["labels"])
+    for name in ("latest_target", "history"):
+        real = getattr(store_cls, name)
+
+        def spy(self, *a, _real=real, _name=name, **kw):
+            awaited.append(_name)
+            return _real(self, *a, **kw)
+
+        monkeypatch.setattr(store_cls, name, spy)
+    real_anchor = el._anchor_candidates
+
+    async def anchor_spy(*a, **kw):
+        awaited.append("_anchor_candidates")
+        return await real_anchor(*a, **kw)
+
+    monkeypatch.setattr(el, "_anchor_candidates", anchor_spy)
+    for query, expect in (("", {"_anchor_candidates", "latest_target", "history"}),
+                          ("?msg=msg-2", {"_anchor_candidates", "history"})):
+        awaited.clear()
         r = await _page_unchanged(env, label_get(adapter, query))
-        assert r.status_code in (200, 303, 400, 404)
+        assert r.status_code == 200, (query, r.status_code)
+        assert expect <= set(awaited), (query, awaited)
+        assert "should_ask" in r.text or "rule_1" in r.text
     r = await _page_unchanged(env, page_get(adapter))
     assert r.status_code == 200
     assert _rule_checkboxes(r.text) == [f"rule_{n}" for n in range(1, 7)]
@@ -541,3 +576,17 @@ async def test_write_hook_sees_writes_positive_control(env):
     await _put(env["material"], THREAD, "msg-10", rules_hash=H1, rules=SIX)
     actions = {w[0] for w in AuthzConnection.writes}
     assert sqlite3.SQLITE_INSERT in actions
+
+
+@pytest.mark.parametrize("store_cls", [DecisionMaterialStore, EscalationLabelStore])
+async def test_read_connection_never_creates_file_removed_after_check(tmp_path, store_cls):
+    """The file vanishes between the is_file() check and the deferred open."""
+    db = tmp_path / "d" / "m.db"
+    store = store_cls(str(db))
+    store.ensure_schema()
+    pending = store._connect_read()  # check passes; the open is deferred
+    db.unlink()
+    with pytest.raises(sqlite3.OperationalError):
+        async with pending:
+            pass
+    assert not db.exists()

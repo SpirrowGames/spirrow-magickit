@@ -133,8 +133,15 @@ async def read_facts(store: DecisionMaterialStore, project: str, thread_id: str)
         return check_facts_shape(result)
 
     rules_hash = material.get("rules_hash")
+    # Every non-NULL stored hash is checked before the lookup, so an empty
+    # string or a BLOB is value_out_of_shape, never a legacy success
+    # (tests/unit/test_decision_material_facts.py::test_malformed_head_or_hash_is_out_of_shape).
+    if rules_hash is not None and not (
+        isinstance(rules_hash, str) and HASH_RE.fullmatch(rules_hash)
+    ):
+        raise FactsError(VALUE_OUT_OF_SHAPE)
     catalog: list[dict[str, Any]] | None = None
-    if isinstance(rules_hash, str) and rules_hash:
+    if rules_hash is not None:
         try:
             catalog = await store.get_rule_catalog(rules_hash)
         except Exception as e:  # noqa: BLE001
@@ -147,7 +154,7 @@ async def read_facts(store: DecisionMaterialStore, project: str, thread_id: str)
     result = {
         "stored": True,
         "head_msg_id": material.get("head_msg_id"),
-        "rules_hash": rules_hash if rules_hash else None,
+        "rules_hash": rules_hash,
         "rules_catalog_ids": None if catalog is None else [r["id"] for r in catalog],
         "stored_rule_choices": list(choices.ids),
     }

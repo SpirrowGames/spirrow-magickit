@@ -206,6 +206,8 @@ class EscalationLabelStore:
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(self.db_path, **self._connect_kwargs)
         try:
+            # Serialise inspection + ALTER against a concurrent startup.
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute(_CREATE_TABLE)
             columns = {r[1] for r in conn.execute("PRAGMA table_info(escalation_labels)")}
             for name, sql_type in _LATE_COLUMNS:
@@ -223,7 +225,9 @@ class EscalationLabelStore:
         """SELECT-only read connection. A missing file is an error, never created."""
         if not Path(self.db_path).is_file():
             raise FileNotFoundError("escalation label database file is missing")
-        return aiosqlite.connect(self.db_path, **self._connect_kwargs)
+        return aiosqlite.connect(
+            Path(self.db_path).resolve().as_uri() + "?mode=ro", uri=True, **self._connect_kwargs
+        )
 
     async def _create_tables(self, conn: aiosqlite.Connection) -> None:
         await conn.execute(_CREATE_TABLE)

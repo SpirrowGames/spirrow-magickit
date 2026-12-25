@@ -154,7 +154,13 @@ _LATE_COLUMNS_BY_TABLE = (
 
 
 def _apply_schema_sync(conn: sqlite3.Connection) -> None:
-    """Bring ``conn`` to the current schema (sync driver). Does not commit."""
+    """Bring ``conn`` to the current schema (sync driver). Does not commit.
+
+    Opens a write transaction with ``BEGIN IMMEDIATE`` first, so two startups
+    against one old DB do not both see a column missing and both ALTER it.
+    """
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
     for statement in _CREATE_STATEMENTS:
         conn.execute(statement)
     for table, late in _LATE_COLUMNS_BY_TABLE:
@@ -164,8 +170,20 @@ def _apply_schema_sync(conn: sqlite3.Connection) -> None:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {sql_type}")
 
 
+def read_only_uri(db_path: str) -> str:
+    """``file:`` URI with ``mode=ro`` for ``db_path`` (escaped by ``as_uri``).
+
+    SQLite refuses to create a missing file in ``mode=ro``, which closes the
+    gap between the :func:`_require_db_file` check and the deferred open.
+    """
+    return Path(db_path).resolve().as_uri() + "?mode=ro"
+
+
 def _require_db_file(db_path: str) -> None:
-    """Read paths never create the DB file (T-decision-material-readonly-tool §4).
+    """The SELECT-only read paths never create the DB file (T-decision-material-readonly-tool §4).
+
+    Exception: :meth:`DecisionMaterialStore.list_materials` (the board) still
+    opens a create-capable connection and runs ``_create_tables``.
 
     ``sqlite3.connect`` creates a missing file, so a read checks first and
     raises :class:`FileNotFoundError` instead. Startup
@@ -309,7 +327,9 @@ class DecisionMaterialStore:
     def _connect_read(self) -> aiosqlite.Connection:
         """Connection for a SELECT-only read path. Never creates the file."""
         _require_db_file(self.db_path)
-        return aiosqlite.connect(self.db_path, **self._connect_kwargs)
+        return aiosqlite.connect(
+            read_only_uri(self.db_path), uri=True, **self._connect_kwargs
+        )
 
     async def _create_tables(self, conn: aiosqlite.Connection) -> None:
         """Create the decision_materials table if missing.
