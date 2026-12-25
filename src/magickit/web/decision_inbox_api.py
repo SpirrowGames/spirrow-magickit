@@ -14,7 +14,8 @@ Einstein の go)。MCP の 2 本 (``decision_inbox_list`` / ``decision_card_get`
   ``tests/unit/test_decision_inbox_api.py::test_no_sql_but_select_on_any_path``
   が両方の道具について、``sqlite3.connect`` そのものに掛けた SQL トレース
   (このモジュール以外が開く接続も含む) に SELECT 以外が無いことを確かめる。
-- Conclair は ``list_threads`` / ``get_thread`` だけを読む (``mark_read`` は呼ばない:
+- Conclair は ``list_project_summaries`` / ``list_threads`` / ``get_thread`` だけを読む
+  (``list_project_summaries`` が読めなければ受信箱は ``partial``。``mark_read`` は呼ばない:
   ``::test_tools_never_mark_read``)。
 - ダッシュボードの判定は、副作用の無い部品 (``board._collect_decisions`` /
   ``board._cards_from_parked`` / ``decisions._classify_judgement_state`` …) を
@@ -37,6 +38,7 @@ import asyncio
 import errno
 import json
 import os
+import re
 import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -163,8 +165,17 @@ def _json_or_none(text: Any) -> Any:
         return None
 
 
+_GENERATION = "_generation"
+
+
 def _material_from_row(row: dict[str, Any]) -> dict[str, Any]:
     out = dict(row)
+    # 材料の世代: 一覧でも詳細でも同じ列 (:data:`_MATERIAL_ONE_COLUMNS`) を読み、
+    # 復号する前の値をそのまま並べる ∴ 詳細にしか出ない列 (``options_json`` など)
+    # だけが変わっても世代は変わる (PR #197 gate round 6 Obj-6-3:
+    # ``tests/unit/test_decision_inbox_api.py::
+    # test_card_get_refuses_when_only_detail_columns_changed``)。
+    out[_GENERATION] = tuple(row.get(c) for c in _MATERIAL_ONE_COLUMNS)
     pv = out.get("protocol_violation")
     out["protocol_violation"] = None if pv is None else bool(pv)
     for raw, name in (
@@ -179,7 +190,8 @@ def _material_from_row(row: dict[str, Any]) -> dict[str, Any]:
 
 
 async def read_materials(db_path: str) -> list[dict[str, Any]]:
-    """``DecisionMaterialStore.list_materials`` の読み取り専用版 (同じ列)。"""
+    """``DecisionMaterialStore.list_materials`` の読み取り専用版 (詳細の列も読む:
+    材料の世代を詳細と同じ列で比べるため)。"""
     return (await _read_materials_with_state(db_path))[0]
 
 
@@ -191,7 +203,7 @@ async def _read_materials_with_state(db_path: str) -> tuple[list[dict[str, Any]]
     上で走り、読み取りと違う瞬間のファイルを見る)。読めなければ
     :class:`StoreUnreadable`。
     """
-    rows = await _ro_select(db_path, "decision_materials", _MATERIAL_LIST_COLUMNS)
+    rows = await _ro_select(db_path, "decision_materials", _MATERIAL_ONE_COLUMNS)
     if rows is None:
         return [], STORE_ABSENT
     return [_material_from_row(r) for r in rows], STORE_OK
@@ -495,6 +507,11 @@ def _material_state_for(inbox: _Inbox, card: board.Card) -> str | None:
     return decisions._classify_judgement_state(material, card.head_msg_id)
 
 
+_TIMESTAMP_RE = re.compile(
+    r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})?", re.ASCII
+)
+
+
 def _since_for(
     inbox: _Inbox, card: board.Card, material_state: str | None
 ) -> tuple[str | None, str | None]:
@@ -511,7 +528,14 @@ def _since_for(
     if not thread or str(thread.get("last_msg_id") or "") != (card.head_msg_id or ""):
         return None, None
     value = thread.get("last_activity_at")
-    if not isinstance(value, str) or not value:
+    if not isinstance(value, str) or not _TIMESTAMP_RE.fullmatch(value):
+        # 時刻の形でなければ返さない (表示用の redaction を通らない値なので、
+        # 形で絞る。PR #197 gate round 6 Obj-6-1:
+        # ``tests/unit/test_decision_inbox_api.py::test_since_withheld_unless_timestamp``)。
+        return None, None
+    try:
+        datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
         return None, None
     return value, SINCE_THREAD_LAST_MSG_AT
 
@@ -519,8 +543,8 @@ def _since_for(
 def _thread_envelope(got: Any) -> tuple[dict[str, Any], str, str, list[dict[str, Any]]] | None:
     """``get_thread`` の結果を検める。``(thread, head, 末尾の msg_id, messages)`` か、形が違えば ``None``。
 
-    error・``thread`` が dict でない・``messages`` が空でない list でない・末尾が
-    dict でない、のどれも ``None`` (Obj-2-4: 一覧と詳細で同じ検査を使う)。
+    error・``thread`` が dict でない・``messages`` が空でない list でない・どれかの
+    msg が dict でない・スレッドの head と末尾の ``msg_id`` が食い違う、のどれも ``None`` (Obj-2-4: 一覧と詳細で同じ検査を使う)。
     スレッドの head (``thread.last_msg_id``) か末尾の ``msg_id`` が空・無い・文字列で
     ない、つまりどちらかの head が確かめられないときも ``None``: ``head_moved`` は
     確かめられた 2 つの識別子が違うときだけに取っておく (PR #197 gate round 3
@@ -533,11 +557,23 @@ def _thread_envelope(got: Any) -> tuple[dict[str, Any], str, str, list[dict[str,
     messages = got.get("messages")
     if not isinstance(thread, dict):
         return None
-    if not isinstance(messages, list) or not messages or not isinstance(messages[-1], dict):
+    if not isinstance(messages, list) or not messages:
+        return None
+    if not all(isinstance(m, dict) for m in messages):
+        # 末尾だけでなく全件 (PR #197 gate round 6 Obj-6-4:
+        # ``tests/unit/test_decision_inbox_api.py::
+        # test_malformed_thread_envelope_is_unreadable[nonterminal-not-mapping]``)。
         return None
     head = decisions._head_msg_id_from_thread(thread)
     last_id = messages[-1].get("msg_id")
     if not isinstance(head, str) or not head or not isinstance(last_id, str) or not last_id:
+        return None
+    if head != last_id:
+        # スレッドの head と末尾の msg が食い違う結果は、動いた証拠にならない
+        # (欠けた・食い違った envelope)。``head_moved`` ではなく読めない扱い
+        # (PR #197 gate round 6 Obj-6-2: ``tests/unit/test_decision_inbox_api.py::
+        # test_malformed_thread_envelope_is_unreadable[terminal-behind-thread-head]`` /
+        # ``[thread-head-ahead-of-terminal]``)。
         return None
     return thread, head, last_id, messages
 
@@ -579,10 +615,10 @@ async def _read_human_tasks(
 
 
 def _material_token(material: dict[str, Any] | None) -> tuple[Any, ...] | None:
-    """材料の世代を見分ける値 (一覧で読む列そのもの。``stored_at`` を含む)。"""
+    """材料の世代を見分ける値 (:data:`_MATERIAL_ONE_COLUMNS` の保存値そのもの)。"""
     if material is None:
         return None
-    return tuple(material.get(c) for c in _MATERIAL_LIST_COLUMNS)
+    return material.get(_GENERATION)
 
 
 def _redact_display(display: dict[str, Any]) -> dict[str, Any] | None:
@@ -700,8 +736,8 @@ async def card_get(
             "error_type": "thread_unreadable",
             "message": "the thread could not be read",
         }
-    thread_meta, head, last_id, messages = envelope
-    if head != ids["head_msg_id"] or last_id != ids["head_msg_id"]:
+    thread_meta, head, _last_id, messages = envelope
+    if head != ids["head_msg_id"]:
         # 受信箱を集めた後にスレッドが動いた。集めた head の識別子に新しい head の
         # 材料を載せない (Obj-1-1)。もう一度一覧を読んでもらう。
         return {

@@ -875,6 +875,9 @@ class EnvelopeAdapter(FakeAdapter):
         {"thread": {"last_msg_id": None}, "messages": [{"msg_id": "msg-3"}]},
         {"thread": {"last_msg_id": ""}, "messages": [{"msg_id": "msg-3"}]},
         {"thread": {"last_msg_id": 3}, "messages": [{"msg_id": "msg-3"}]},
+        {"thread": {"last_msg_id": "msg-3"}, "messages": [None, {"msg_id": "msg-3"}]},
+        {"thread": {"last_msg_id": "msg-3"}, "messages": [{"msg_id": "msg-2"}]},
+        {"thread": {"last_msg_id": "msg-4"}, "messages": [{"msg_id": "msg-3"}]},
     ],
     ids=[
         "messages-mapping",
@@ -888,6 +891,9 @@ class EnvelopeAdapter(FakeAdapter):
         "thread-head-null",
         "thread-head-empty",
         "thread-head-not-str",
+        "nonterminal-not-mapping",
+        "terminal-behind-thread-head",
+        "thread-head-ahead-of-terminal",
     ],
 )
 async def test_malformed_thread_envelope_is_unreadable(db: str, envelope: Any) -> None:
@@ -994,3 +1000,68 @@ def test_production_unauthenticated_server_has_no_decision_tools(
         else:
             magickit.mcp_server = saved_attr  # type: ignore[attr-defined]
         config.get_settings.cache_clear()
+
+
+# --- PR #197 gate round 6 -------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["svc.example.invalid", "192.0.2.10", "2026-12-18 svc.example.invalid", "2026-13-45T99:99:99Z"],
+    ids=["hostname", "address", "timestamp-prefix", "not-a-date"],
+)
+async def test_since_withheld_unless_timestamp(db: str, registered: None, value: str) -> None:
+    """Obj-6-1: ``since`` is returned only for a well-formed timestamp, on both paths."""
+    await _put_parked(db, [("T-p", "msg-5", "decision")])
+    thread = _thread("T-p", "msg-5")
+    thread["last_activity_at"] = value
+    adapter = FakeAdapter({"T-p": thread}, {"T-p": _parked_msg("msg-5")})
+    out = await api.inbox_list(_settings(db), adapter)
+    (item,) = out["items"]
+    assert item["since"] is None and item["since_meaning"] is None
+    detail = await api.card_get(_settings(db), adapter, project=P, thread_id="T-p")
+    assert detail["ok"] is True
+    assert detail["since"] is None and detail["since_meaning"] is None
+    assert value not in json.dumps(out) and value not in json.dumps(detail)
+
+
+async def test_since_kept_for_a_timestamp(db: str, registered: None) -> None:
+    """Obj-6-1 control: a well-formed timestamp still comes through on both paths."""
+    await _put_parked(db, [("T-p", "msg-5", "decision")])
+    adapter = FakeAdapter({"T-p": _thread("T-p", "msg-5")}, {"T-p": _parked_msg("msg-5")})
+    out = await api.inbox_list(_settings(db), adapter)
+    (item,) = out["items"]
+    assert item["since"] == "2026-12-18T10:00:00Z"
+    detail = await api.card_get(_settings(db), adapter, project=P, thread_id="T-p")
+    assert detail["since"] == "2026-12-18T10:00:00Z"
+
+
+async def test_card_get_refuses_when_only_detail_columns_changed(
+    db: str, registered: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Obj-6-3: only ``options_json`` changes under the same head, every list column
+    (``stored_at`` included) kept; detail refuses instead of returning the new choices."""
+    await _put_material(db, "T-a", "msg-10")
+    adapter = FakeAdapter({"T-a": _thread("T-a", "msg-10")}, {"T-a": _parked_msg("msg-10")})
+    real_read = api.read_material
+    replaced = json.dumps([{"id": "opt-x", "label": "REPLACED-CHOICE"}])
+
+    async def options_only(db_path: str, project: str, thread_id: str) -> Any:
+        conn = sqlite3.connect(db)
+        conn.execute("UPDATE decision_materials SET options_json = ?", (replaced,))
+        conn.commit()
+        conn.close()
+        return await real_read(db_path, project, thread_id)
+
+    monkeypatch.setattr(api, "read_material", options_only)
+    out = await api.card_get(_settings(db), adapter, project=P, thread_id="T-a")
+    assert out["ok"] is False and out["error_type"] == "material_changed"
+    assert "REPLACED-CHOICE" not in json.dumps(out)
+
+
+async def test_card_get_unchanged_material_is_served(db: str, registered: None) -> None:
+    """Obj-6-3 control: an unchanged material (detail columns included) is not refused."""
+    await _put_material(db, "T-a", "msg-10")
+    adapter = FakeAdapter({"T-a": _thread("T-a", "msg-10")}, {"T-a": _parked_msg("msg-10")})
+    out = await api.card_get(_settings(db), adapter, project=P, thread_id="T-a")
+    assert out["ok"] is True and out["material_state"] == "fresh"
