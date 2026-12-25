@@ -20,6 +20,7 @@ from magickit.mcp.tools import (
     chatroom,
     chatroom_relay,
     codepyxis,
+    decision_inbox,
     decision_material,
     deploy,
     document,
@@ -222,6 +223,12 @@ rather than calling individual services separately.""",
     precedents.register_tools(
         mcp, settings, allow_write=caller_authenticated, allow_search=caller_authenticated
     )
+
+    # T-duet-secretary-decision-api PR-1: the read-only decision inbox for
+    # Duet, only where the caller authenticated (ruling A msg-3047: the same
+    # condition as chatroom_get_thread; M-4 still confines the relay
+    # credential). Not on the loop instance, not in mindwire-readonly.
+    decision_inbox.register_tools(mcp, settings, allow_read=caller_authenticated)
 
     # T-knowledge-category-voxel-mesh-inspection (msg-2417): searching is on
     # both instances; adding and deleting only where the caller
