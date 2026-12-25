@@ -944,7 +944,9 @@ async def test_rules_hash_column_is_added_to_a_pre_existing_table(tmp_path):
         await conn.commit()
 
     store = DecisionMaterialStore(db_path=db)
-    # Read first (the judgement page path), before any write has run.
+    # Startup upgrades the old schema (read paths no longer run DDL,
+    # T-decision-material-readonly-tool §4); then read before any write.
+    store.ensure_schema()
     old = await store.get_material(project="p", thread_id="T-old")
     assert old is not None and old["rules_hash"] is None
 

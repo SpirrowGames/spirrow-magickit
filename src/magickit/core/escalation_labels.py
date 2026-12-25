@@ -26,6 +26,7 @@ deploy / backup の対象を増やさない)。並行制御コードは持たな
 from __future__ import annotations
 
 import json
+import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -145,37 +146,87 @@ def _row_to_dict(row: aiosqlite.Row) -> dict[str, Any]:
     return out
 
 
+_CREATE_TABLE = """
+CREATE TABLE IF NOT EXISTS escalation_labels (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    project            TEXT NOT NULL,
+    thread_id          TEXT NOT NULL,
+    target_msg_id      TEXT NOT NULL,
+    escalated_by       TEXT,
+    label              TEXT NOT NULL,
+    reason_tags_json   TEXT,
+    note               TEXT,
+    rules_hash         TEXT,
+    jev_p              REAL,
+    jev_rule           TEXT,
+    jev_model_version  TEXT,
+    snapshot_source    TEXT NOT NULL,
+    tags_mismatch      INTEGER NOT NULL DEFAULT 0,
+    target_moved       INTEGER NOT NULL DEFAULT 0,
+    labeled_at         TEXT NOT NULL
+)
+"""
+_CREATE_INDEX = (
+    "CREATE INDEX IF NOT EXISTS idx_escalation_labels_target "
+    "ON escalation_labels (project, thread_id, target_msg_id, id)"
+)
+
+
 class EscalationLabelStore:
     """``escalation_labels`` の追記専用 store。
 
     ``DecisionMaterialStore`` と同じく呼び出しごとに connection を開閉する。
     """
 
-    def __init__(self, db_path: str) -> None:
+    def __init__(
+        self,
+        db_path: str,
+        *,
+        connection_factory: type[sqlite3.Connection] | None = None,
+    ) -> None:
+        """No I/O here: the schema is made by :meth:`ensure_schema` at startup.
+
+        ``connection_factory`` is passed to ``sqlite3.connect(factory=...)``
+        for every connection this store opens (tests install a
+        ``set_authorizer`` hook through it).
+        """
         self.db_path = db_path
+        self._connect_kwargs: dict[str, Any] = (
+            {"factory": connection_factory} if connection_factory is not None else {}
+        )
+
+    def ensure_schema(self) -> None:
+        """Directory, file and current schema. Idempotent; called at startup.
+
+        T-decision-material-readonly-tool §5: the label page's reads
+        (:meth:`history` / :meth:`latest_target`) no longer run DDL, a commit
+        or ``mkdir``; this is where that moved. :meth:`append` (a write) and
+        :meth:`list_labels` (the export, not the page) still run the same DDL.
+        """
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(self.db_path, **self._connect_kwargs)
+        try:
+            conn.execute(_CREATE_TABLE)
+            columns = {r[1] for r in conn.execute("PRAGMA table_info(escalation_labels)")}
+            for name, sql_type in _LATE_COLUMNS:
+                if name not in columns:
+                    conn.execute(f"ALTER TABLE escalation_labels ADD COLUMN {name} {sql_type}")
+            conn.execute(_CREATE_INDEX)
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _connect(self) -> aiosqlite.Connection:
+        return aiosqlite.connect(self.db_path, **self._connect_kwargs)
+
+    def _connect_read(self) -> aiosqlite.Connection:
+        """SELECT-only read connection. A missing file is an error, never created."""
+        if not Path(self.db_path).is_file():
+            raise FileNotFoundError("escalation label database file is missing")
+        return aiosqlite.connect(self.db_path, **self._connect_kwargs)
 
     async def _create_tables(self, conn: aiosqlite.Connection) -> None:
-        await conn.execute("""
-            CREATE TABLE IF NOT EXISTS escalation_labels (
-                id                 INTEGER PRIMARY KEY AUTOINCREMENT,
-                project            TEXT NOT NULL,
-                thread_id          TEXT NOT NULL,
-                target_msg_id      TEXT NOT NULL,
-                escalated_by       TEXT,
-                label              TEXT NOT NULL,
-                reason_tags_json   TEXT,
-                note               TEXT,
-                rules_hash         TEXT,
-                jev_p              REAL,
-                jev_rule           TEXT,
-                jev_model_version  TEXT,
-                snapshot_source    TEXT NOT NULL,
-                tags_mismatch      INTEGER NOT NULL DEFAULT 0,
-                target_moved       INTEGER NOT NULL DEFAULT 0,
-                labeled_at         TEXT NOT NULL
-            )
-        """)
+        await conn.execute(_CREATE_TABLE)
         cursor = await conn.execute("PRAGMA table_info(escalation_labels)")
         columns = {row[1] for row in await cursor.fetchall()}
         for name, sql_type in _LATE_COLUMNS:
@@ -183,10 +234,7 @@ class EscalationLabelStore:
                 await conn.execute(
                     f"ALTER TABLE escalation_labels ADD COLUMN {name} {sql_type}"
                 )
-        await conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_escalation_labels_target "
-            "ON escalation_labels (project, thread_id, target_msg_id, id)"
-        )
+        await conn.execute(_CREATE_INDEX)
         await conn.commit()
 
     async def append(self, row: dict[str, Any]) -> dict[str, Any]:
@@ -212,7 +260,7 @@ class EscalationLabelStore:
         )
         params = tuple(values.get(name) for name in _INSERT_COLUMNS)
         placeholders = ", ".join("?" for _ in _INSERT_COLUMNS)
-        async with aiosqlite.connect(self.db_path) as conn:
+        async with self._connect() as conn:
             conn.row_factory = aiosqlite.Row
             await self._create_tables(conn)
             cursor = await conn.execute(
@@ -250,9 +298,9 @@ class EscalationLabelStore:
         違えば別のイベント (設計 v2 Obj-1-1)。
         """
         anchor = anchor_msg_id or target_msg_id
-        async with aiosqlite.connect(self.db_path) as conn:
+        # SELECT only (the label page's GET path).
+        async with self._connect_read() as conn:
             conn.row_factory = aiosqlite.Row
-            await self._create_tables(conn)
             cursor = await conn.execute(
                 f"SELECT {_SELECT} FROM escalation_labels "
                 "WHERE project = ? AND thread_id = ? AND target_msg_id = ? "
@@ -266,8 +314,8 @@ class EscalationLabelStore:
         self, *, project: str, thread_id: str
     ) -> tuple[str, str] | None:
         """そのスレッドで最後にラベル行が書かれた ``(target, anchor)``。無ければ ``None``。"""
-        async with aiosqlite.connect(self.db_path) as conn:
-            await self._create_tables(conn)
+        # SELECT only (the label page's GET path).
+        async with self._connect_read() as conn:
             cursor = await conn.execute(
                 f"SELECT target_msg_id, {_EVENT_ANCHOR_SQL} FROM escalation_labels "
                 "WHERE project = ? AND thread_id = ? ORDER BY id DESC LIMIT 1",
@@ -314,7 +362,7 @@ class EscalationLabelStore:
         if where:
             sql += " WHERE " + " AND ".join(where)
         sql += " ORDER BY id ASC"
-        async with aiosqlite.connect(self.db_path) as conn:
+        async with self._connect() as conn:
             conn.row_factory = aiosqlite.Row
             await self._create_tables(conn)
             cursor = await conn.execute(sql, tuple(params))
