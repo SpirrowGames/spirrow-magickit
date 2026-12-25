@@ -114,6 +114,33 @@ class LexoraAdapter(BaseAdapter):
             return message.get("content", "")
         return ""
 
+    async def chat_with_served_model(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        model: str,
+        max_tokens: int = 4000,
+        temperature: float = 0.0,
+    ) -> tuple[str, str | None]:
+        """``chat`` と同じ呼び出しで、本文と応答の ``model`` を返す (``model`` が無ければ None)。
+
+        spirrow-lexora 57727e2 では、この ``model`` は Lexora が backend に送った名前
+        (vllm は ``backends/vllm.py:590`` で応答をそのまま返し、anthropic は
+        ``backends/anthropic.py:287`` で送った名前を書く)。応答した上流の自己申告ではない。
+        """
+        payload = {
+            "model": model,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+        }
+        response = await self._post("/v1/chat/completions", json=payload)
+        result = response.json()
+        served = result.get("model")
+        choices = result.get("choices", [])
+        text = choices[0].get("message", {}).get("content", "") if choices else ""
+        return text or "", served if isinstance(served, str) else None
+
     async def analyze_intent(
         self,
         query: str,
