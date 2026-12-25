@@ -250,3 +250,12 @@ async def test_same_round_request_and_completion_leaves_no_open_row(tmp_path):
     assert await store.threads_with_open_items() == []
     w2 = build_window(_posts(6), cursor_seq=5, open_items=[], max_posts=10, max_chars=1000)
     assert w2.posts == ()
+
+
+def test_plan_round_halted_sends_one():
+    from magickit.core.human_work import plan_round
+
+    assert plan_round(False, ["a", "b", "c"]) == ["a", "b", "c"]
+    assert plan_round(True, ["a", "b", "c"]) == ["a"]
+    assert plan_round(True, []) == []
+    assert served_model_allowed(None, ["m"]) is False
