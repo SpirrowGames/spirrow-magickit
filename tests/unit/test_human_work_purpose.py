@@ -175,3 +175,13 @@ async def test_store_retry_reruns_on_same_input(tmp_path):
     assert should_run(last, "other-fp")
     await store.record(project="p", thread_id="t", input_fp=fp, result=insufficient_result(_inp()))
     assert not should_run(await store.last(project="p", thread_id="t"), fp)
+
+
+def test_ruling_candidate_by_author_or_role():
+    from magickit.core.human_work_purpose import is_ruling_candidate
+
+    assert is_ruling_candidate("human", None)  # 実データの形 (prismind msg-338)
+    assert is_ruling_candidate("Fermi", "proposer")
+    assert is_ruling_candidate("someone", "human")
+    assert not is_ruling_candidate("Bohr", "proposer")
+    assert not is_ruling_candidate("pr-gate-relay", None)

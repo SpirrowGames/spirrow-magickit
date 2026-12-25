@@ -85,6 +85,22 @@ class PurposeResult:
     input_insufficient: bool = False
 
 
+#: 裁定の候補にする作者 (identity)。
+RULING_CANDIDATE_AUTHORS = frozenset({"Fermi", "human"})
+
+
+def is_ruling_candidate(author: object, role: object) -> bool:
+    """この投稿を裁定の候補にするか (rev.4 Obj-5-1: 作者で選ぶのは候補まで)。
+
+    作者が ``Fermi`` か ``human``、または role が ``human`` の投稿。実データでは人の投稿は
+    ``author="human"`` で、``role`` は空 (None) だった (spirrow-prismind
+    T-prismind-forward-caller-user の msg-338 など。2026-12-25 に chatroom の読み取り tool で
+    読んだ) ので、role だけでは拾えない。
+    pin: ``tests/unit/test_human_work_purpose.py::test_ruling_candidate_by_author_or_role``。
+    """
+    return author in RULING_CANDIDATE_AUTHORS or role == "human"
+
+
 def _posts_of(inp: PurposeInput) -> list[Post]:
     seen: dict[str, Post] = {}
     for p in (inp.first_post, *inp.candidates, *inp.origins):

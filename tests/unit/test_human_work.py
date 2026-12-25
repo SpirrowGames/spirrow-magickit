@@ -252,10 +252,5 @@ async def test_same_round_request_and_completion_leaves_no_open_row(tmp_path):
     assert w2.posts == ()
 
 
-def test_plan_round_halted_sends_one():
-    from magickit.core.human_work import plan_round
-
-    assert plan_round(False, ["a", "b", "c"]) == ["a", "b", "c"]
-    assert plan_round(True, ["a", "b", "c"]) == ["a"]
-    assert plan_round(True, []) == []
+def test_missing_served_model_is_not_allowed():
     assert served_model_allowed(None, ["m"]) is False

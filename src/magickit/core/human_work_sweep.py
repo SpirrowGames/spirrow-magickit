@@ -16,6 +16,18 @@ Einstein Round 6/7 の go)。画面にはつながない。LLM の呼び出し�
   ``tests/unit/test_human_work_sweep.py::test_halted_round_sends_one_then_resumes``。
 - 目的の判定は作業の判定と別の推論で、別の表に別の指紋で残す (Obj-5-5、Obj-5-6)。
 
+## モデル名の照合が保証する範囲
+
+spirrow-lexora 57727e2 (2026-12-25 に読んだ) では、応答の ``model`` は Lexora が backend に
+**送った**名前で、応答した上流の自己申告ではない: ``api/routes.py:619`` で tier 名を解決した
+名前に置き換えて送り、``api/routes.py:1032`` で backend の応答をそのまま返す。vllm は
+``backends/vllm.py:590`` で上流の JSON をそのまま返し、anthropic は ``backends/anthropic.py:287``
+で送った名前を ``model`` に書く (上流の名前はログにだけ残る、同 125-139 行)。
+したがってこの照合で分かるのは「Lexora が ``Qwen3.8-27B`` を名乗る backend に送った」までで、
+ティア名がローカル以外の backend に向いた設定変更は捕まえるが、同じ名前を持つ有料 backend
+への切り替えは捕まえない。これは msg-3857 で受け入れたリスクの範囲として記録する。
+
+停止は 1 巡回の中だけで効く: 一致しない応答の時点で、その巡回の残りを送らない。
 ``state`` はこのプロセスの中だけに持つ。巡回をまたいで共有されるのは、同じ
 :class:`SweepState` を渡し続けたときだけ (再起動で消える)。
 """
@@ -68,6 +80,20 @@ class RoundReport:
     unreadable: list[str] = field(default_factory=list)
     purpose: dict[str, str] = field(default_factory=dict)
     halted_on: str | None = None
+
+
+def lexora_call(adapter, *, max_tokens: int = 4000) -> LLMCall:
+    """:class:`magickit.adapters.lexora.LexoraAdapter` を :data:`LLMCall` にする。"""
+
+    async def call(tier: str, prompt: str) -> LLMReply:
+        if tier not in ALLOWED_TIERS:
+            raise TierRefused(tier)
+        text, served = await adapter.chat_with_served_model(
+            [{"role": "user", "content": prompt}], model=tier, max_tokens=max_tokens
+        )
+        return LLMReply(text=text, served_model=served)
+
+    return call
 
 
 class _ModelMismatch(Exception):
@@ -170,8 +196,8 @@ async def run_round(
     max_chars: int = 60000,
 ) -> RoundReport:
     """1 巡回。呼び出しは直列。止まっていれば最初の 1 件の応答が一致したときだけ再開し、
-    一致しなければその 1 件も保存せずに巡回を止める (:func:`human_work.plan_round` と同じ規則を、
-    呼び出しの単位で当てる: 入力が変わらず呼ばないスレッドは 1 件に数えない)。"""
+    一致しなければその 1 件も保存せずに巡回を止める (呼び出しの単位で数える: 入力が変わらず
+    呼ばないスレッドは 1 件に数えない。停止の規則はこの関数だけが持つ)。"""
     if tier not in ALLOWED_TIERS:
         raise TierRefused(tier)
     report = RoundReport()

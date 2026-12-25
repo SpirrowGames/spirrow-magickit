@@ -319,18 +319,6 @@ def served_model_allowed(served: object, allowed: Iterable[str]) -> bool:
     return isinstance(served, str) and served in set(allowed)
 
 
-def plan_round(halted: bool, pending: Sequence[str]) -> list[str]:
-    """この巡回で送るスレッド (rev.4 Obj-5-7)。
-
-    前の巡回でモデル名が一致しない応答があって止まっている (``halted``) なら 1 件だけ
-    送る。その応答が :func:`served_model_allowed` を通ったときだけ、呼び出し側が
-    結果を保存し、``halted`` を解いて残りを進める。通らなければ保存せず巡回を止める。
-    ``served`` が無い応答も通らない (``served_model_allowed(None, ...)`` は False)。
-    pin: ``tests/unit/test_human_work.py::test_plan_round_halted_sends_one``。
-    """
-    return list(pending[:1]) if halted else list(pending)
-
-
 def _now() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 

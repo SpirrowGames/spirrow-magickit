@@ -144,3 +144,50 @@ async def test_purpose_mismatch_halts_and_is_not_saved(tmp_path):
                     store=store, purposes=purposes, state=state)
     assert state.halted
     assert await purposes.last(project="p", thread_id="t1") is None
+
+
+class _FakeAdapter:
+    def __init__(self, served):
+        self.served = served
+        self.models: list[str] = []
+
+    async def chat_with_served_model(self, messages, *, model, max_tokens=4000, temperature=0.0):
+        self.models.append(model)
+        return WORK_EMPTY, self.served
+
+
+async def test_lexora_call_passes_tier_and_served_model():
+    from magickit.core.human_work_sweep import lexora_call
+
+    ad = _FakeAdapter("Qwen3.8-27B")
+    reply = await lexora_call(ad)("heavy", "p")
+    assert ad.models == ["heavy"] and reply.served_model == "Qwen3.8-27B"
+    with pytest.raises(TierRefused):
+        await lexora_call(ad)("medium", "p")
+    assert ad.models == ["heavy"]
+
+
+async def test_lexora_adapter_reads_served_model(monkeypatch):
+    from magickit.adapters.lexora import LexoraAdapter
+
+    class _Resp:
+        def __init__(self, body):
+            self.body = body
+
+        def json(self):
+            return self.body
+
+    ad = LexoraAdapter("http://x")
+
+    async def fake_post(path, **kw):
+        assert path == "/v1/chat/completions" and kw["json"]["model"] == "light"
+        return _Resp({"model": "Qwen3.8-27B", "choices": [{"message": {"content": "{}"}}]})
+
+    monkeypatch.setattr(ad, "_post", fake_post)
+    assert await ad.chat_with_served_model([], model="light") == ("{}", "Qwen3.8-27B")
+
+    async def no_model(path, **kw):
+        return _Resp({"choices": []})
+
+    monkeypatch.setattr(ad, "_post", no_model)
+    assert await ad.chat_with_served_model([], model="light") == ("", None)
