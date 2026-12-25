@@ -213,3 +213,40 @@ async def test_store_ok_then_done_and_unreadable_keeps_state(tmp_path):
                          input_fp=input_fingerprint(w2, items), tier="light", served_model="Qwen3.8-27B")
     assert await store.open_items(project="p", thread_id="T") == []
     assert await store.threads_with_open_items() == []
+
+
+# --- same-round request and completion (round 3 advisory 6 / round 4 advisory 1) ---
+
+
+def test_new_other_item_with_later_done_evidence_is_born_done():
+    v = validate_answer(json.dumps({"items": [_new("msg-3", done_evidence_msg_id="msg-5")]}),
+                        window=_window(), open_items=[])
+    assert v.new_items[0].done_evidence_msg_id == "msg-5"
+
+
+@pytest.mark.parametrize("ev", ["msg-3", "msg-2", "msg-99"])
+def test_new_item_done_evidence_must_be_later_post_in_input(ev):
+    with pytest.raises(Unreadable):
+        validate_answer(json.dumps({"items": [_new("msg-3", done_evidence_msg_id=ev)]}),
+                        window=_window(), open_items=[])
+
+
+@pytest.mark.parametrize("kind,ref", [("merge", "o/r#3"), ("deploy", "8496cbf3fbd4")])
+def test_new_record_item_ignores_llm_done_evidence(kind, ref):
+    v = validate_answer(json.dumps({"items": [_new("msg-3", kind=kind, ref=ref, done_evidence_msg_id="msg-5")]}),
+                        window=_window(), open_items=[])
+    assert v.new_items[0].done_evidence_msg_id is None
+
+
+@pytest.mark.asyncio
+async def test_same_round_request_and_completion_leaves_no_open_row(tmp_path):
+    """依頼と完了が同じ回にあり、その後投稿が無いとき、未完了の行が残らない。"""
+    store = HumanWorkStore(str(tmp_path / "m.db"))
+    w = build_window(_posts(6), cursor_seq=None, open_items=[], max_posts=10, max_chars=1000)
+    v = validate_answer(json.dumps({"items": [_new("msg-2", done_evidence_msg_id="msg-4")]}), window=w, open_items=[])
+    await store.apply_ok(project="p", thread_id="T", window=w, verdict=v,
+                         input_fp=input_fingerprint(w, []), tier="light", served_model=None)
+    assert await store.open_items(project="p", thread_id="T") == []
+    assert await store.threads_with_open_items() == []
+    w2 = build_window(_posts(6), cursor_seq=5, open_items=[], max_posts=10, max_chars=1000)
+    assert w2.posts == ()

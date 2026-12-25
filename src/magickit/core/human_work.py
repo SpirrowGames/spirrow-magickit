@@ -101,6 +101,9 @@ class NewItem:
     evidence_msg_id: str
     kind: str
     ref: str | None
+    #: 同じ回の範囲に依頼と完了の報告が両方あるときの完了の根拠。merge / deploy では
+    #: 常に None (LLM の完了は使わず記録で判定する)。
+    done_evidence_msg_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -218,6 +221,9 @@ def validate_answer(
       **後**の投稿であること (依頼そのものは完了の証拠にならない)。
     - merge / deploy の作業には ref が要る。それらへの LLM の完了は無視する
       (記録で判定する)。
+    - 新しい作業に任意の ``done_evidence_msg_id`` (同じ回に依頼と完了がある場合)。
+      照合は既存の作業の完了と同じで、依頼より後の投稿に限る。merge / deploy では
+      無視して記録の判定に残す。
 
     pin: ``tests/unit/test_human_work.py`` の validate_answer 節
     (``test_done_with_request_itself_as_evidence_is_unreadable`` ほか)。
@@ -259,6 +265,16 @@ def validate_answer(
         if kind not in KINDS:
             raise Unreadable(f"kind must be one of {KINDS}, got {kind!r}")
         ref = _check_ref(kind, entry.get("ref"))
+        done_ev = entry.get("done_evidence_msg_id")
+        if done_ev is not None:
+            if not isinstance(done_ev, str) or done_ev not in seq_of:
+                raise Unreadable(f"done_evidence_msg_id {done_ev!r} is not in the input")
+            if seq_of[done_ev] <= seq_of[evidence]:
+                raise Unreadable(
+                    f"done_evidence_msg_id {done_ev} is not after the request {evidence}"
+                )
+            if kind in ("merge", "deploy"):
+                done_ev = None
         seen_new.add(key)
         verdict.new_items.append(
             NewItem(
@@ -268,6 +284,7 @@ def validate_answer(
                 evidence_msg_id=evidence,
                 kind=kind,
                 ref=ref,
+                done_evidence_msg_id=done_ev,
             )
         )
 
@@ -461,8 +478,9 @@ class HumanWorkStore:
                 for item in verdict.new_items:
                     await conn.execute(
                         "INSERT INTO human_work_items (project, thread_id, verdict_id, "
-                        "origin_msg_id, origin_seq, who, where_, what, kind, ref, state) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open')",
+                        "origin_msg_id, origin_seq, who, where_, what, kind, ref, state, "
+                        "done_evidence_msg_id, done_verdict_id, done_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (
                             project,
                             thread_id,
@@ -474,6 +492,10 @@ class HumanWorkStore:
                             item.what,
                             item.kind,
                             item.ref,
+                            "done" if item.done_evidence_msg_id else "open",
+                            item.done_evidence_msg_id,
+                            verdict_id if item.done_evidence_msg_id else None,
+                            now if item.done_evidence_msg_id else None,
                         ),
                     )
                 for mark in verdict.done:
@@ -488,3 +510,50 @@ class HumanWorkStore:
                 await conn.rollback()
                 raise
             return verdict_id
+
+
+#: 投稿 1 件の本文を prompt に入れるときの上限 (文字)。``build_window`` が 1 件で
+#: ``max_chars`` を超える投稿も必ず 1 件は入れるので、ここで切る。
+POST_BODY_CAP = 6000
+
+PROMPT_HEADER = """あなたはチャットのスレッドを読み、人 (Takahito) がしなければならない作業が残っているかを判定します。
+人の作業とは、人が手で行う操作 (サーバーの設定変更、承認、merge、deploy の指示など) か、人が下す判断です。
+AI の参加者 (Bohr / Heisenberg / Einstein など) が自分で進める作業は含めません。
+ループの停止や、役割が投稿せずに終わったことだけを理由にする作業は出さないでください (停止は別の経路で扱います)。
+
+出力は次の形の JSON だけにしてください。説明文は書かないでください。
+{"items": [{"who": "...", "where": "...", "what": "1〜2 文", "evidence_msg_id": "依頼の投稿の msg_id",
+            "kind": "merge|deploy|other", "ref": "owner/repo#n か deploy の request_id、other は null",
+            "done_evidence_msg_id": "同じ範囲に完了の報告があればその msg_id、無ければ null"}],
+ "done": [{"item_id": 未完了の作業の id, "evidence_msg_id": "完了の報告の msg_id"}]}
+
+- items には「新しく読む投稿」の中で頼まれた、まだ一覧に無い作業だけを入れてください。
+- done には、未完了の作業のうち、依頼より後の投稿で済んだと分かるものだけを入れてください。
+  どの作業が済んだのか特定できない報告では、done に入れないでください。
+- 根拠の msg_id は、下に示した投稿の msg_id だけを使ってください。
+"""
+
+
+def _render_post(post: Post) -> str:
+    body = post.body
+    if len(body) > POST_BODY_CAP:
+        body = body[:POST_BODY_CAP] + "\n…(以下省略)"
+    return f"--- {post.msg_id} · {post.author} ---\n{body}"
+
+
+def build_prompt(window: Window, open_items: Sequence[OpenItem]) -> str:
+    """LLM に渡す prompt。停止行は入れない (モジュールの docstring 参照)。"""
+    parts = [PROMPT_HEADER]
+    if open_items:
+        parts.append("## 未完了の作業")
+        for item in open_items:
+            parts.append(
+                f"- id={item.item_id} (依頼 {item.origin_msg_id}, kind={item.kind}): "
+                f"{item.who} / {item.where} / {item.what}"
+            )
+    if window.context:
+        parts.append("## 未完了の作業の元の投稿 (参照用。ここから新しい作業は出さない)")
+        parts.extend(_render_post(p) for p in window.context)
+    parts.append("## 新しく読む投稿")
+    parts.extend(_render_post(p) for p in window.posts)
+    return "\n\n".join(parts)
