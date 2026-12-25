@@ -579,6 +579,21 @@ class DiscretionPrecedentStore:
             rows = await cursor.fetchall()
         return [_row_to_dict(r) for r in rows]
 
+    async def count_current(self, status: str) -> int:
+        """current 行が ``status`` の判例の数。行を読み出さず ``COUNT(*)`` 1 本で数える。
+
+        旧い rev の行は数えない (current だけ):
+        ``tests/unit/test_nav_precedents.py::test_the_precedents_badge_counts_current_candidates_only``。
+        """
+        async with aiosqlite.connect(self.db_path) as conn:
+            await self._create_tables(conn)
+            cursor = await conn.execute(
+                f"SELECT COUNT(*) FROM discretion_precedents WHERE id IN ({_CURRENT_SQL}) "
+                "AND status = ?",
+                (status,),
+            )
+            return int((await cursor.fetchone())[0])
+
     async def active_for_project(self, project: str) -> list[dict[str, Any]]:
         """current が active で、``projects`` に ``project`` を含む行 (precedent_id 昇順)。"""
         project = norm(project)

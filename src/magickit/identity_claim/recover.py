@@ -4,8 +4,10 @@
     python -m magickit.identity_claim.recover --list [--project <p>] [--all]
         [--limit <n>] [--cursor <next_cursor>]
 
-In stage 1 this is the only way a claim is released: the MCP tool
-``identity_release`` answers ``release_disabled`` unconditionally. The loop
+This is the only way a human releases a claim, and the only way to release
+a claim with no recorded owner. Since stage 2 the MCP tool
+``identity_release`` releases only the caller's own claim (by its verified
+principal). The loop
 cannot use this command for the same reason it cannot use ssh -- it is a
 process on the host, not a tool on the MCP surface (the same boundary as
 :mod:`magickit.deploy.approval`).
