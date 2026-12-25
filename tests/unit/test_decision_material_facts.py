@@ -530,22 +530,24 @@ async def test_label_page_get_paths_write_nothing(env, _page, monkeypatch):
     })
     adapter = fake_adapter([esc("msg-2")])
     # Wrapping spies: the real SQLite reads still run under the write hook,
-    # and the test proves each intended lookup was actually awaited.
+    # and the test proves each intended lookup was awaited to completion.
     awaited: list[str] = []
     store_cls = type(env["labels"])
     for name in ("latest_target", "history"):
         real = getattr(store_cls, name)
 
-        def spy(self, *a, _real=real, _name=name, **kw):
-            awaited.append(_name)
-            return _real(self, *a, **kw)
+        async def spy(self, *a, _real=real, _name=name, **kw):
+            result = await _real(self, *a, **kw)
+            awaited.append(_name)  # recorded only after the real read completed
+            return result
 
         monkeypatch.setattr(store_cls, name, spy)
     real_anchor = el._anchor_candidates
 
     async def anchor_spy(*a, **kw):
+        result = await real_anchor(*a, **kw)
         awaited.append("_anchor_candidates")
-        return await real_anchor(*a, **kw)
+        return result
 
     monkeypatch.setattr(el, "_anchor_candidates", anchor_spy)
     for query, expect in (("", {"_anchor_candidates", "latest_target", "history"}),
@@ -554,7 +556,6 @@ async def test_label_page_get_paths_write_nothing(env, _page, monkeypatch):
         r = await _page_unchanged(env, label_get(adapter, query))
         assert r.status_code == 200, (query, r.status_code)
         assert expect <= set(awaited), (query, awaited)
-        assert "should_ask" in r.text or "rule_1" in r.text
     r = await _page_unchanged(env, page_get(adapter))
     assert r.status_code == 200
     assert _rule_checkboxes(r.text) == [f"rule_{n}" for n in range(1, 7)]

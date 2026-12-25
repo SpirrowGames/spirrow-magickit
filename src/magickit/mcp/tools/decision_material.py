@@ -135,7 +135,7 @@ async def read_facts(store: DecisionMaterialStore, project: str, thread_id: str)
     rules_hash = material.get("rules_hash")
     # Every non-NULL stored hash is checked before the lookup, so an empty
     # string or a BLOB is value_out_of_shape, never a legacy success
-    # (tests/unit/test_decision_material_facts.py::test_malformed_head_or_hash_is_out_of_shape).
+    # (tests/unit/test_decision_material_facts.py::test_h_empty_or_blob_hash_is_out_of_shape_not_legacy).
     if rules_hash is not None and not (
         isinstance(rules_hash, str) and HASH_RE.fullmatch(rules_hash)
     ):
