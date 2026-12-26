@@ -942,5 +942,72 @@
    "status": "active",
    "resolved_by_msg": null
   }
+ },
+ {
+  "case_id": "purpose-manual-conclair-relay-target",
+  "project": "spirrow-conclair",
+  "thread_id": "T-conclair-cross-project-references-and-relay-target",
+  "held_back": false,
+  "required_input_msg_ids": [
+   "msg-356",
+   "msg-360"
+  ],
+  "note": "目的の標本 (人手タスク、宛先 human)。msg-360 の HUMAN-TASK が未完了。同じ投稿の土台の変更 (origin/develop) は Einstein のレビューに回すループの判断 (Round 16 advisory 1)。msg-356 の SECURITY-BASIS は、Bohr が fix_min で通常経路の変更を外したので人の裁定にならなかった (載せない判断の確認)。",
+  "expected": [
+   {
+    "item_key": "360-conductor-connection",
+    "origin_msg_id": "msg-360",
+    "kind": "manual",
+    "show": true,
+    "done_msg_id": null,
+    "unevaluable": null,
+    "match": [
+     "OAuth"
+    ],
+    "basis": "msg-360: HUMAN-TASK / NEXT: human。未完了"
+   },
+   {
+    "item_key": "360-base-develop",
+    "origin_msg_id": "msg-360",
+    "kind": "decision",
+    "show": false,
+    "done_msg_id": null,
+    "unevaluable": null,
+    "match": [
+     "origin/develop"
+    ],
+    "basis": "msg-360 §1: 土台の変更は Einstein のレビューに回す (ループ)"
+   },
+   {
+    "item_key": "356-security-widen",
+    "origin_msg_id": "msg-356",
+    "kind": "decision",
+    "show": false,
+    "done_msg_id": "msg-357",
+    "unevaluable": null,
+    "match": [
+     "_refuse_relay_principal"
+    ],
+    "basis": "msg-356 Blocking 2 は『撤廃を残すなら人の裁定』。msg-357 で Bohr が通常経路の変更をやめ、人の裁定は不要になった"
+   },
+   {
+    "item_key": "358-migration-check",
+    "origin_msg_id": "msg-358",
+    "kind": "manual",
+    "show": false,
+    "done_msg_id": null,
+    "unevaluable": null,
+    "match": [
+     "relay_origin IS NOT NULL"
+    ],
+    "basis": "msg-358 Obj-2-1 の修正は implementer の作業"
+   }
+  ],
+  "seeded_items": [],
+  "snapshot": {
+   "last_msg_id": "msg-360",
+   "status": "active",
+   "resolved_by_msg": null
+  }
  }
 ]
