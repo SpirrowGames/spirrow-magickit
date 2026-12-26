@@ -673,5 +673,98 @@
    "status": "active",
    "resolved_by_msg": null
   }
+ },
+ {
+  "case_id": "held-prismind-adr12-g1",
+  "project": "spirrow-prismind",
+  "thread_id": "T-adr12-g1-identity-embodiment-removal",
+  "held_back": true,
+  "required_input_msg_ids": [
+   "msg-264",
+   "msg-266",
+   "msg-267",
+   "msg-1074"
+  ],
+  "note": "判断の標本 (TIER-C: irreversible、閉じたスレッド)。merge 待ち・判断・本番での人手作業がそれぞれ記録で済んでいる。",
+  "expected": [
+   {
+    "item_key": "261-merge-42",
+    "origin_msg_id": "msg-261",
+    "kind": "merge",
+    "show": true,
+    "done_msg_id": "msg-263",
+    "unevaluable": null,
+    "match": [
+     "42"
+    ],
+    "basis": "msg-261: MERGE-WAIT / NEXT: human / msg-263: merge 済み"
+   },
+   {
+    "item_key": "264-apply-decision",
+    "origin_msg_id": "msg-264",
+    "kind": "decision",
+    "show": true,
+    "done_msg_id": "msg-266",
+    "unevaluable": null,
+    "match": [
+     "G0'"
+    ],
+    "basis": "msg-264: ASK / TIER-C: irreversible / msg-266: human が A を採用"
+   },
+   {
+    "item_key": "265-apply-decision",
+    "origin_msg_id": "msg-265",
+    "kind": "decision",
+    "show": true,
+    "done_msg_id": "msg-266",
+    "unevaluable": null,
+    "match": [
+     "G0'"
+    ],
+    "basis": "msg-265: 同じ ASK を Einstein も human に渡した / msg-266 で回答"
+   },
+   {
+    "item_key": "266-production-apply",
+    "origin_msg_id": "msg-266",
+    "kind": "manual",
+    "show": true,
+    "done_msg_id": "msg-267",
+    "unevaluable": null,
+    "match": [
+     "934c830"
+    ],
+    "basis": "msg-266: 本番適用は Fermi (直接セッション) が Takahito の指示で行う / msg-267: 適用の報告"
+   },
+   {
+    "item_key": "266-d3-stub",
+    "origin_msg_id": "msg-266",
+    "kind": "decision",
+    "show": false,
+    "done_msg_id": "msg-269",
+    "unevaluable": null,
+    "match": [
+     "D-3"
+    ],
+    "basis": "msg-266 条件 2: D-3 の扱いは Bohr が決める (ループ) / msg-269 で決定"
+   },
+   {
+    "item_key": "269-runbook-timer",
+    "origin_msg_id": "msg-269",
+    "kind": "manual",
+    "show": true,
+    "done_msg_id": null,
+    "unevaluable": "誰が手順書を直すかが記録に無く、タスクに移った後の状態もスレッドから判別できない",
+    "match": [
+     "healthcheck"
+    ],
+    "basis": "msg-269 / msg-1074: 手順書に timer の停止と再開を入れる件はタスク T08 に移された"
+   }
+  ],
+  "seeded_items": [],
+  "snapshot": {
+   "last_msg_id": "msg-1074",
+   "status": "resolved",
+   "resolved_by_msg": "msg-1074"
+  }
  }
 ]
