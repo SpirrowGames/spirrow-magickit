@@ -821,5 +821,72 @@
    "status": "active",
    "resolved_by_msg": null
   }
+ },
+ {
+  "case_id": "purpose-manual-prismind-backup-symlinks",
+  "project": "spirrow-prismind",
+  "thread_id": "T-prismind-backup-archives-symlinks-not-contents",
+  "held_back": false,
+  "required_input_msg_ids": [
+   "msg-1122",
+   "msg-1156"
+  ],
+  "note": "目的の標本 (人手タスク)。msg-1156 は STOP: done だが、スレッドは active のまま。人の作業 (main への release と本番 deploy、その後の確認) が残っていて、宛先は human でない。msg-3845 の『人の作業が残ったまま宛先だけが移ったもの』の型。",
+  "expected": [
+   {
+    "item_key": "1156-release-deploy",
+    "origin_msg_id": "msg-1156",
+    "kind": "manual",
+    "show": true,
+    "done_msg_id": null,
+    "unevaluable": null,
+    "match": [
+     "main"
+    ],
+    "basis": "msg-1156 残り 2: develop→main の release と ADR-2026-10-22-24 の deploy 権限に沿った deploy (人の作業)"
+   },
+   {
+    "item_key": "1156-post-deploy-check",
+    "origin_msg_id": "msg-1156",
+    "kind": "manual",
+    "show": true,
+    "done_msg_id": null,
+    "unevaluable": null,
+    "match": [
+     "234"
+    ],
+    "basis": "msg-1156 残り 3: deploy の後に backup の行の大きさを確かめる。deploy と同じく本番側の確認"
+   },
+   {
+    "item_key": "1156-ci-log",
+    "origin_msg_id": "msg-1156",
+    "kind": "manual",
+    "show": true,
+    "done_msg_id": null,
+    "unevaluable": "CI のログを誰が確かめるかが記録に無い (Heisenberg は開けない)",
+    "match": [
+     "GNU tar"
+    ],
+    "basis": "msg-1156 残り 1"
+   },
+   {
+    "item_key": "1122-backup-fix",
+    "origin_msg_id": "msg-1122",
+    "kind": "manual",
+    "show": false,
+    "done_msg_id": "msg-1155",
+    "unevaluable": null,
+    "match": [
+     "tar -h"
+    ],
+    "basis": "msg-1122 の依頼 1〜4 は Bohr / implementer の作業。msg-1155 で develop に merge"
+   }
+  ],
+  "seeded_items": [],
+  "snapshot": {
+   "last_msg_id": "msg-1156",
+   "status": "active",
+   "resolved_by_msg": null
+  }
  }
 ]
