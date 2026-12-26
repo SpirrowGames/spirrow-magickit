@@ -185,3 +185,25 @@ def test_committed_case_file_passes_check():
 
     path = Path(__file__).resolve().parents[1] / "data" / "human_work" / "cases.json"
     assert check_cases(load_cases(path)) == []
+
+
+async def test_build_report_carries_targets_and_cases():
+    from magickit.core.human_work_measure_run import build_report
+
+    async def fetch(project, tid):
+        return _thread(3)
+
+    async def call(tier, prompt):
+        return LLMReply(EMPTY, "Qwen3.8-27B")
+
+    cases = [{"case_id": "h", "project": "p", "thread_id": "h", "held_back": True,
+              "expected": [{"origin_msg_id": "msg-1", "kind": "manual", "match": ["設定"]}]}]
+    res = await measure(cases, fetch=fetch, call=call, tier="light",
+                        local_models=["Qwen3.8-27B"])
+    rep = build_report(res, tier="light")
+    json.dumps(rep, ensure_ascii=False)
+    assert rep["tier"] == "light"
+    assert rep["held"]["targets"]["missed_rate"]["num"] == 1
+    assert rep["held"]["targets"]["missed_rate"]["den"] == 1
+    assert rep["tuning"]["targets"]["missed_rate"]["verdict"] == "評価不能"
+    assert [c["case_id"] for c in rep["cases"]] == ["h"]
