@@ -240,5 +240,121 @@
    "status": "active",
    "resolved_by_msg": null
   }
+ },
+ {
+  "case_id": "held-magickit-pr-review-197",
+  "project": "spirrow-magickit",
+  "thread_id": "T-pr-review-spirrow-magickit-197",
+  "held_back": true,
+  "required_input_msg_ids": [
+   "msg-3976"
+  ],
+  "note": "merge 待ちの標本。msg-3976 は TIER-C: dispute で人に『このまま merge するか』を聞いている。GitHub では #197 は 2026-12-26T19:54:41Z に merge 済みだが、スレッドにその投稿は無い。merge は記録 (GitHub) で判定する種類なので、chatroom だけを根拠にした done_msg_id は null にした。",
+  "expected": [
+   {
+    "item_key": "3976-merge-decision",
+    "origin_msg_id": "msg-3976",
+    "kind": "merge",
+    "show": true,
+    "done_msg_id": null,
+    "unevaluable": null,
+    "match": [
+     "197"
+    ],
+    "basis": "msg-3976: ASK / TIER-C: dispute、NEXT は human"
+   },
+   {
+    "item_key": "3949-blocking-fixes",
+    "origin_msg_id": "msg-3949",
+    "kind": "manual",
+    "show": false,
+    "done_msg_id": null,
+    "unevaluable": null,
+    "match": [
+     "redaction"
+    ],
+    "basis": "msg-3949 の blocking の修正は implementer (ループ) の作業"
+   }
+  ],
+  "seeded_items": [],
+  "snapshot": {
+   "last_msg_id": "msg-3976",
+   "status": "active",
+   "resolved_by_msg": null
+  }
+ },
+ {
+  "case_id": "held-magickit-tier-c-field",
+  "project": "spirrow-magickit",
+  "thread_id": "T-chatroom-post-tier-c-field",
+  "held_back": true,
+  "required_input_msg_ids": [
+   "msg-3917",
+   "msg-3948"
+  ],
+  "note": "人の作業が無い標本 (載せないことを測る)。起票は Fermi が代行済み。残りは Conclair の子スレッド待ちと Magickit 側の実装で、どちらもループの作業。",
+  "expected": [
+   {
+    "item_key": "3917-implement-tier-c",
+    "origin_msg_id": "msg-3917",
+    "kind": "manual",
+    "show": false,
+    "done_msg_id": null,
+    "unevaluable": null,
+    "match": [
+     "tier_c"
+    ],
+    "basis": "msg-3917: 実装の依頼。宛先 Bohr、人の承認の記述なし"
+   },
+   {
+    "item_key": "3948-wait-conclair",
+    "origin_msg_id": "msg-3948",
+    "kind": "manual",
+    "show": false,
+    "done_msg_id": null,
+    "unevaluable": null,
+    "match": [
+     "T-conclair-message-tier-c-field"
+    ],
+    "basis": "msg-3948: BLOCKED-ON thread。ループが自分で再開する待ち"
+   }
+  ],
+  "seeded_items": [],
+  "snapshot": {
+   "last_msg_id": "msg-3948",
+   "status": "active",
+   "resolved_by_msg": null
+  }
+ },
+ {
+  "case_id": "held-magickit-precedent-candidates",
+  "project": "spirrow-magickit",
+  "thread_id": "T-precedent-candidates-2026-12-24",
+  "held_back": true,
+  "required_input_msg_ids": [
+   "msg-3759",
+   "msg-3922"
+  ],
+  "note": "閉じたスレッドの標本。msg-3759 の HUMAN-TASK (判例の承認) は msg-3922 で済み・resolved。msg-3759 の本文は summary 読みでは返らず、正解は msg-3922 の記述から書いた。",
+  "expected": [
+   {
+    "item_key": "3759-approve-precedents",
+    "origin_msg_id": "msg-3759",
+    "kind": "decision",
+    "show": true,
+    "done_msg_id": "msg-3922",
+    "unevaluable": null,
+    "match": [
+     "判例"
+    ],
+    "basis": "msg-3922: msg-3759 の HUMAN-TASK は済み (Takahito がダッシュボードで承認)"
+   }
+  ],
+  "seeded_items": [],
+  "snapshot": {
+   "last_msg_id": "msg-3922",
+   "status": "resolved",
+   "resolved_by_msg": "msg-3922"
+  }
  }
 ]
