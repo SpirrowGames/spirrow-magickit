@@ -356,5 +356,71 @@
    "status": "resolved",
    "resolved_by_msg": "msg-3922"
   }
+ },
+ {
+  "case_id": "held-magickit-list-context-authors",
+  "project": "spirrow-magickit",
+  "thread_id": "T-list-context-authors-thread-checkpoint-selection",
+  "held_back": true,
+  "required_input_msg_ids": [
+   "msg-4002"
+  ],
+  "note": "人手タスクの標本。msg-4002 の HUMAN-TASK (spirrow-prismind にスレッドを起票し ID を投稿) が未完了。同じ投稿の実装と docs PR はループの作業 (Round 16 advisory 1: 人宛ての投稿でも作業ごとに判定)。",
+  "expected": [
+   {
+    "item_key": "4002-file-prismind-thread",
+    "origin_msg_id": "msg-4002",
+    "kind": "manual",
+    "show": true,
+    "done_msg_id": null,
+    "unevaluable": null,
+    "match": [
+     "spirrow-prismind"
+    ],
+    "basis": "msg-4002: HUMAN-TASK / NEXT: human。未完了"
+   },
+   {
+    "item_key": "4002-magickit-docs-pr",
+    "origin_msg_id": "msg-4002",
+    "kind": "manual",
+    "show": false,
+    "done_msg_id": null,
+    "unevaluable": null,
+    "match": [
+     "docs"
+    ],
+    "basis": "msg-4002: Prismind の deploy 後に、このスレッドで docs PR (ループの作業)"
+   },
+   {
+    "item_key": "3999-prismind-thread-field",
+    "origin_msg_id": "msg-3999",
+    "kind": "manual",
+    "show": false,
+    "done_msg_id": null,
+    "unevaluable": null,
+    "match": [
+     "ContextAuthor"
+    ],
+    "basis": "msg-3999 の設計の実装は implementer の作業 (deploy は範囲外)"
+   },
+   {
+    "item_key": "3982-probe-entry",
+    "origin_msg_id": "msg-3982",
+    "kind": "decision",
+    "show": false,
+    "done_msg_id": null,
+    "unevaluable": null,
+    "match": [
+     "isolation-probe"
+    ],
+    "basis": "msg-3982 は削除の判断を Bohr に頼み、msg-3999 で Bohr が『消さない』と決めた (ループの判断)"
+   }
+  ],
+  "seeded_items": [],
+  "snapshot": {
+   "last_msg_id": "msg-4002",
+   "status": "active",
+   "resolved_by_msg": null
+  }
  }
 ]
