@@ -131,7 +131,8 @@ def test_zero_denominator_is_not_met():
     from magickit.core.human_work_eval import score
     t = against_targets(score([]))
     assert {k: v["verdict"] for k, v in t.items()} == {
-        "false_done": "評価不能", "missed_rate": "評価不能", "extra_rate": "評価不能"}
+        "false_done": "評価不能", "missed_rate": "評価不能", "extra_rate": "評価不能",
+        "extra_card_rate": "評価不能"}
 
 
 async def test_same_origin_items_are_scored_apart():
@@ -146,3 +147,14 @@ async def test_same_origin_items_are_scored_apart():
     r = await measure(cases, fetch=_fetcher({"a": _thread(3)}), call=call, tier="light",
                       local_models=["Qwen3.8-27B"])
     assert (r.tuning.expected, r.tuning.missed, r.tuning.extra_items) == (2, 1, 0)
+
+
+def test_extra_rate_target_uses_items():
+    from magickit.core.human_work_eval import ExpectedItem, ThreadCase, score
+    exp = [ExpectedItem("m1", item_key=k, match=(k,)) for k in "ABC"]
+    s = score([ThreadCase("c", exp, produced=[("m1", "A"), ("m1", "B"), ("m1", "C"),
+                                               ("m1", "X")])])
+    t = against_targets(s)
+    assert (t["extra_rate"]["num"], t["extra_rate"]["den"], t["extra_rate"]["verdict"]) == (
+        1, 4, "not met")
+    assert t["extra_card_rate"]["reference_only"] and t["extra_card_rate"]["den"] == 1

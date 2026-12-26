@@ -28,6 +28,13 @@ pin: ``tests/unit/test_human_work_eval.py::test_closed_thread_counts``。
 - 1 つの正解に応答が 2 つ以上対応したら、2 つ目からは余計な作業。対応しなかった正解は見落とし。
   pin: ``tests/unit/test_human_work_eval.py::test_duplicate_reply_does_not_cover_other_item``,
   ``tests/unit/test_human_work_eval.py::test_one_of_two_same_origin_is_one_miss``。
+- ``match`` を書いた正解は、同じ投稿の正解が 1 つだけでも語の一致を求める。語の無い正解は、
+  同じ投稿の正解が 1 つのときだけ無条件に対応づける (Round 17 advisory 1。pin:
+  ``tests/unit/test_human_work_eval.py::test_single_item_with_match_requires_words``)。
+- 作業単位の誤掲載率は ``extra_items / shown_items``。``shown_items`` は採点した掲載作業
+  (正しい掲載と余計な掲載) で、評価不能の正解に対応した応答は分子・分母の両方から外す
+  (Round 17 advisory 2。pin:
+  ``tests/unit/test_human_work_eval.py::test_extra_item_rate_excludes_unevaluable``)。
 - ``show=False`` (ループが進める・載せない作業) に対応した応答は余計な作業。
 - ``unevaluable`` (人の作業か記録から判別できない) の正解は分母に入れず、対応した応答も
   余計な作業に数えない (``unevaluable_items`` に別に数える)。
@@ -74,8 +81,9 @@ def assign(expected: list[ExpectedItem], produced: list[Produced]) -> tuple[
     for p in produced:
         oid, what = (p, "") if isinstance(p, str) else p
         cands = [e for e in expected if e.origin_msg_id == oid]
-        if len(cands) > 1:
-            cands = [e for e in cands if e.match and all(w in what for w in e.match)]
+        # match の語を書いた正解は、候補が 1 つでも語の一致を求める (Round 17 advisory 1)。
+        cands = [e for e in cands
+                 if (all(w in what for w in e.match) if e.match else len(cands) == 1)]
         if len(cands) != 1:
             unassigned.append(p)
             continue
@@ -129,6 +137,8 @@ class Score:
     seeded_open_in_truth_judged: int = 0
     #: 作業単位の余計な掲載 (対応しない・重複・載せない作業に対応)。
     extra_items: int = 0
+    #: 作業単位の誤掲載率の分母: 採点した掲載作業 (評価不能に対応した応答を除く)。
+    shown_items: int = 0
     #: 判別できない正解の数と、それに対応した応答の数 (どちらも上の分母・分子に入れない)。
     unevaluable_items: int = 0
     unevaluable_replies: int = 0
@@ -172,6 +182,7 @@ def score(cases: list[ThreadCase]) -> Score:
         extra += sum(hits[e.key] for e in evaluable if not e.show)
         extra += sum(max(0, hits[e.key] - 1) for e in shown)
         s.extra_items += extra
+        s.shown_items += len(case.produced) - unev_hits
         good = any(hits[e.key] for e in shown)
         if len(case.produced) > unev_hits or given:
             s.shown_cards += 1

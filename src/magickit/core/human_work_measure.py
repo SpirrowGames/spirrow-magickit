@@ -226,5 +226,8 @@ def against_targets(s: ev.Score) -> dict[str, dict]:
         "false_done": row(s.false_done, s.seeded_open_in_truth_judged,
                           TARGETS["false_done"], count=True),
         "missed_rate": row(s.missed, s.expected, TARGETS["missed_rate"]),
-        "extra_rate": row(s.extra_cards, s.shown_cards, TARGETS["extra_rate"]),
+        # 目安は作業単位で判定する (msg-4009)。カード単位は並べて出す参考値。
+        "extra_rate": row(s.extra_items, s.shown_items, TARGETS["extra_rate"]),
+        "extra_card_rate": {**row(s.extra_cards, s.shown_cards, TARGETS["extra_rate"]),
+                            "reference_only": True},
     }

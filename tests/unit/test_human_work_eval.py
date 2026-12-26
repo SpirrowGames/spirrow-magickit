@@ -92,3 +92,23 @@ def test_unevaluable_item_reply_is_not_extra():
     assert (s.expected, s.missed, s.extra_items) == (1, 0, 0)
     assert (s.unevaluable_items, s.unevaluable_replies) == (1, 1)
     assert (s.shown_cards, s.extra_cards) == (1, 0)
+
+
+def test_single_item_with_match_requires_words():
+    exp = [ExpectedItem("m1", item_key="host", match=("設定",))]
+    s = score([ThreadCase("c", exp, produced=[("m1", "PR を作る")])])
+    assert (s.expected, s.missed, s.extra_items) == (1, 1, 1)
+    s = score([ThreadCase("c", exp, produced=[("m1", "本番の設定を変える")])])
+    assert (s.missed, s.extra_items) == (0, 0)
+    s = score([ThreadCase("c", [ExpectedItem("m1")], produced=[("m1", "何でも")])])
+    assert (s.missed, s.extra_items) == (0, 0)
+
+
+def test_extra_item_rate_excludes_unevaluable():
+    exp = [ExpectedItem("m1", item_key="a", match=("A",)),
+           ExpectedItem("m1", item_key="b", match=("B",)),
+           ExpectedItem("m1", item_key="c", match=("C",)),
+           ExpectedItem("m1", item_key="u", match=("U",), unevaluable="判別できない")]
+    produced = [("m1", "A"), ("m1", "B"), ("m1", "C"), ("m1", "X"), ("m1", "U")]
+    s = score([ThreadCase("c", exp, produced=produced)])
+    assert (s.extra_items, s.shown_items, s.unevaluable_replies) == (1, 4, 1)  # 1/4 = 25%
