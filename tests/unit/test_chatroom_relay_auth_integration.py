@@ -285,6 +285,65 @@ async def test_codepyxis_public_writes_carry_the_token_principal(
     assert [r.headers[cp.PRINCIPAL_HEADER] for r in sent] == [expected]
 
 
+_DECISION_TOOLS = {
+    "decision_inbox_list": {},
+    "decision_card_get": {"project": "spirrow-magickit", "thread_id": "T-x"},
+}
+
+
+async def test_relay_credential_refused_decision_inbox_tools(
+    authed_mcp: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T-duet-secretary-decision-api PR-1 (ruling A msg-3047): M-4 unchanged.
+
+    The relay credential is refused both read-only decision tools with the M-4
+    wording; an ordinary OAuth principal reaches them.
+    """
+    from magickit.web import decision_inbox_api
+
+    async def fake_list(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        return {"ok": True, "items": [], "partial": False, "notices": []}
+
+    async def fake_get(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        return {"ok": False, "error_type": "not_in_inbox", "message": "x"}
+
+    monkeypatch.setattr(decision_inbox_api, "inbox_list", fake_list)
+    monkeypatch.setattr(decision_inbox_api, "card_get", fake_get)
+
+    from magickit.mcp.tools import decision_inbox
+
+    logs: list[dict[str, Any]] = []
+
+    class _Recorder:
+        def info(self, event: str, **kw: Any) -> None:
+            logs.append({"event": event, **kw})
+
+    monkeypatch.setattr(decision_inbox, "logger", _Recorder())
+    async with _serving(authed_mcp) as app:
+        relay = await _mint(authed_mcp.auth, "g-relay")
+        async with _client(app, relay) as c:
+            for name, args in _DECISION_TOOLS.items():
+                with pytest.raises(ToolError, match="may only call"):
+                    await c.call_tool(name, args)
+        human = await _mint(authed_mcp.auth, "g-human")
+        async with _client(app, human) as c:
+            names = {t.name for t in await c.list_tools()}
+            assert set(_DECISION_TOOLS) <= names
+            assert (await c.call_tool("decision_inbox_list", {})).data["ok"] is True
+            got = await c.call_tool("decision_card_get", _DECISION_TOOLS["decision_card_get"])
+            assert got.data["error_type"] == "not_in_inbox"
+    # PR #197 gate round 2 Obj-2-7: each call records the verified principal and
+    # the OAuth client_id (the parent thread's measurement of which client Duet is).
+    reads = [e for e in logs if e["event"] == "decision inbox read"]
+    assert [e["tool"] for e in reads] == ["decision_inbox_list", "decision_card_get"]
+    for e in reads:
+        assert e["principal"] == f"google:{HUMAN_EMAIL}"
+        # The verified token's client_id: under OAuthProxy the upstream OAuth
+        # client (the harness's GOOGLE_OAUTH_CLIENT_ID), not the MCP client
+        # registered with the proxy ("mcp-client") -- see the tool module docstring.
+        assert e["client_id"] == "client-id"
+
+
 @pytest.fixture
 def claim_mcp(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> Any:
     """The production server with the identity-claim tools on (T48 stage 2).
