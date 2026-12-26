@@ -175,3 +175,13 @@ def test_check_cases_flags_empty_and_nested_match():
         item("a", ["Phase 3"]), item("b", ["NETWORK_REFUSED_TOOLS"]),
         item("c", ["PR"], origin="msg-2")]}]
     assert check_cases(ok) == []
+
+
+def test_committed_case_file_passes_check():
+    """実測の前に commit するケースのファイルが check_cases を通る (Round 18 advisory 1・2)。"""
+    from pathlib import Path
+
+    from magickit.core.human_work_measure import load_cases
+
+    path = Path(__file__).resolve().parents[1] / "data" / "human_work" / "cases.json"
+    assert check_cases(load_cases(path)) == []

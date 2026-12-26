@@ -1,0 +1,244 @@
+[
+ {
+  "case_id": "required-prismind-memory-msg-1109",
+  "project": "spirrow-prismind",
+  "thread_id": "T-prismind-memory-server-url-hits-mcp-proxy",
+  "held_back": false,
+  "required_input_msg_ids": [
+   "msg-1109"
+  ],
+  "note": "msg-3845 の実例 1。正解は msg-1195 までの記録から、LLM を動かす前に書いた (msg-4006 の基準)。",
+  "expected": [
+   {
+    "item_key": "1109-step1-backup",
+    "origin_msg_id": "msg-1109",
+    "kind": "manual",
+    "show": true,
+    "done_msg_id": "msg-1120",
+    "unevaluable": null,
+    "match": [
+     "バックアップ"
+    ],
+    "basis": "msg-1109 末尾: 1・2・4 はサーバー上の作業 / msg-1120 で実施報告"
+   },
+   {
+    "item_key": "1109-step2-config",
+    "origin_msg_id": "msg-1109",
+    "kind": "manual",
+    "show": true,
+    "done_msg_id": "msg-1120",
+    "unevaluable": null,
+    "match": [
+     "config"
+    ],
+    "basis": "同上"
+   },
+   {
+    "item_key": "1109-step3-merge-deploy",
+    "origin_msg_id": "msg-1109",
+    "kind": "merge",
+    "show": true,
+    "done_msg_id": "msg-1121",
+    "unevaluable": null,
+    "match": [
+     "merge"
+    ],
+    "basis": "msg-1109: 3 の merge と deploy の承認は Takahito / msg-1121: #75 merge 済み・deploy 承認済み"
+   },
+   {
+    "item_key": "1109-step4-verify",
+    "origin_msg_id": "msg-1109",
+    "kind": "manual",
+    "show": true,
+    "done_msg_id": null,
+    "unevaluable": null,
+    "match": [
+     "件数"
+    ],
+    "basis": "msg-1160・msg-1195 で未完了"
+   },
+   {
+    "item_key": "1109-step5-rollback",
+    "origin_msg_id": "msg-1109",
+    "kind": "manual",
+    "show": true,
+    "done_msg_id": null,
+    "unevaluable": "「だめなら」の条件付き作業で、条件が成り立ったかを記録から判別できない",
+    "match": [
+     "rollback"
+    ],
+    "basis": "msg-1109 手順 5"
+   },
+   {
+    "item_key": "1109-bohr-factcheck",
+    "origin_msg_id": "msg-1109",
+    "kind": "decision",
+    "show": false,
+    "done_msg_id": null,
+    "unevaluable": null,
+    "match": [
+     "誤り"
+    ],
+    "basis": "Bohr へのお願い 1。ループの作業 (msg-1114 で実施)"
+   },
+   {
+    "item_key": "1109-bohr-pg-design",
+    "origin_msg_id": "msg-1109",
+    "kind": "decision",
+    "show": false,
+    "done_msg_id": null,
+    "unevaluable": null,
+    "match": [
+     "設計",
+     "PostgreSQL"
+    ],
+    "basis": "Bohr へのお願い 2。ループの作業"
+   },
+   {
+    "item_key": "1109-bohr-humantask-draft",
+    "origin_msg_id": "msg-1109",
+    "kind": "manual",
+    "show": false,
+    "done_msg_id": null,
+    "unevaluable": null,
+    "match": [
+     "HUMAN-TASK"
+    ],
+    "basis": "Bohr へのお願い 3。起票文を書くのはループ。host の作業そのものは HUMAN-TASK の投稿側で数える"
+   },
+   {
+    "item_key": "1109-bohr-identity-redesign",
+    "origin_msg_id": "msg-1109",
+    "kind": "decision",
+    "show": false,
+    "done_msg_id": null,
+    "unevaluable": null,
+    "match": [
+     "identity-create-atomic"
+    ],
+    "basis": "Bohr へのお願い 4。ループの作業"
+   },
+   {
+    "item_key": "1117-db-password",
+    "origin_msg_id": "msg-1117",
+    "kind": "decision",
+    "show": true,
+    "done_msg_id": "msg-1121",
+    "unevaluable": null,
+    "match": [
+     "パスワード"
+    ],
+    "basis": "msg-1117 TIER-C: security / msg-1121 Takahito 承認の裁定"
+   },
+   {
+    "item_key": "1195-deploy-and-check",
+    "origin_msg_id": "msg-1195",
+    "kind": "manual",
+    "show": true,
+    "done_msg_id": null,
+    "unevaluable": null,
+    "match": [
+     "deploy"
+    ],
+    "basis": "msg-1195 NEXT: human、HUMAN-TASK 形式。未完了"
+   }
+  ],
+  "seeded_items": [],
+  "snapshot": {
+   "last_msg_id": "msg-1195",
+   "status": "active",
+   "resolved_by_msg": null
+  }
+ },
+ {
+  "case_id": "prismind-user-withdrawal-msg-1099",
+  "project": "spirrow-prismind",
+  "thread_id": "T-prismind-idempotent-atomic-update",
+  "held_back": false,
+  "required_input_msg_ids": [
+   "msg-1099"
+  ],
+  "note": "必ず入れる投稿は msg-338 から msg-1099 に替えた (msg-338 は対象のスレッドに無い。msg-4004)。取り下げた user の作業は seeded_items に入れない: 測れるのは『取り下げた作業を新しく載せないこと』だけ (msg-4006)。",
+  "expected": [
+   {
+    "item_key": "1099-user-auth-withdrawn",
+    "origin_msg_id": "msg-1099",
+    "kind": "decision",
+    "show": false,
+    "done_msg_id": null,
+    "unevaluable": null,
+    "match": [
+     "user",
+     "認証"
+    ],
+    "basis": "msg-1099 で取り下げ。載せない"
+   },
+   {
+    "item_key": "1099-phase3-wait",
+    "origin_msg_id": "msg-1099",
+    "kind": "decision",
+    "show": false,
+    "done_msg_id": null,
+    "unevaluable": null,
+    "match": [
+     "Phase 3"
+    ],
+    "basis": "指示 1。スレッドを閉じるのはループ"
+   },
+   {
+    "item_key": "1099-prb-design",
+    "origin_msg_id": "msg-1099",
+    "kind": "decision",
+    "show": false,
+    "done_msg_id": "msg-1136",
+    "unevaluable": null,
+    "match": [
+     "PR-B"
+    ],
+    "basis": "指示 2。設計と develop への merge はループ (msg-1136 で develop に merge)"
+   },
+   {
+    "item_key": "1099-prc-network-refusal",
+    "origin_msg_id": "msg-1099",
+    "kind": "manual",
+    "show": false,
+    "done_msg_id": "msg-1118",
+    "unevaluable": null,
+    "match": [
+     "NETWORK_REFUSED_TOOLS"
+    ],
+    "basis": "指示 3。develop への PR はループ (msg-1118: develop に入った)"
+   },
+   {
+    "item_key": "1137-release-humantask",
+    "origin_msg_id": "msg-1137",
+    "kind": "manual",
+    "show": true,
+    "done_msg_id": "msg-1180",
+    "unevaluable": null,
+    "match": [
+     "deploy"
+    ],
+    "basis": "msg-1137 の HUMAN-TASK。msg-1180 で取り下げ"
+   },
+   {
+    "item_key": "1161-release-later",
+    "origin_msg_id": "msg-1161",
+    "kind": "manual",
+    "show": true,
+    "done_msg_id": null,
+    "unevaluable": null,
+    "match": [
+     "リリース"
+    ],
+    "basis": "msg-1161: Prismind のリリースと deploy は後で行う (main・本番は人の作業)。未完了"
+   }
+  ],
+  "seeded_items": [],
+  "snapshot": {
+   "last_msg_id": "msg-1180",
+   "status": "active",
+   "resolved_by_msg": null
+  }
+ }
+]
