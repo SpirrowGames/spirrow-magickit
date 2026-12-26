@@ -477,5 +477,48 @@
    "status": "resolved",
    "resolved_by_msg": "msg-3979"
   }
+ },
+ {
+  "case_id": "held-magickit-pr-review-228",
+  "project": "spirrow-magickit",
+  "thread_id": "T-pr-review-spirrow-magickit-228",
+  "held_back": true,
+  "required_input_msg_ids": [
+   "msg-3930",
+   "msg-3978"
+  ],
+  "note": "閉じた PR-review スレッドの標本 (229 と同じ型、blocking なし)。msg-3930 の定型文『Takahito の merge GO (Tier C)』で人の作業の側に置き、msg-3978 を済みの根拠にした。GitHub では base は develop。",
+  "expected": [
+   {
+    "item_key": "3930-merge-go",
+    "origin_msg_id": "msg-3930",
+    "kind": "merge",
+    "show": true,
+    "done_msg_id": "msg-3978",
+    "unevaluable": null,
+    "match": [
+     "228"
+    ],
+    "basis": "msg-3930: approve は Takahito の merge GO の必要条件 / msg-3978: merge 済み"
+   },
+   {
+    "item_key": "3931-docs-advisory",
+    "origin_msg_id": "msg-3931",
+    "kind": "manual",
+    "show": false,
+    "done_msg_id": null,
+    "unevaluable": null,
+    "match": [
+     "ancestor"
+    ],
+    "basis": "msg-3931 の advisory (文言の修正) は implementer の作業。msg-3934 で解消"
+   }
+  ],
+  "seeded_items": [],
+  "snapshot": {
+   "last_msg_id": "msg-3978",
+   "status": "resolved",
+   "resolved_by_msg": "msg-3978"
+  }
  }
 ]
