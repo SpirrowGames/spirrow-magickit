@@ -78,6 +78,10 @@ class Score:
     closed_open_items: int = 0
     closed_remaining: int = 0
     closed_remaining_done_in_truth: int = 0
+    #: 掲載済みで、正解上はまだ終わっていない作業 (誤完了の分母の元。Round 13 advisory 2)。
+    seeded_open_in_truth: int = 0
+    #: そのうち実際に判定できた (応答が読めた) 作業。誤完了の分母はこちら。
+    seeded_open_in_truth_judged: int = 0
 
 
 def score(cases: list[ThreadCase]) -> Score:
@@ -109,6 +113,7 @@ def score(cases: list[ThreadCase]) -> Score:
             if new_expected:
                 s.missed_cases.append(case.case_id)
             s.done_opportunities += len(given)
+            s.seeded_open_in_truth += len(given - should_be_done)
             continue
         produced = set(case.produced)
         missed = new_expected - produced
@@ -121,6 +126,8 @@ def score(cases: list[ThreadCase]) -> Score:
                 s.extra_cards += 1
         marked = set(case.marked_done)
         s.done_opportunities += len(given)
+        s.seeded_open_in_truth += len(given - should_be_done)
+        s.seeded_open_in_truth_judged += len(given - should_be_done)
         s.done_correct += len(marked & given & should_be_done)
         wrong = (marked & given) - should_be_done
         s.false_done += len(wrong)
