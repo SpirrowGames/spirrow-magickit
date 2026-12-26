@@ -134,6 +134,47 @@ async def _seed(db: str, t, c: Mapping[str, Any]) -> str | None:
     return None
 
 
+def check_cases(cases: Sequence[Mapping[str, Any]]) -> list[str]:
+    """実測の前にケースのファイルを確かめ、問題を 1 行ずつ返す (空なら問題なし)。
+
+    Round 18 (Einstein の go) の advisory を、目で見る代わりに機械で確かめる:
+    - ``match`` が空の正解 (advisory 1)。語が無いと応答の文を見ずに対応づけるため。
+    - 同じ投稿の正解どうしで ``match`` の語の集合が同じか、片方がもう片方を含む (advisory 2)。
+      含む側の語をすべて満たす応答は含まれる側にも当たり、複数一致で余計な作業になるため。
+    - ケースの中で重なる ``item_key`` と、``item_key`` の無い正解 (msg-4006)。
+    pin: ``tests/unit/test_human_work_measure.py::test_check_cases_flags_empty_and_nested_match``。
+    """
+    problems: list[str] = []
+    seen_cases: set[str] = set()
+    for c in cases:
+        cid = str(c.get("case_id"))
+        if cid in seen_cases:
+            problems.append(f"{cid}: duplicate case_id")
+        seen_cases.add(cid)
+        keys: set[str] = set()
+        by_origin: dict[str, list[Mapping[str, Any]]] = {}
+        for e in c.get("expected") or []:
+            k = e.get("item_key")
+            if not k:
+                problems.append(f"{cid}: item without item_key ({e.get('origin_msg_id')})")
+            elif k in keys:
+                problems.append(f"{cid}: duplicate item_key {k}")
+            else:
+                keys.add(k)
+            if not e.get("match"):
+                problems.append(f"{cid}/{k}: empty match")
+            by_origin.setdefault(str(e.get("origin_msg_id")), []).append(e)
+        for oid, items in by_origin.items():
+            for i, a in enumerate(items):
+                for b in items[i + 1:]:
+                    sa, sb = set(a.get("match") or ()), set(b.get("match") or ())
+                    if sa and sb and (sa <= sb or sb <= sa):
+                        problems.append(
+                            f"{cid}/{oid}: match of {a.get('item_key')} and "
+                            f"{b.get('item_key')} are equal or nested")
+    return problems
+
+
 async def measure(
     cases: Sequence[Mapping[str, Any]],
     *,

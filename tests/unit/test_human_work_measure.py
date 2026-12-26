@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 
-from magickit.core.human_work_measure import against_targets, measure
+from magickit.core.human_work_measure import against_targets, check_cases, measure
 from magickit.core.human_work_sweep import LLMReply
 
 
@@ -158,3 +158,20 @@ def test_extra_rate_target_uses_items():
     assert (t["extra_rate"]["num"], t["extra_rate"]["den"], t["extra_rate"]["verdict"]) == (
         1, 4, "not met")
     assert t["extra_card_rate"]["reference_only"] and t["extra_card_rate"]["den"] == 1
+
+
+def test_check_cases_flags_empty_and_nested_match():
+    """Round 18 advisory 1・2: 空の match、同じ投稿で同じ・包含関係の match を挙げる。"""
+    def item(key, match, origin="msg-1"):
+        return {"origin_msg_id": origin, "item_key": key, "match": match}
+    bad = [{"case_id": "c", "expected": [
+        item("a", ["PR"]), item("b", ["PR", "NETWORK_REFUSED_TOOLS"]),
+        item("c", []), item("a", ["x"], origin="msg-2")]}]
+    got = check_cases(bad)
+    assert "c/c: empty match" in got
+    assert "c/msg-1: match of a and b are equal or nested" in got
+    assert "c: duplicate item_key a" in got
+    ok = [{"case_id": "c", "expected": [
+        item("a", ["Phase 3"]), item("b", ["NETWORK_REFUSED_TOOLS"]),
+        item("c", ["PR"], origin="msg-2")]}]
+    assert check_cases(ok) == []
