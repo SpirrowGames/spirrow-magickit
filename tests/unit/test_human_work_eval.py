@@ -60,3 +60,35 @@ def test_closed_thread_counts():
             s.closed_remaining_done_in_truth) == (1, 3, 2, 1)
     assert s.false_done == 0  # 残ったものは誤完了にも見落としにも足さない
     assert s.missed == 0
+
+
+def test_one_of_two_same_origin_is_one_miss():
+    exp = [ExpectedItem("m1", item_key="a", match=("PR-B",)),
+           ExpectedItem("m1", item_key="b", match=("NETWORK_REFUSED_TOOLS",))]
+    s = score([ThreadCase("c", exp, produced=[("m1", "PR-B を設計する")])])
+    assert (s.expected, s.missed, s.extra_items) == (2, 1, 0)
+
+
+def test_duplicate_reply_does_not_cover_other_item():
+    exp = [ExpectedItem("m1", item_key="a", match=("PR-B",)),
+           ExpectedItem("m1", item_key="b", match=("NETWORK_REFUSED_TOOLS",))]
+    s = score([ThreadCase("c", exp, produced=[("m1", "PR-B の設計"), ("m1", "PR-B を作る")])])
+    assert (s.expected, s.missed, s.extra_items) == (2, 1, 1)
+
+
+def test_show_false_reply_is_extra():
+    exp = [ExpectedItem("m1", item_key="loop", show=False)]
+    s = score([ThreadCase("c", exp, produced=[("m1", "設計する")])])
+    assert (s.expected, s.missed, s.extra_items) == (0, 0, 1)
+    assert (s.shown_cards, s.extra_cards) == (1, 1)
+
+
+def test_unevaluable_item_reply_is_not_extra():
+    exp = [ExpectedItem("m1", item_key="a", match=("リリース",)),
+           ExpectedItem("m1", item_key="u", match=("Phase 3",), unevaluable="記録から判別できない"),
+           ExpectedItem("m1", item_key="loop", match=("PR-B",), show=False)]
+    s = score([ThreadCase("c", exp, produced=[("m1", "リリースの承認"),
+                                               ("m1", "Phase 3 の待ちをやめる")])])
+    assert (s.expected, s.missed, s.extra_items) == (1, 0, 0)
+    assert (s.unevaluable_items, s.unevaluable_replies) == (1, 1)
+    assert (s.shown_cards, s.extra_cards) == (1, 0)

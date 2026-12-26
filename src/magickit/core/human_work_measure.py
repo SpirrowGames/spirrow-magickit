@@ -6,7 +6,10 @@
      "held_back": false,                  # 確認用の 10 本なら true (調整に使わない)
      "required_input_msg_ids": ["msg-338"],  # 入力に入っていなければならない投稿
      "expected": [{"origin_msg_id": "...", "kind": "decision|manual|merge",
-                   "done_msg_id": null}],
+                   "done_msg_id": null,
+                   # msg-4006: 作業ごとの識別子・人の作業か・判別できない理由・作業文の語
+                   "item_key": "...", "show": true, "unevaluable": null,
+                   "match": ["..."]}],
      # rev.6 (Obj-12-1 min): 判定の前に掲載中だった作業。済んだかどうかは expected にだけ書く。
      "seed_cursor_msg_id": "msg-…",       # 判定開始時点 (ケースに 1 つ。Round 13 advisory 1)
      "seeded_items": [{"origin_msg_id": "...", "kind": "...", "who": "...", "where": "...",
@@ -180,9 +183,12 @@ async def measure(
             unreadable = bool(rep.unreadable)
             tc = ev.ThreadCase(
                 case_id=c["case_id"],
-                expected=[ev.ExpectedItem(e["origin_msg_id"], e.get("done_msg_id"),
-                                          e.get("kind", "manual")) for e in c["expected"]],
-                produced=[r["origin_msg_id"] for r in new_rows],
+                expected=[ev.ExpectedItem(
+                    e["origin_msg_id"], e.get("done_msg_id"), e.get("kind", "manual"),
+                    item_key=e.get("item_key"), show=e.get("show", True),
+                    unevaluable=e.get("unevaluable"), match=tuple(e.get("match") or ()))
+                    for e in c["expected"]],
+                produced=[(r["origin_msg_id"], r["what"] or "") for r in new_rows],
                 marked_done=[r["origin_msg_id"] for r in seed_rows if r["state"] == "done"],
                 given_open=sorted(seeded),
                 unreadable=unreadable,

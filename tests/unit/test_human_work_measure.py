@@ -132,3 +132,17 @@ def test_zero_denominator_is_not_met():
     t = against_targets(score([]))
     assert {k: v["verdict"] for k, v in t.items()} == {
         "false_done": "評価不能", "missed_rate": "評価不能", "extra_rate": "評価不能"}
+
+
+async def test_same_origin_items_are_scored_apart():
+    """Round 15 advisory 2: 同じ投稿の 2 作業のうち 1 つだけ載せたら見落とし 1 件。"""
+    one = json.dumps({"items": [{"who": "Takahito", "where": "prismind", "what": "リリースを承認する",
+                                 "evidence_msg_id": "msg-1", "kind": "other", "ref": None,
+                                 "done_evidence_msg_id": None}], "done": []})
+    call, _ = _caller([(one, "Qwen3.8-27B")])
+    cases = [{"case_id": "two", "project": "p", "thread_id": "a", "expected": [
+        {"origin_msg_id": "msg-1", "item_key": "release", "match": ["リリース"]},
+        {"origin_msg_id": "msg-1", "item_key": "host", "match": ["host"]}]}]
+    r = await measure(cases, fetch=_fetcher({"a": _thread(3)}), call=call, tier="light",
+                      local_models=["Qwen3.8-27B"])
+    assert (r.tuning.expected, r.tuning.missed, r.tuning.extra_items) == (2, 1, 0)

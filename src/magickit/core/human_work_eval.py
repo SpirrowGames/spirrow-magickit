@@ -20,6 +20,18 @@ pin: ``tests/unit/test_human_work_eval.py::test_by_kind_denominators``。
 残った数は誤判定の数ではない (正しく残したものを含む)。済んでいたのに残したものは
 ``closed_remaining_done_in_truth`` で、全体の見落とし・誤完了の数には足さない。
 pin: ``tests/unit/test_human_work_eval.py::test_closed_thread_counts``。
+
+作業ごとの対応づけ (Round 15 advisory 2 / Round 16 advisory 2・3、msg-4006):
+- 正解の作業は ``item_key`` (ケースの中で重ならない) で区別する。同じ ``origin_msg_id`` の
+  正解が複数あるとき、応答の作業は作業文 (``what``) が ``match`` の語をすべて含む正解に
+  対応づける。どれにも当たらない応答は余計な作業 (``extra_items``) になる。
+- 1 つの正解に応答が 2 つ以上対応したら、2 つ目からは余計な作業。対応しなかった正解は見落とし。
+  pin: ``tests/unit/test_human_work_eval.py::test_duplicate_reply_does_not_cover_other_item``,
+  ``tests/unit/test_human_work_eval.py::test_one_of_two_same_origin_is_one_miss``。
+- ``show=False`` (ループが進める・載せない作業) に対応した応答は余計な作業。
+- ``unevaluable`` (人の作業か記録から判別できない) の正解は分母に入れず、対応した応答も
+  余計な作業に数えない (``unevaluable_items`` に別に数える)。
+  pin: ``tests/unit/test_human_work_eval.py::test_unevaluable_item_reply_is_not_extra``。
 """
 
 from __future__ import annotations
@@ -36,6 +48,39 @@ class ExpectedItem:
     done_msg_id: str | None = None
     #: ``decision`` / ``manual`` / ``merge``。
     kind: str = "manual"
+    #: ケースの中で重ならない識別子。無ければ origin_msg_id で区別する。
+    item_key: str | None = None
+    #: 人の作業として載せるべきか。False はループが進める作業 (載せたら余計な作業)。
+    show: bool = True
+    #: 人の作業か記録から判別できない理由。値があれば集計から外す。
+    unevaluable: str | None = None
+    #: 同じ投稿に正解が複数あるとき、応答の作業文がすべて含むべき語。
+    match: tuple[str, ...] = ()
+
+    @property
+    def key(self) -> str:
+        return self.item_key or self.origin_msg_id
+
+
+#: 応答の作業: 依頼の msg_id だけ、または (依頼の msg_id, 作業文)。
+Produced = str | tuple[str, str]
+
+
+def assign(expected: list[ExpectedItem], produced: list[Produced]) -> tuple[
+        dict[str, int], list[Produced]]:
+    """応答の作業を正解に対応づける。正解ごとの対応数と、対応しなかった応答を返す。"""
+    hits: dict[str, int] = {e.key: 0 for e in expected}
+    unassigned: list[Produced] = []
+    for p in produced:
+        oid, what = (p, "") if isinstance(p, str) else p
+        cands = [e for e in expected if e.origin_msg_id == oid]
+        if len(cands) > 1:
+            cands = [e for e in cands if e.match and all(w in what for w in e.match)]
+        if len(cands) != 1:
+            unassigned.append(p)
+            continue
+        hits[cands[0].key] += 1
+    return hits, unassigned
 
 
 @dataclass
@@ -44,8 +89,8 @@ class ThreadCase:
 
     case_id: str
     expected: list[ExpectedItem]
-    #: 判定が新しく載せた作業の依頼 msg_id。
-    produced: list[str]
+    #: 判定が新しく載せた作業 (依頼 msg_id、または (依頼 msg_id, 作業文))。
+    produced: list[Produced]
     #: 固定入力として渡した未完了の作業 (origin_msg_id) のうち、判定が済みにしたもの。
     marked_done: list[str] = field(default_factory=list)
     #: 固定入力として渡した未完了の作業の origin_msg_id。完了の判定機会の数になる。
@@ -82,47 +127,55 @@ class Score:
     seeded_open_in_truth: int = 0
     #: そのうち実際に判定できた (応答が読めた) 作業。誤完了の分母はこちら。
     seeded_open_in_truth_judged: int = 0
+    #: 作業単位の余計な掲載 (対応しない・重複・載せない作業に対応)。
+    extra_items: int = 0
+    #: 判別できない正解の数と、それに対応した応答の数 (どちらも上の分母・分子に入れない)。
+    unevaluable_items: int = 0
+    unevaluable_replies: int = 0
 
 
 def score(cases: list[ThreadCase]) -> Score:
     """正解と判定を突き合わせて数える。読めなかった場面は見落としとして数える。"""
     s = Score()
     for case in cases:
-        expected_ids = {e.origin_msg_id for e in case.expected}
+        evaluable = [e for e in case.expected if not e.unevaluable]
+        shown = [e for e in evaluable if e.show]
+        s.unevaluable_items += len(case.expected) - len(evaluable)
+        expected_ids = {e.origin_msg_id for e in shown}
         should_be_done = {e.origin_msg_id for e in case.expected if e.done_msg_id}
         given = set(case.given_open)
-        new_expected = expected_ids - given
+        new_expected = [e for e in shown if e.origin_msg_id not in given]
         s.expected += len(new_expected)
-        kind_of = {e.origin_msg_id: e.kind for e in case.expected}
-        missed_now = (
-            new_expected if case.unreadable else new_expected - set(case.produced)
-        )
-        for oid in new_expected:
-            kc = s.by_kind.setdefault(kind_of[oid], KindCount())
+        hits, unassigned = assign(case.expected, [] if case.unreadable else case.produced)
+        missed_now = [e for e in new_expected if hits[e.key] == 0]
+        for e in new_expected:
+            kc = s.by_kind.setdefault(e.kind, KindCount())
             kc.expected += 1
-            kc.missed += oid in missed_now
+            kc.missed += hits[e.key] == 0
         if case.closed:
             remaining = given - set(case.marked_done) if not case.unreadable else given
             s.closed_threads += 1
             s.closed_open_items += len(given)
             s.closed_remaining += len(remaining)
             s.closed_remaining_done_in_truth += len(remaining & should_be_done)
+        s.missed += len(missed_now)
+        if missed_now:
+            s.missed_cases.append(case.case_id)
         if case.unreadable:
             s.unreadable += 1
-            s.missed += len(new_expected)
-            if new_expected:
-                s.missed_cases.append(case.case_id)
             s.done_opportunities += len(given)
             s.seeded_open_in_truth += len(given - should_be_done)
             continue
-        produced = set(case.produced)
-        missed = new_expected - produced
-        s.missed += len(missed)
-        if missed:
-            s.missed_cases.append(case.case_id)
-        if produced or given:
+        unev_hits = sum(hits[e.key] for e in case.expected if e.unevaluable)
+        s.unevaluable_replies += unev_hits
+        extra = len(unassigned)
+        extra += sum(hits[e.key] for e in evaluable if not e.show)
+        extra += sum(max(0, hits[e.key] - 1) for e in shown)
+        s.extra_items += extra
+        good = any(hits[e.key] for e in shown)
+        if len(case.produced) > unev_hits or given:
             s.shown_cards += 1
-            if not (produced & expected_ids) and not (given & expected_ids):
+            if not good and not (given & expected_ids):
                 s.extra_cards += 1
         marked = set(case.marked_done)
         s.done_opportunities += len(given)
