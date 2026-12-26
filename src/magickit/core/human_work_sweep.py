@@ -65,6 +65,14 @@ class ThreadInput:
     posts: tuple[hw.Post, ...]
     #: 目的の入力を作る関数。掲載中の作業を受け取る。None なら目的は回さない。
     purpose_input: Callable[[Sequence[hw.OpenItem]], hp.PurposeInput] | None = None
+    #: スレッドの状態 (``active`` / ``resolved`` など)。空なら状態を入力に入れない。
+    status: str = ""
+    resolved_by_msg: str | None = None
+    #: ``resolved_by_msg`` の投稿。``posts`` の範囲外でも参照用に入れる (rev.5)。
+    resolved_post: hw.Post | None = None
+    #: ``resolved_by_msg`` はあるのに投稿を取れなかった。作業の判定は読めない回として
+    #: 記録し、次の巡回でやり直す (Round 10 advisory 1)。
+    resolved_missing: bool = False
 
 
 @dataclass
@@ -137,9 +145,29 @@ async def _one_thread(
         max_posts=max_posts,
         max_chars=max_chars,
     )
-    fp = hw.input_fingerprint(window, open_items)
-    if window.posts and not (last is not None and last["input_fp"] == fp):
-        reply = await _ask(call, tier, hw.build_prompt(window, open_items), local_models, state)
+    thread_state = (t.status, t.resolved_by_msg) if t.status else None
+    if t.resolved_post is not None and t.resolved_post.msg_id not in {
+        p.msg_id for p in (*window.posts, *window.context)
+    }:
+        window = hw.Window(
+            posts=window.posts,
+            context=tuple(sorted((*window.context, t.resolved_post), key=lambda p: p.seq)),
+            advance_to=window.advance_to,
+            more_pending=window.more_pending,
+        )
+    fp = hw.input_fingerprint(window, open_items, thread_state)
+    # 投稿が増えなくても、掲載中の作業があって状態が変わったら判定し直す (rev.5 advisory 3)。
+    has_work = bool(window.posts) or (bool(open_items) and thread_state is not None)
+    if t.resolved_missing:
+        await store.record_unreadable(
+            project=t.project, thread_id=t.thread_id, input_fp=fp,
+            error=f"resolved_by_msg {t.resolved_by_msg} not fetched", tier=tier,
+        )
+        report.unreadable.append(key)
+    elif has_work and not (last is not None and last["input_fp"] == fp):
+        reply = await _ask(
+            call, tier, hw.build_prompt(window, open_items, thread_state), local_models, state
+        )
         try:
             verdict = hw.validate_answer(reply.text, window=window, open_items=open_items)
         except hw.Unreadable as e:
@@ -152,6 +180,7 @@ async def _one_thread(
             await store.apply_ok(
                 project=t.project, thread_id=t.thread_id, window=window, verdict=verdict,
                 input_fp=fp, tier=tier, served_model=reply.served_model,
+                keep_cursor=None if last is None else (last["cursor_msg_id"], last["cursor_seq"]),
             )
             report.judged.append(key)
             open_items = await store.open_items(project=t.project, thread_id=t.thread_id)

@@ -64,6 +64,8 @@ class Post:
     seq: int
     author: str
     body: str
+    #: 投稿の時刻 (Conclair の ``timestamp``)。完了の日時の起点に使う。無ければ None。
+    at: str | None = None
 
 
 @dataclass(frozen=True)
@@ -165,15 +167,26 @@ def build_window(
     )
 
 
-def input_fingerprint(window: Window, open_items: Iterable[OpenItem]) -> str:
-    """LLM に渡す入力の指紋。前回成功時と同じなら呼ばずに飛ばせる。"""
-    payload = {
+def input_fingerprint(
+    window: Window,
+    open_items: Iterable[OpenItem],
+    thread_state: tuple[str, str | None] | None = None,
+) -> str:
+    """LLM に渡す入力の指紋。前回成功時と同じなら呼ばずに飛ばせる。
+
+    ``thread_state`` (スレッドの状態と ``resolved_by_msg``) を渡すと指紋に入る。投稿が
+    増えずに状態だけが resolved に変わっても指紋が変わる (rev.5 advisory 3)。
+    pin: ``tests/unit/test_human_work_input.py::test_state_only_change_rejudges``。
+    """
+    payload: dict = {
         "posts": [[p.msg_id, p.body] for p in window.posts],
         "context": [[p.msg_id, p.body] for p in window.context],
         "open": sorted(
             [i.item_id, i.origin_msg_id, i.what, i.kind, i.ref] for i in open_items
         ),
     }
+    if thread_state is not None:
+        payload["state"] = list(thread_state)
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
@@ -451,10 +464,29 @@ class HumanWorkStore:
         input_fp: str,
         tier: str,
         served_model: str | None,
+        keep_cursor: tuple[str | None, int | None] | None = None,
     ) -> int:
-        """成功した回を 1 トランザクションで書く: 判定、新しい作業、完了。"""
+        """成功した回を 1 トランザクションで書く: 判定、新しい作業、完了。
+
+        ``window.posts`` が空の回 (状態だけが変わった回) は ``keep_cursor`` の cursor を
+        そのまま残す。完了の日時は根拠の投稿の時刻 (``Post.at``) で、無いときだけ判定の
+        時刻。同じ根拠を読み直しても、済んだ作業は ``state = 'open'`` の条件で更新しない
+        (rev.5 advisory 4。pin:
+        ``tests/unit/test_human_work_input.py::test_done_at_is_evidence_time_and_stable``)。
+        """
         seq_of = {p.msg_id: p.seq for p in (*window.posts, *window.context)}
+        at_of = {p.msg_id: p.at for p in (*window.posts, *window.context)}
         now = _now()
+
+        def done_time(msg_id: str) -> str:
+            return at_of.get(msg_id) or now
+
+        if window.advance_to is not None:
+            cursor_id, cursor_seq = window.advance_to.msg_id, window.advance_to.seq
+        elif keep_cursor is not None:
+            cursor_id, cursor_seq = keep_cursor
+        else:
+            cursor_id, cursor_seq = None, None
         async with aiosqlite.connect(self.db_path) as conn:
             await self._create_tables(conn)
             try:
@@ -466,8 +498,8 @@ class HumanWorkStore:
                     (
                         project,
                         thread_id,
-                        window.advance_to.msg_id if window.advance_to else None,
-                        window.advance_to.seq if window.advance_to else None,
+                        cursor_id,
+                        cursor_seq,
                         input_fp,
                         tier,
                         served_model,
@@ -495,7 +527,9 @@ class HumanWorkStore:
                             "done" if item.done_evidence_msg_id else "open",
                             item.done_evidence_msg_id,
                             verdict_id if item.done_evidence_msg_id else None,
-                            now if item.done_evidence_msg_id else None,
+                            done_time(item.done_evidence_msg_id)
+                            if item.done_evidence_msg_id
+                            else None,
                         ),
                     )
                 for mark in verdict.done:
@@ -503,7 +537,14 @@ class HumanWorkStore:
                         "UPDATE human_work_items SET state = 'done', "
                         "done_evidence_msg_id = ?, done_verdict_id = ?, done_at = ? "
                         "WHERE id = ? AND project = ? AND thread_id = ? AND state = 'open'",
-                        (mark.evidence_msg_id, verdict_id, now, mark.item_id, project, thread_id),
+                        (
+                            mark.evidence_msg_id,
+                            verdict_id,
+                            done_time(mark.evidence_msg_id),
+                            mark.item_id,
+                            project,
+                            thread_id,
+                        ),
                     )
                 await conn.commit()
             except BaseException:
@@ -541,9 +582,27 @@ def _render_post(post: Post) -> str:
     return f"--- {post.msg_id} · {post.author} ---\n{body}"
 
 
-def build_prompt(window: Window, open_items: Sequence[OpenItem]) -> str:
-    """LLM に渡す prompt。停止行は入れない (モジュールの docstring 参照)。"""
+def build_prompt(
+    window: Window,
+    open_items: Sequence[OpenItem],
+    thread_state: tuple[str, str | None] | None = None,
+) -> str:
+    """LLM に渡す prompt。停止行は入れない (モジュールの docstring 参照)。
+
+    ``thread_state`` があれば状態の節を入れる。close したことだけでは済みにさせない
+    (rev.5 msg-3986: 済みは作業ごとに投稿を根拠に判定する)。
+    """
     parts = [PROMPT_HEADER]
+    if thread_state is not None and thread_state[0]:
+        status, resolved_by = thread_state
+        line = f"## スレッドの状態\n状態: {status}"
+        if resolved_by:
+            line += f"（close の投稿: {resolved_by}。参照用の投稿に入っています）"
+        line += (
+            "\nスレッドが閉じていても、それだけを理由に作業を済みにしないでください。"
+            "作業ごとに、済んだと分かる投稿がある場合だけ done に入れてください。"
+        )
+        parts.append(line)
     if open_items:
         parts.append("## 未完了の作業")
         for item in open_items:
