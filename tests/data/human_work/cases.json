@@ -422,5 +422,60 @@
    "status": "active",
    "resolved_by_msg": null
   }
+ },
+ {
+  "case_id": "held-magickit-pr-review-229",
+  "project": "spirrow-magickit",
+  "thread_id": "T-pr-review-spirrow-magickit-229",
+  "held_back": true,
+  "required_input_msg_ids": [
+   "msg-3955",
+   "msg-3979"
+  ],
+  "note": "閉じた PR-review スレッドの標本。msg-3955 の定型文は『Takahito の merge GO (Tier C)』と書くので msg-4006 の線引きで人の作業として載せる側にし、msg-3979 (merge 済み・close) を済みの根拠にした。GitHub では base は develop で、APPROVE (msg-3970) の 21 秒後に merge されている。定型文と実際の base の食い違いは測定の報告で扱う。",
+  "expected": [
+   {
+    "item_key": "3955-merge-go",
+    "origin_msg_id": "msg-3955",
+    "kind": "merge",
+    "show": true,
+    "done_msg_id": "msg-3979",
+    "unevaluable": null,
+    "match": [
+     "229"
+    ],
+    "basis": "msg-3955: approve は Takahito の merge GO の必要条件 / msg-3979: merge 済み"
+   },
+   {
+    "item_key": "3956-round1-fixes",
+    "origin_msg_id": "msg-3956",
+    "kind": "manual",
+    "show": false,
+    "done_msg_id": null,
+    "unevaluable": null,
+    "match": [
+     "BEGIN IMMEDIATE"
+    ],
+    "basis": "msg-3956 の blocking の修正は implementer の作業"
+   },
+   {
+    "item_key": "3967-round2-fixes",
+    "origin_msg_id": "msg-3967",
+    "kind": "manual",
+    "show": false,
+    "done_msg_id": null,
+    "unevaluable": null,
+    "match": [
+     "spy"
+    ],
+    "basis": "msg-3967 の blocking の修正は implementer の作業"
+   }
+  ],
+  "seeded_items": [],
+  "snapshot": {
+   "last_msg_id": "msg-3979",
+   "status": "resolved",
+   "resolved_by_msg": "msg-3979"
+  }
  }
 ]
