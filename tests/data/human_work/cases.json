@@ -17,7 +17,7 @@
     "done_msg_id": "msg-1120",
     "unevaluable": null,
     "match": [
-     "バックアップ"
+     "0600"
     ],
     "basis": "msg-1109 末尾: 1・2・4 はサーバー上の作業 / msg-1120 で実施報告"
    },
@@ -29,7 +29,7 @@
     "done_msg_id": "msg-1120",
     "unevaluable": null,
     "match": [
-     "config"
+     "memory_server_type"
     ],
     "basis": "同上"
    },
@@ -53,7 +53,7 @@
     "done_msg_id": null,
     "unevaluable": null,
     "match": [
-     "件数"
+     "check_services_status"
     ],
     "basis": "msg-1160・msg-1195 で未完了"
    },
@@ -183,7 +183,7 @@
     "match": [
      "Phase 3"
     ],
-    "basis": "指示 1。スレッドを閉じるのはループ"
+    "basis": "指示 1。msg-1099 自体が『待ちは無くなる・Phase 3 は作らない』と決めていて、人の作業は書かれていない。該当スレッドは msg-1100 (Fermi) で resolved"
    },
    {
     "item_key": "1099-prb-design",
@@ -229,7 +229,7 @@
     "done_msg_id": null,
     "unevaluable": null,
     "match": [
-     "リリース"
+     "deploy"
     ],
     "basis": "msg-1161: Prismind のリリースと deploy は後で行う (main・本番は人の作業)。未完了"
    }
