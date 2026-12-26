@@ -116,6 +116,16 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     else:
         logger.info("No new migrations to apply")
 
+    # T-decision-material-readonly-tool §4/§5 (msg-11697 point 3): the
+    # decision-material and label read paths are SELECT only, so the schema
+    # (and the data directory) is created here, once, on the process-wide
+    # stores the routes use.
+    from magickit.web import decisions as decisions_web
+    from magickit.web import escalation_labels as escalation_labels_web
+
+    decisions_web._get_material_store().ensure_schema()
+    escalation_labels_web._get_label_store().ensure_schema()
+
     # Initialize task queue
     task_queue = TaskQueue(
         state_manager=state_manager,

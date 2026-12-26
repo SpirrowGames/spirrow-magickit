@@ -142,11 +142,13 @@ _RULES_COMMIT_RE = re.compile(r"[0-9a-f]{40}")
 #: らせる」形になっていた。gate (T-pr-review-spirrow-magickit-32 msg-130 =
 #: PR #32 の非ブロッキング advisory、msg-255 で回収) 指摘。
 #:
-#: **なぜ ``mkdir`` を残すか** (msg-255 §4 の凍らずに残った制約): ``mkdir``
-#: を消して ``StateManager.initialize()`` が startup で作る dir に依存させると
-#: 「動く理由が起動順にしか無く、壊れたときに原因が画面に出ない」形になる。
-#: singleton 化で ``mkdir`` は process 1 回に落ちる ∴ 頻度問題は解け、起動順
-#: への暗黙依存は作らない (msg-255 §4 の推奨形と一致)。
+#: **``mkdir`` と schema の作成は起動時へ移した** (T-decision-material-
+#: readonly-tool §4、msg-11697 point 3 の裁定)。以前は msg-255 §4 に従い
+#: ``__init__`` で ``mkdir`` を残していたが、読み取りのたびに DDL / commit /
+#: ``mkdir`` を走らせない形が裁定で決まったので、``main.py`` の lifespan と
+#: ``mcp_server.main`` が :meth:`DecisionMaterialStore.ensure_schema` を 1 回
+#: 呼ぶ。起動順への依存は残るが、読み取り時に表や DB ファイルが無ければ
+#: 例外になり (作り直して黙って空を返さない)、原因は表に出る。
 #:
 #: **なぜ引数を追加しないか** (naysayer Einstein 指示、T-material-store-per-
 #: request-sync-io の naysayer message): FastAPI の ``Depends`` 経由で呼ぶ
@@ -162,9 +164,9 @@ def _get_material_store() -> DecisionMaterialStore:
     configured db.
 
     Cached with ``functools.lru_cache(maxsize=1)`` so the underlying
-    ``get_settings()`` YAML lookup and ``DecisionMaterialStore.__init__``
-    ``mkdir`` are performed once per process rather than once per HTTP
-    request. The store itself opens a new aiosqlite connection per call
+    ``get_settings()`` YAML lookup is performed once per process rather than
+    once per HTTP request. (The constructor does no I/O any more; the schema
+    is made by ``ensure_schema()`` at startup.) The store itself opens a new aiosqlite connection per call
     (see ``DecisionMaterialStore``), so sharing one Python instance is safe.
 
     Tests patch this function whole (``monkeypatch.setattr(decisions_module,
