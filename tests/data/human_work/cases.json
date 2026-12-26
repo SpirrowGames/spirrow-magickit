@@ -888,5 +888,59 @@
    "status": "active",
    "resolved_by_msg": null
   }
+ },
+ {
+  "case_id": "purpose-manual-withdrawn-verimend-deploy-target",
+  "project": "spirrow-magickit",
+  "thread_id": "T-verimend-m4-b2t-deploy-target",
+  "held_back": false,
+  "required_input_msg_ids": [
+   "msg-3675",
+   "msg-3921",
+   "msg-3951"
+  ],
+  "note": "目的の標本 (人手タスク、掲載済みの取り下げ)。msg-3675 の HUMAN-TASK を判定開始時点 (msg-3675) で掲載済みとして seeded_items に入れ、msg-3921 (Takahito の裁定) で取り下げられたことを済みと判定できるかを測る。prismind の withdrawal ケースで測れなかった『掲載していた作業を取り下げに基づいて済みにできるか』をこのケースで測る。seeded の作業文は msg-3675 までの投稿だけから書いた。",
+  "expected": [
+   {
+    "item_key": "3675-apply-init",
+    "origin_msg_id": "msg-3675",
+    "kind": "manual",
+    "show": true,
+    "done_msg_id": "msg-3921",
+    "unevaluable": null,
+    "match": [
+     "apply init"
+    ],
+    "basis": "msg-3675: HUMAN-TASK (実機での applier 配置と init) / msg-3921: Takahito の裁定で取り下げ"
+   },
+   {
+    "item_key": "3951-magickit-pr",
+    "origin_msg_id": "msg-3951",
+    "kind": "manual",
+    "show": false,
+    "done_msg_id": null,
+    "unevaluable": null,
+    "match": [
+     "DeployTarget"
+    ],
+    "basis": "msg-3951: Magickit 側の PR はループの作業 (今は始めない)"
+   }
+  ],
+  "seed_cursor_msg_id": "msg-3675",
+  "seeded_items": [
+   {
+    "origin_msg_id": "msg-3675",
+    "kind": "manual",
+    "who": "Takahito",
+    "where": "本番 host (verimend の applier)",
+    "what": "merge 済みの README の手順で applier を入れ、保守時間内に 2 面へ移し、apply init を 1 回実行して、init の JSON 出力と switch.json をスレッドに書く",
+    "ref": null
+   }
+  ],
+  "snapshot": {
+   "last_msg_id": "msg-3951",
+   "status": "active",
+   "resolved_by_msg": null
+  }
  }
 ]
