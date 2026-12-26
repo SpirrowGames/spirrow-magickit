@@ -124,3 +124,25 @@ async def test_done_at_is_evidence_time_and_stable(tmp_path):
         row2 = await (await conn.execute(
             "SELECT done_at FROM human_work_items")).fetchone()
     assert row2[0] == "2026-12-04T00:00:00Z"
+
+
+async def test_done_at_without_timestamp_is_not_rewritten(tmp_path):
+    """根拠の投稿に timestamp が無いときは判定時刻で、読み直しても変えない (Round 11 adv 1)。"""
+    store, purposes = _stores(tmp_path)
+    done = json.dumps({"items": [], "done": [{"item_id": 1, "evidence_msg_id": "msg-3"}]})
+    llm = FakeLLM([ONE_ITEM, done, EMPTY])
+    await _round([build_thread_input("p", "t", _result(3))], llm, store, purposes)
+    closed = _result(4, status="resolved", resolved_by="msg-3")
+    del closed["messages"][3]["timestamp"]
+    await _round([build_thread_input("p", "t", closed)], llm, store, purposes)
+
+    import aiosqlite
+    async with aiosqlite.connect(store.db_path) as conn:
+        first = await (await conn.execute(
+            "SELECT state, done_at FROM human_work_items")).fetchone()
+    assert first[0] == "done" and first[1]
+    closed["messages"].append(_msg(4))
+    await _round([build_thread_input("p", "t", closed)], llm, store, purposes)
+    async with aiosqlite.connect(store.db_path) as conn:
+        again = await (await conn.execute("SELECT done_at FROM human_work_items")).fetchone()
+    assert again[0] == first[1]

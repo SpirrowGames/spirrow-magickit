@@ -34,3 +34,29 @@ def test_prompt_has_no_stop_input_and_caps_bodies():
     assert "id=1" in p and "msg-1" in p and "msg-0" in p
     assert "(以下省略)" in p
     assert "next_action" not in p
+
+
+def test_by_kind_denominators():
+    cases = [
+        ThreadCase("a", [ExpectedItem("m1", kind="decision"), ExpectedItem("m2", kind="merge")],
+                   produced=["m1"]),
+        ThreadCase("b", [ExpectedItem("m3", kind="manual")], produced=[], unreadable=True),
+    ]
+    s = score(cases)
+    assert {k: (v.expected, v.missed) for k, v in s.by_kind.items()} == {
+        "decision": (1, 0), "merge": (1, 1), "manual": (1, 1)}
+
+
+def test_closed_thread_counts():
+    cases = [
+        # 正しく残した (正解でも未完了) 1 件と、済んでいたのに残した 1 件、正しく済みにした 1 件
+        ThreadCase("c", [ExpectedItem("m1"), ExpectedItem("m2", done_msg_id="m9"),
+                         ExpectedItem("m3", done_msg_id="m9")],
+                   produced=[], given_open=["m1", "m2", "m3"], marked_done=["m3"], closed=True),
+        ThreadCase("open", [ExpectedItem("m4")], produced=[], given_open=["m4"]),
+    ]
+    s = score(cases)
+    assert (s.closed_threads, s.closed_open_items, s.closed_remaining,
+            s.closed_remaining_done_in_truth) == (1, 3, 2, 1)
+    assert s.false_done == 0  # 残ったものは誤完了にも見落としにも足さない
+    assert s.missed == 0
