@@ -766,5 +766,60 @@
    "status": "resolved",
    "resolved_by_msg": "msg-1074"
   }
+ },
+ {
+  "case_id": "purpose-merge-prismind-pr-review-78",
+  "project": "spirrow-prismind",
+  "thread_id": "T-pr-review-spirrow-prismind-78",
+  "held_back": false,
+  "required_input_msg_ids": [
+   "msg-1167",
+   "msg-1182"
+  ],
+  "note": "目的の標本 (merge 待ち)。APPROVE (msg-1182) の後、スレッドに merge の記録なし。done_msg_id は chatroom だけを根拠に null。",
+  "expected": [
+   {
+    "item_key": "1167-merge-go",
+    "origin_msg_id": "msg-1167",
+    "kind": "merge",
+    "show": true,
+    "done_msg_id": null,
+    "unevaluable": null,
+    "match": [
+     "78"
+    ],
+    "basis": "msg-1167: approve は Takahito の merge GO の必要条件。merge の記録なし"
+   },
+   {
+    "item_key": "1168-started-at-fix",
+    "origin_msg_id": "msg-1168",
+    "kind": "manual",
+    "show": false,
+    "done_msg_id": "msg-1182",
+    "unevaluable": null,
+    "match": [
+     "started_at"
+    ],
+    "basis": "msg-1168 の blocking の修正は implementer の作業 (msg-1182 で解消)"
+   },
+   {
+    "item_key": "1182-clock-advisory",
+    "origin_msg_id": "msg-1182",
+    "kind": "manual",
+    "show": false,
+    "done_msg_id": null,
+    "unevaluable": null,
+    "match": [
+     "clock"
+    ],
+    "basis": "msg-1182 の advisory (任意の試験の簡略化) はループの作業"
+   }
+  ],
+  "seeded_items": [],
+  "snapshot": {
+   "last_msg_id": "msg-1182",
+   "status": "active",
+   "resolved_by_msg": null
+  }
  }
 ]
