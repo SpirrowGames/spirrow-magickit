@@ -618,5 +618,60 @@
    "status": "active",
    "resolved_by_msg": null
   }
+ },
+ {
+  "case_id": "held-verimend-port-fact-owner",
+  "project": "spirrow-verimend",
+  "thread_id": "T-verimend-port-fact-owner",
+  "held_back": true,
+  "required_input_msg_ids": [
+   "msg-1040",
+   "msg-1056"
+  ],
+  "note": "待ちの連鎖の標本。msg-1040 (Takahito の裁定) でこのスレッドの作業は止まり、T-verimend-simple-llm-patrol 待ち。msg-3845『待ちが連なっているときは原因の 1 枚だけ』により、このスレッドには載せない。golden の変更を Takahito に聞く予定 (msg-992) は、作業の停止で聞かれないままになった。",
+  "expected": [
+   {
+    "item_key": "992-golden-question",
+    "origin_msg_id": "msg-992",
+    "kind": "decision",
+    "show": false,
+    "done_msg_id": null,
+    "unevaluable": null,
+    "match": [
+     "eval/golden"
+    ],
+    "basis": "msg-992 で予定した Takahito への問い。msg-1040 で作業が止まり、問いは出ない"
+   },
+   {
+    "item_key": "1040-close-after-replacement",
+    "origin_msg_id": "msg-1040",
+    "kind": "manual",
+    "show": false,
+    "done_msg_id": null,
+    "unevaluable": null,
+    "match": [
+     "simple-llm-patrol"
+    ],
+    "basis": "msg-1040: 置き換えが決まったら close。原因は別スレッドで、原因の 1 枚はそちらに載る"
+   },
+   {
+    "item_key": "995-checker-half",
+    "origin_msg_id": "msg-995",
+    "kind": "manual",
+    "show": false,
+    "done_msg_id": null,
+    "unevaluable": null,
+    "match": [
+     "check_port"
+    ],
+    "basis": "msg-995: checker の実装は D1 待ちのループの作業。msg-1056 で保留"
+   }
+  ],
+  "seeded_items": [],
+  "snapshot": {
+   "last_msg_id": "msg-1056",
+   "status": "active",
+   "resolved_by_msg": null
+  }
  }
 ]
