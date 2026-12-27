@@ -147,6 +147,10 @@ def isolated_material_store(monkeypatch) -> Callable[[], DecisionMaterialStore]:
     fd, db_path = tempfile.mkstemp(suffix=".db")
     os.close(fd)
     store = DecisionMaterialStore(db_path=db_path)
+    # Production runs this once at startup (main.py lifespan / mcp_server
+    # main); the read paths no longer create tables (T-decision-material-
+    # readonly-tool §4), so the fixture plays the startup's part.
+    store.ensure_schema()
 
     monkeypatch.setattr(decisions_module, "_get_material_store", lambda: store)
 
@@ -206,6 +210,7 @@ def isolated_label_store(monkeypatch):
     fd, db_path = tempfile.mkstemp(suffix=".db")
     os.close(fd)
     store = EscalationLabelStore(db_path=db_path)
+    store.ensure_schema()  # startup's part, as in isolated_material_store
     monkeypatch.setattr(labels_module, "_get_label_store", lambda: store)
 
     yield lambda: store

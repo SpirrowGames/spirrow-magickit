@@ -20,6 +20,8 @@ from magickit.mcp.tools import (
     chatroom,
     chatroom_relay,
     codepyxis,
+    decision_inbox,
+    decision_material,
     deploy,
     document,
     document_maintenance,
@@ -222,6 +224,12 @@ rather than calling individual services separately.""",
         mcp, settings, allow_write=caller_authenticated, allow_search=caller_authenticated
     )
 
+    # T-duet-secretary-decision-api PR-1: the read-only decision inbox for
+    # Duet, only where the caller authenticated (ruling A msg-3047: the same
+    # condition as chatroom_get_thread; M-4 still confines the relay
+    # credential). Not on the loop instance, not in mindwire-readonly.
+    decision_inbox.register_tools(mcp, settings, allow_read=caller_authenticated)
+
     # T-knowledge-category-voxel-mesh-inspection (msg-2417): searching is on
     # both instances; adding and deleting only where the caller
     # authenticated, so the loop cannot write or delete knowledge.
@@ -253,6 +261,11 @@ rather than calling individual services separately.""",
     # Tier-C rules (T-tierc-rules-served-by-magickit rev.2): read-only git
     # plumbing on the spirrow-docs checkout. Both instances, like host.
     tierc_rules.register_tools(mcp, settings)
+
+    # T-decision-material-readonly-tool: one thread's stored decision
+    # material as five fixed fields. SELECT only, so both instances; the
+    # schema is created once in main(), not on a read.
+    decision_material.register_tools(mcp, settings)
 
     # ADR-2026-10-09-23 unit 4 (Magickit side). INV-0: registers nothing
     # unless settings.executor_pool_enabled is true.
@@ -295,6 +308,14 @@ def main() -> None:
         transport=transport_mode,
         auth_disabled=auth_disabled(),
     )
+
+    # T-decision-material-readonly-tool §4/§5: the decision-material and
+    # label read paths are SELECT only, so the schema is made here, once,
+    # before serving (the web app does the same in its lifespan).
+    from magickit.core.escalation_labels import EscalationLabelStore
+
+    decision_material.ensure_schema()
+    EscalationLabelStore(db_path=settings.db_path).ensure_schema()
 
     if transport_mode == "http":
         # stateless_http=True: each POST /mcp is an independent transport,

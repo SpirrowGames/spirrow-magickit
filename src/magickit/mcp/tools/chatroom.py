@@ -94,6 +94,7 @@ HUMAN_IDENTITY_NAMES = ("human",)
 # D-6). No other identity may newly claim it on a write (``_check_role_allowed``)
 # or be granted it (``upsert_identity`` in ``session.py``). Already-stored
 # messages that carry it stay readable: nothing on the read path checks roles.
+# Since Q-2b, ``upsert_identity`` is refused on Magickit's MCP entry points.
 HUMAN_ROLE = "human"
 
 # Roles whose holder's thread is never closed by the machine, alongside the
@@ -1417,7 +1418,8 @@ def _role_not_allowed_error(
         "error": (
             f"identity {author!r} is not allowed to act as role {role!r} "
             f"(allowed_roles={allowed_roles}). Post under one of the allowed "
-            "roles, or update the identity record with upsert_identity."
+            "roles, or ask the human to record a request to change the "
+            "identity record."
         ),
         "details": {
             "author": author,
@@ -2256,9 +2258,11 @@ async def _system_alert_self_close_admits(
     return True
 
 
-# D3 of spirrow-magickit T-reject-fermi-posts-without-role-embodiment, verbatim,
-# with the `duet_app` clause added by spirrow-magickit
-# T-magickit-embodiment-duet-app (ruling spirrow-mindwire msg-11815).
+# D3 of spirrow-magickit T-reject-fermi-posts-without-role-embodiment, verbatim.
+# A `duet_app` clause added by spirrow-magickit T-magickit-embodiment-duet-app
+# (PR #194) was withdrawn by spirrow-magickit
+# T-magickit-embodiment-duet-app-correction: under D-6 of spirrow-mindwire
+# T-noether-duet-background-identity (msg-12638) Fermi does not post from Duet.
 # The one copy: the MCP tools and the browser write routes both return it
 # through ``_check_role_embodiment_declared``.
 _ROLE_EMBODIMENT_REQUIRED_MESSAGE = (
@@ -2267,7 +2271,7 @@ _ROLE_EMBODIMENT_REQUIRED_MESSAGE = (
     "`role` は投稿の内容で選びます。照合・計測・報告は `reviewer`、"
     "起票・提案・依頼は `proposer` です。`human` は使いません。"
     "`embodiment` は Claude Code なら `terminal_coding_agent`、"
-    "claude.ai なら `web_ai_chat`、Claude Duet なら `duet_app` です。"
+    "claude.ai なら `web_ai_chat` です。"
     "規則の全文は、Claude Code では `~/.claude/CLAUDE.md` の"
     "「Fermi: the `role` on chatroom posts」、"
     "claude.ai ではユーザー設定の同じ節にあります。"
@@ -2433,9 +2437,11 @@ def _next_participant_unknown_error(*, name: str) -> dict[str, Any]:
     """A supplied handoff target does not resolve to a registered identity.
 
     Fail-fast rejection per msg-072 §3. The remedy is either to name a
-    registered identity or to register the intended actor first with
-    ``upsert_identity`` -- the latter is what closes the "``claude-code`` has
-    no record" gap msg-072 §3 called out as a precondition of this policy.
+    registered identity or to ask the human to record a request to register
+    the intended actor (``upsert_identity`` is refused on Magickit's MCP entry
+    points since Q-2b). Registering the actor is what closes the
+    "``claude-code`` has no record" gap msg-072 §3 called out as a
+    precondition of this policy.
 
     Distinct ``error_type`` from every other envelope in this module so a
     caller can branch on it without parsing the human message. Includes an
@@ -2447,8 +2453,9 @@ def _next_participant_unknown_error(*, name: str) -> dict[str, Any]:
         "error_type": "NextParticipantUnknownError",
         "error": (
             f"next_participant {name!r} is not a registered identity. "
-            "Name a registered actor, or register the intended one with "
-            "upsert_identity before handing off. Omit the field to fall "
+            "Name a registered actor, or ask the human to record a request "
+            "to register the intended identity before handing off. Omit the "
+            "field to fall "
             "back on the consumer's body-line handoff parser."
         ),
         "details": {"next_participant": name},
@@ -2533,7 +2540,8 @@ def _owner_unknown_error(*, owner: str) -> dict[str, Any]:
         "error": (
             f"owner {owner!r} is not a registered identity (checked as given "
             "and by its ADR-11 key). Name a registered identity as owner, or "
-            "register the intended one with upsert_identity first."
+            "ask the human to record a request to register the intended "
+            "identity."
         ),
         "details": {"owner": owner},
     }

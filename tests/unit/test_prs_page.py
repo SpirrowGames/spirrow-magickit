@@ -421,7 +421,8 @@ async def test_approved_into_develop_is_the_loops_merge_not_a_human_click(
                    head_ref="feature/x", base_ref="develop", head_in_base_repo=True)],
         [_item("Spirrow-VoxelWorld", 359, updated=NOW - timedelta(hours=1))],
         develop_reads=_develop_reads(
-            develop_prs.DevelopRead(key, "develop", dpc.Classification(dpc.KIND_MERGE))
+            develop_prs.DevelopRead(key, "develop", dpc.Classification(dpc.KIND_MERGE),
+                                 develop_prs.OWNERSHIP_OK)
         ),
     )
     assert overview.approved == set()
@@ -457,7 +458,8 @@ async def test_anyones_approve_into_develop_is_no_longer_the_loops_merge():
 async def test_loop_merge_is_merge_kind_only_and_base_unread_is_a_notice():
     kinds = [dpc.KIND_MERGE, dpc.KIND_HOLD, dpc.KIND_CHANGES, dpc.KIND_CONFLICT,
              dpc.KIND_HANDED, dpc.KIND_OWNED]
-    reads = [develop_prs.DevelopRead(_key("r", i), "develop", dpc.Classification(k))
+    reads = [develop_prs.DevelopRead(_key("r", i), "develop", dpc.Classification(k),
+                                     develop_prs.OWNERSHIP_OK)
              for i, k in enumerate(kinds, 1)]
     overview = await _overview_from_snapshots(
         [], [_item("r", i) for i in range(1, 7)],
@@ -475,7 +477,8 @@ def test_develop_list_shows_every_kind_but_owned(client, monkeypatch):
     overview.develop = {
         _key("r", i): develop_prs.DevelopRead(
             _key("r", i), "release",
-            dpc.Classification(k, ("理由",), (("gate のレビュー", "https://gh/x"),)))
+            dpc.Classification(k, ("理由",), (("gate のレビュー", "https://gh/x"),)),
+            develop_prs.OWNERSHIP_OK)
         for i, k in enumerate(kinds, 1)
     }
     ctx = prs.build_context(overview, [], _settings(), now=NOW)
@@ -662,7 +665,8 @@ async def test_loop_merge_heading_names_the_configured_protected_set(client, mon
         [_item("r", 9, updated=now - timedelta(hours=1)),
          _item("r", 10, updated=now - timedelta(hours=1))],
         develop_reads=_develop_reads(
-            develop_prs.DevelopRead(_key("r", 9), "develop", dpc.Classification(dpc.KIND_MERGE))
+            develop_prs.DevelopRead(_key("r", 9), "develop", dpc.Classification(dpc.KIND_MERGE),
+                                 develop_prs.OWNERSHIP_OK)
         ),
     )
     assert overview.loop_merge == {_key("r", 9)}
@@ -701,7 +705,8 @@ def _overview(
         notices=[],
         mergeable=set(mergeable) | set(approved) | set(loop_merge),
         release=dict(release or {}),
-        develop={k: develop_prs.DevelopRead(k, "develop", dpc.Classification(dpc.KIND_MERGE))
+        develop={k: develop_prs.DevelopRead(k, "develop", dpc.Classification(dpc.KIND_MERGE),
+                                 develop_prs.OWNERSHIP_OK)
                  for k in loop_merge},
     )
 
@@ -966,3 +971,60 @@ def test_scope_line_stays_at_the_bottom(client, monkeypatch):
 
     assert html.rstrip().endswith("</p>")
     assert html.rindex("対象: <code>SpirrowGames</code>") > html.index("止まっている")
+
+
+# --- ownership notices (T-pr-page-ownership-command-not-wired, stage A) ------
+
+
+def _dr(n: int, ownership: develop_prs.OwnershipState) -> develop_prs.DevelopRead:
+    return develop_prs.DevelopRead(
+        _key("r", n), "develop",
+        dpc.Classification(dpc.KIND_HOLD, (dpc.R_READ_FAILED,)), ownership,
+    )
+
+
+async def test_ownership_notice_unconfigured_is_one_line_with_count():
+    overview = await _overview_from_snapshots(
+        [], [_item("r", i) for i in (1, 2, 3)],
+        develop_reads=_develop_reads(*(_dr(i, develop_prs.OWNERSHIP_UNCONFIGURED)
+                                       for i in (1, 2, 3))),
+    )
+    lines = [n for n in overview.notices if "ownership" in n]
+    assert lines == [
+        "ownership の読み取り経路が未設定です（prs.ownership_command / "
+        "prs.ownership_projects）。3 件は hold（読み取り失敗）です"
+    ]
+
+
+async def test_ownership_notice_failed_is_told_apart_from_unconfigured():
+    overview = await _overview_from_snapshots(
+        [], [_item("r", i) for i in (1, 2)],
+        develop_reads=_develop_reads(_dr(1, develop_prs.OWNERSHIP_FAILED),
+                                     _dr(2, develop_prs.OWNERSHIP_OK)),
+    )
+    lines = [n for n in overview.notices if "ownership" in n]
+    assert lines == [
+        "ownership の読み取りに失敗しました（設定済みの pr-ownership コマンド）。"
+        "1 件は hold（読み取り失敗）です"
+    ]
+
+
+async def test_ownership_notice_absent_when_every_read_is_ok():
+    overview = await _overview_from_snapshots(
+        [], [_item("r", 1)],
+        develop_reads=_develop_reads(_dr(1, develop_prs.OWNERSHIP_OK)),
+    )
+    assert not [n for n in overview.notices if "ownership" in n]
+
+
+def test_ownership_notice_is_rendered_on_the_page(client, monkeypatch):
+    overview = _overview([_item("r", 1, updated=NOW)])
+    overview.notices = prs.ownership_notices([_dr(1, develop_prs.OWNERSHIP_UNCONFIGURED)])
+    overview.develop = {_key("r", 1): _dr(1, develop_prs.OWNERSHIP_UNCONFIGURED)}
+
+    async def fake_get(settings):
+        return overview, []
+
+    monkeypatch.setattr(prs, "get_overview", fake_get)
+    html = client.get("/dashboard/prs/_tables").text
+    assert "ownership の読み取り経路が未設定です" in html

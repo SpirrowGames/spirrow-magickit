@@ -121,10 +121,19 @@ class Settings(BaseSettings):
     oauth_principals_file: str = Field(default="")
 
     # T-chatroom-ops-pass-identity PR-A1: the registry sender
-    # (core/identity_registry_sender.py). Off by default. Turning it on is a
-    # production config change made on ONE instance only, after Conclair's
-    # requests 1/2 and Magickit's PR-A3 are live, on Takahito's instruction
-    # (design v0.6 Obj-5-1, v0.7 Obj-6-6 / ADR-24).
+    # (core/identity_registry_sender.py). Off by default. This comment is the
+    # one place the enable conditions are written (design v2.1 msg-3927;
+    # Takahito's ruling msg-3875 withdrew D-3 / PR-A3, so Conclair's requests
+    # 1/2 and PR-A3 are no longer prerequisites). Turning it on is a
+    # production config change made on ONE instance only, once all four hold:
+    #   (1) b0ae02e (``list_identities``, prismind#73) is an ancestor of, or
+    #       equal to, production Prismind's deployed_sha
+    #       (``git merge-base --is-ancestor b0ae02e <deployed_sha>``);
+    #   (2) production Magickit contains this sender (PR-A1);
+    #   (3) Conclair's ``PUT /v1/identities`` (conclair#44) is in production;
+    #   (4) Takahito's instruction for the production enable -- and for any
+    #       extra deploy it needs -- has been confirmed (ADR-24); msg-3875
+    #       sets the work scope and is not that instruction.
     conclair_identity_sync_enabled: bool = Field(default=False)
     # Persisted ``{generation, sha256}``; the OS lock file is ``<path>.lock``.
     conclair_identity_sync_state_path: str = Field(

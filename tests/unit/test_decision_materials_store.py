@@ -29,7 +29,9 @@ from magickit.core.decision_materials import DecisionMaterialStore
 def store():
     fd, db_path = tempfile.mkstemp(suffix=".db")
     os.close(fd)
-    yield DecisionMaterialStore(db_path=db_path)
+    store = DecisionMaterialStore(db_path=db_path)
+    store.ensure_schema()  # startup's part; read paths run no DDL
+    yield store
     if os.path.exists(db_path):
         try:
             os.unlink(db_path)
@@ -193,6 +195,7 @@ async def test_stop_reason_column_is_added_to_a_pre_existing_table(tmp_path):
         await conn.commit()
 
     store = DecisionMaterialStore(db_path=db)
+    store.ensure_schema()  # startup upgrades the old schema; reads run no DDL
 
     old = await store.get_material(project="p", thread_id="T-old")
     assert old is not None
@@ -236,6 +239,7 @@ async def test_parked_lane_columns_are_added_to_a_pre_existing_table(tmp_path):
         await conn.commit()
 
     store = DecisionMaterialStore(db_path=db)
+    store.ensure_schema()  # startup upgrades the old schema; reads run no DDL
 
     old = await store.get_material(project="p", thread_id="T-old")
     assert old is not None

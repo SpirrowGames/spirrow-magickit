@@ -139,7 +139,9 @@ def test_principal_check_fail_closed() -> None:
 # --- M-4 scope ---------------------------------------------------------------
 
 @pytest.mark.parametrize(
-    "name", ["chatroom_post_message", "chatroom_get_thread", "github", "deploy_approve"]
+    "name",
+    ["chatroom_post_message", "chatroom_get_thread", "github", "deploy_approve",
+     "identity_claim_list"],
 )
 def test_scope_relay_principal_confined(name: str) -> None:
     assert tool.relay_scope_refusal(tool_name=name, principal=RELAY, relay_principal=RELAY)
@@ -149,6 +151,21 @@ def test_scope_relay_principal_confined(name: str) -> None:
         )
         is None
     )
+
+
+@pytest.mark.parametrize(
+    "name", ["identity_claim", "identity_claim_lookup", "identity_heartbeat",
+             "identity_release"]
+)
+def test_scope_relay_principal_may_call_claim_tools(name: str) -> None:
+    from magickit.identity_claim.tools import RELAY_CLAIM_TOOLS
+
+    assert name in RELAY_CLAIM_TOOLS and len(RELAY_CLAIM_TOOLS) == 4
+    assert tool.relay_scope_refusal(tool_name=name, principal=RELAY, relay_principal=RELAY) is None
+    # Other callers keep every claim tool, as before.
+    for other in (None, "google:someone@example.com"):
+        assert tool.relay_scope_refusal(
+            tool_name=name, principal=other, relay_principal=RELAY) is None
 
 
 @pytest.mark.parametrize("principal", [None, "google:someone@example.com"])

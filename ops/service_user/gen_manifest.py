@@ -13,9 +13,13 @@ that ranks best for the target. A package with no compatible wheel, or with
 two wheels tied for best, fails the run. So does any marker or lockfile shape
 this file does not define (r9 §E7 3).
 
-The installer (``install_slot.py``, added in a follow-up PR) re-derives the same package set with its
-own, separately written code; the two share only test data
-(``tests/data/service_user/``), never code (r9 §E7 3).
+The installer (``install_slot.py``) applies these same rules by loading
+this file from beside itself (msg-3414, msg-3415): it regenerates the manifest
+from the slot's lockfile and target and requires the committed manifest to be
+byte-identical. The shared cases in ``tests/data/service_user/`` are run
+through both. Keep this file standard-library only: the installer runs it as
+root under ``python -I -S`` (pinned by
+``tests/unit/test_service_user_installer.py::test_installer_and_generator_import_only_the_standard_library``).
 
 Usage::
 
@@ -53,8 +57,8 @@ _VERSION_VARS = {"python_full_version"}
 
 
 def _ver(text: str) -> tuple[int, ...]:
-    # One to three numeric components only; the installer defines the same
-    # set (PR #207 gate finding 13).
+    # One to three numeric components only (PR #207 gate finding 13); the
+    # installer uses this same function.
     if not re.fullmatch(r"\d+(\.\d+){0,2}", text):
         raise ManifestError(f"unsupported version literal in marker: {text!r}")
     parts = tuple(int(p) for p in text.split("."))

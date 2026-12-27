@@ -51,6 +51,10 @@
                 {{ icon("pause") }}<span>停止</span>
                 <span class="sidebar-badge sidebar-badge-warn" id="nav-count-stops" aria-label="止まっているものと動きのないループの件数"></span>
             </a>
+            <a href="/dashboard/precedents" class="sidebar-link{% if active_page == 'precedents' %} is-active{% endif %}"{% if active_page == 'precedents' %} aria-current="page"{% endif %}>
+                {{ icon("scale") }}<span>判例</span>
+                <span class="sidebar-badge" id="nav-count-precedents" aria-label="承認待ちの判例の候補の件数"></span>
+            </a>
 
             <hr class="sidebar-rule">
             <p class="sidebar-group">開発の流れ</p>

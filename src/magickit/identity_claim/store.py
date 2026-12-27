@@ -7,8 +7,8 @@ Two tables:
   tombstone that fixes the answer a ``request_id`` first got. Four states:
 
   - ``active``            -- the request holds the claim. ``claim_id`` set.
-  - ``released``          -- reserved for stage 2 (MCP release by the
-    holder's principal). Nothing in stage 1 writes it.
+  - ``released``          -- released over MCP by the holder's own
+    principal (stage 2, :meth:`IdentityClaimStore.release_by_owner`).
   - ``released_by_human`` -- released through the host CLI (:mod:`.recover`).
   - ``refused``           -- another request held the claim when this one was
     judged. No ``claim_id``. Kept so that a late resend of a refused request
@@ -56,12 +56,30 @@ from magickit.executor_pool.store import (
 
 STATES = ("active", "released", "released_by_human", "refused")
 
-#: Which door a release came through. Stage 1 has only the host CLI.
+#: Which door a release came through.
 VIA_HOST = "host-cli"
+VIA_MCP = "mcp"
 
 #: The arguments a ``request_id`` is bound to. A resend that differs in any
-#: of them is ``request_id_mismatch`` (design v2 §2 step 2).
-BOUND_FIELDS = ("project", "identity_key", "thread_id", "executor")
+#: of them is ``request_id_mismatch`` (design v2 §2 step 2). Stage 2 adds
+#: ``principal``, which the server sets from the verified token: a resend
+#: under another principal is a mismatch, so a ``request_id`` alone does not
+#: hand one principal's ``claim_id`` to another. Pin:
+#: tests/unit/test_identity_claim.py::test_17_other_principal_resend_is_mismatch
+BOUND_FIELDS = ("project", "identity_key", "thread_id", "executor", "principal")
+
+
+def owner_refusal(row: dict[str, Any], principal: str | None) -> str | None:
+    """The owner rule (stage 2 v2 §2): ``row.principal IS principal``.
+
+    NULL matches only NULL. Returns ``owner_unknown`` (the row has no
+    principal) or ``not_owner`` when they differ, else None. Used by
+    heartbeat and resend; lookup and release refuse a NULL row first.
+    Pin: tests/unit/test_identity_claim.py::test_18_heartbeat_owner_checks
+    """
+    if row.get("principal") == principal:
+        return None
+    return "owner_unknown" if row.get("principal") is None else "not_owner"
 
 DEFAULT_LIST_LIMIT = 200
 MAX_LIST_LIMIT = 1000
@@ -305,6 +323,7 @@ class IdentityClaimStore:
         thread_id: str,
         executor: str,
         instance_id: str | None = None,
+        principal: str | None = None,
     ) -> dict[str, Any]:
         """Decide one claim inside ``BEGIN IMMEDIATE`` (v2 §2 step 4).
 
@@ -318,6 +337,7 @@ class IdentityClaimStore:
             "identity_key": identity_key,
             "thread_id": thread_id,
             "executor": executor,
+            "principal": principal,
         }
         async with self._tx() as (conn, now):
             # Two passes at most. The second runs only if an INSERT hit a
@@ -362,29 +382,34 @@ class IdentityClaimStore:
         await conn.execute(
             "INSERT INTO identity_claims (request_id, claim_id, project,"
             " identity_key, identity_raw, thread_id, executor, state,"
-            " instance_id, claimed_at, blocked_by) VALUES"
+            " principal, instance_id, claimed_at, blocked_by) VALUES"
             " (:request_id, :claim_id, :project, :identity_key, :identity_raw,"
-            " :thread_id, :executor, :state, :instance_id, :claimed_at,"
-            " :blocked_by)",
+            " :thread_id, :executor, :state, :principal, :instance_id,"
+            " :claimed_at, :blocked_by)",
             row,
         )
 
     # --- heartbeat --------------------------------------------------------
 
     async def heartbeat(
-        self, claim_id: str, cc_session_uuid: str | None = None
+        self, claim_id: str, cc_session_uuid: str | None = None,
+        *, principal: str | None = None,
     ) -> dict[str, Any]:
-        """``{"result": "ok"|"stale"|"not_found", "row": ...}``.
+        """``{"result": "ok"|"stale"|"not_found"|"owner_unknown"|"not_owner", "row"}``.
 
-        Only an ``active`` row is touched; any other state is ``stale``.
-        Pin: tests/unit/test_identity_claim.py::test_heartbeat_on_released_claim_is_stale
+        Only an ``active`` row whose principal ``IS`` the caller's is
+        touched (:func:`owner_refusal`; NULL matches only NULL). Pins:
+        tests/unit/test_identity_claim.py::test_heartbeat_on_released_claim_is_stale
+        and ::test_18_heartbeat_owner_checks
         """
         async with self._tx() as (conn, now):
             cur = await conn.execute(
                 "UPDATE identity_claims SET last_heartbeat_at = :now,"
                 " cc_session_uuid = COALESCE(:uuid, cc_session_uuid)"
-                " WHERE claim_id = :claim_id AND state = 'active' RETURNING *",
-                {"now": now, "uuid": cc_session_uuid or None, "claim_id": claim_id},
+                " WHERE claim_id = :claim_id AND state = 'active'"
+                " AND principal IS :principal RETURNING *",
+                {"now": now, "uuid": cc_session_uuid or None, "claim_id": claim_id,
+                 "principal": principal},
             )
             updated = await cur.fetchone()
             await cur.close()
@@ -393,9 +418,80 @@ class IdentityClaimStore:
             row = await self._row(conn, "claim_id", claim_id)
             if row is None:
                 return {"result": "not_found", "row": None}
+            refusal = owner_refusal(row, principal)
+            if refusal is not None:
+                return {"result": refusal, "row": row}
             return {"result": "stale", "row": row}
 
-    # --- release (host CLI only in stage 1) -------------------------------
+    # --- release by the owner over MCP (stage 2) --------------------------
+
+    async def release_by_owner(
+        self, claim_id: str, *, principal: str, reason: str
+    ) -> dict[str, Any]:
+        """Move an ``active`` claim held by ``principal`` to ``released``.
+
+        ``{"result": "released"|"not_found"|"owner_unknown"|"not_owner"|"stale", "row"}``,
+        judged in that order (stage 2 v1 §3). The release is one conditional
+        UPDATE inside ``BEGIN IMMEDIATE``; when it matches nothing the row is
+        read again and judged, so of a concurrent MCP and CLI release only
+        one wins. The audit row is written in the same transaction. Pins:
+        tests/unit/test_identity_claim.py::test_12_mcp_release_refusals and
+        ::test_16_concurrent_mcp_and_cli_release_one_wins
+        """
+        if not principal:
+            raise ClaimStoreError("unauthenticated", "no verified principal")
+        if not reason.strip():
+            raise ClaimStoreError("reason_required", "say why it is released")
+        async with self._tx() as (conn, now):
+            cur = await conn.execute(
+                "UPDATE identity_claims SET state = 'released',"
+                " released_at = :now, released_by = :by, release_via = :via,"
+                " release_reason = :reason"
+                " WHERE claim_id = :claim_id AND state = 'active'"
+                " AND principal = :by RETURNING *",
+                {"now": now, "by": principal, "via": VIA_MCP, "reason": reason,
+                 "claim_id": claim_id},
+            )
+            updated = await cur.fetchone()
+            await cur.close()
+            if updated is None:
+                row = await self._row(conn, "claim_id", claim_id)
+                if row is None:
+                    return {"result": "not_found", "row": None}
+                if row["principal"] is None:
+                    return {"result": "owner_unknown", "row": row}
+                if row["principal"] != principal:
+                    return {"result": "not_owner", "row": row}
+                return {"result": "stale", "row": row}
+            row = dict(updated)
+            await self._audit(conn, now, "released", row, principal, VIA_MCP, reason)
+            return {"result": "released", "row": row}
+
+    @staticmethod
+    async def _audit(
+        conn: aiosqlite.Connection, now: str, event: str, row: dict[str, Any],
+        actor: str, via: str, reason: str,
+    ) -> None:
+        await conn.execute(
+            "INSERT INTO identity_claim_audit (at, event, request_id,"
+            " claim_id, fields) VALUES (?, ?, ?, ?, ?)",
+            (
+                now,
+                event,
+                row["request_id"],
+                row["claim_id"],
+                json.dumps(
+                    {"actor": actor, "via": via, "reason": reason,
+                     "project": row["project"],
+                     "identity_key": row["identity_key"],
+                     "thread_id": row["thread_id"],
+                     "executor": row["executor"]},
+                    ensure_ascii=False,
+                ),
+            ),
+        )
+
+    # --- release by a human on the host ----------------------------------
 
     async def release_by_human(
         self, claim_id: str, *, released_by: str, reason: str, via: str = VIA_HOST
@@ -403,9 +499,9 @@ class IdentityClaimStore:
         """Move an ``active`` claim to ``released_by_human`` and audit it.
 
         ``{"result": "released"|"stale"|"not_found", "row": ...}``. Not
-        reachable from MCP: the MCP ``identity_release`` returns
-        ``release_disabled`` before touching the store. Pin:
-        tests/unit/test_identity_claim.py::test_mcp_release_is_disabled_and_cli_releases
+        reachable from MCP: the MCP ``identity_release`` goes through
+        :meth:`release_by_owner` only. Pin:
+        tests/unit/test_identity_claim.py::test_11_owner_release_and_cli_release
         """
         if not released_by.strip():
             raise ClaimStoreError("released_by_required", "say who is releasing")
@@ -428,23 +524,8 @@ class IdentityClaimStore:
                     return {"result": "not_found", "row": None}
                 return {"result": "stale", "row": row}
             row = dict(updated)
-            await conn.execute(
-                "INSERT INTO identity_claim_audit (at, event, request_id,"
-                " claim_id, fields) VALUES (?, 'released_by_human', ?, ?, ?)",
-                (
-                    now,
-                    row["request_id"],
-                    claim_id,
-                    json.dumps(
-                        {"actor": released_by, "via": via, "reason": reason,
-                         "project": row["project"],
-                         "identity_key": row["identity_key"],
-                         "thread_id": row["thread_id"],
-                         "executor": row["executor"]},
-                        ensure_ascii=False,
-                    ),
-                ),
-            )
+            await self._audit(conn, now, "released_by_human", row, released_by,
+                              via, reason)
             return {"result": "released", "row": row}
 
     async def read_audit(self) -> list[dict[str, Any]]:
@@ -464,7 +545,9 @@ __all__ = [
     "REQUEST_ID_PATTERN",
     "STATES",
     "VIA_HOST",
+    "VIA_MCP",
     "ClaimStoreError",
     "IdentityClaimStore",
     "bound_mismatch",
+    "owner_refusal",
 ]

@@ -502,6 +502,7 @@ async def read_overview(
             notices.append(f"保護されていない base 宛ての PR を読めません ({exc})")
         else:
             develop = {i.key: i for i in items}
+            notices.extend(ownership_notices(items))
         if base_unread:
             notices.append(
                 f"{base_unread} 件は PR を読めず、保護されていない base 宛てかどうか判定できません"
@@ -516,6 +517,31 @@ async def read_overview(
         develop=develop,
         develop_base_unread=base_unread,
     )
+
+
+def ownership_notices(items: list[develop_prs.DevelopRead]) -> list[str]:
+    """One page-top line per ownership state that holds rows, else none.
+
+    T-pr-page-ownership-command-not-wired stage A (Bohr msg-3443): "未設定"
+    and "読み取りに失敗" are told apart, so sixteen rows all reading
+    読み取り失敗 for one shared cause show that cause once. The rows' own
+    reasons are unchanged (fail-closed). Pinned by
+    ``tests/unit/test_prs_page.py::test_ownership_notice_*``.
+    """
+    unconfigured = sum(1 for i in items if i.ownership == develop_prs.OWNERSHIP_UNCONFIGURED)
+    failed = sum(1 for i in items if i.ownership == develop_prs.OWNERSHIP_FAILED)
+    out: list[str] = []
+    if unconfigured:
+        out.append(
+            "ownership の読み取り経路が未設定です（prs.ownership_command / "
+            f"prs.ownership_projects）。{unconfigured} 件は hold（読み取り失敗）です"
+        )
+    if failed:
+        out.append(
+            f"ownership の読み取りに失敗しました（設定済みの pr-ownership コマンド）。"
+            f"{failed} 件は hold（読み取り失敗）です"
+        )
+    return out
 
 
 async def _default_develop_reads(

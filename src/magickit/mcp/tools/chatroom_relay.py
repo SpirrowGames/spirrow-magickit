@@ -31,6 +31,7 @@ from magickit.core.chatroom_relay import (
     principal_from_access_token,
     relay_error,
 )
+from magickit.identity_claim.tools import RELAY_CLAIM_TOOLS
 from magickit.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -53,17 +54,22 @@ def relay_scope_refusal(
 ) -> str | None:
     """M-4: why this call is refused, or None to let it through.
 
-    - The relay principal may call ``chatroom_relay_post`` and nothing else
-      (github dispatch included: every tool goes through here).
+    - The relay principal may call ``chatroom_relay_post`` and the claim
+      tools in :data:`magickit.identity_claim.tools.RELAY_CLAIM_TOOLS`
+      (T48 stage 2; ruling A msg-3744), and nothing else -- not
+      ``identity_claim_list`` (github dispatch included: every tool goes
+      through here).
     - Any other caller (including no principal) may not call
       ``chatroom_relay_post``.
 
     Pinned by tests/unit/test_chatroom_relay.py::test_scope_relay_principal_confined
-    and ::test_scope_relay_tool_refused_to_others.
+    and ::test_scope_relay_tool_refused_to_others, and for the claim tools by
+    ::test_scope_relay_principal_may_call_claim_tools.
     """
     is_relay = bool(relay_principal) and principal == relay_principal
-    if is_relay and tool_name != RELAY_TOOL_NAME:
-        return f"the relay credential may only call {RELAY_TOOL_NAME}"
+    if is_relay and tool_name != RELAY_TOOL_NAME and tool_name not in RELAY_CLAIM_TOOLS:
+        return (f"the relay credential may only call {RELAY_TOOL_NAME} and "
+                + ", ".join(sorted(RELAY_CLAIM_TOOLS)))
     if not is_relay and tool_name == RELAY_TOOL_NAME:
         return f"{RELAY_TOOL_NAME} requires the relay credential"
     return None

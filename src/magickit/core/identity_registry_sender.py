@@ -9,10 +9,10 @@ the same list, resend at start / after a change / every 10 minutes.
 How this module meets it:
 
 * **Off by default.** ``conclair_identity_sync_enabled`` is ``False``; the
-  task is started from ``main.py``'s lifespan only when it is ``True``. Turning
-  it on in production is gated on Conclair's requests 1/2 and Magickit's PR-A3
-  being live (v0.6 Obj-5-1/5-2) and on Takahito's instruction (v0.7, ADR-24);
-  none of that is decided here.
+  task is started from ``main.py``'s lifespan only when it is ``True``. The
+  conditions for turning it on in production are written only in the comment
+  on ``conclair_identity_sync_enabled`` in ``config.py`` (msg-3875, design
+  v2.1 msg-3927); none of that is decided here.
 * **One sender.** The flag is set on one instance only, and inside a host an
   OS-level non-blocking exclusive lock on ``<state_path>.lock`` decides which
   process sends; a process without the lock sends nothing and retries the lock

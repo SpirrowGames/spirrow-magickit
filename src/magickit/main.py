@@ -59,6 +59,7 @@ from magickit.web import (
 from magickit.web import router as chatroom_ui_router
 from magickit.web.decision_bulk import router as decision_bulk_router
 from magickit.web.label_stats import router as label_stats_router
+from magickit.web.ownership_records import router as ownership_records_router
 from magickit.web.tierc_rules import router as tierc_rules_router
 from magickit.web.precedents_view import router as precedents_view_router
 from magickit.web.precedent_usages import router as precedent_usages_router
@@ -114,6 +115,16 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         logger.info("Migrations applied", migrations=applied)
     else:
         logger.info("No new migrations to apply")
+
+    # T-decision-material-readonly-tool §4/§5 (msg-11697 point 3): the
+    # decision-material and label read paths are SELECT only, so the schema
+    # (and the data directory) is created here, once, on the process-wide
+    # stores the routes use.
+    from magickit.web import decisions as decisions_web
+    from magickit.web import escalation_labels as escalation_labels_web
+
+    decisions_web._get_material_store().ensure_schema()
+    escalation_labels_web._get_label_store().ensure_schema()
 
     # Initialize task queue
     task_queue = TaskQueue(
@@ -412,6 +423,9 @@ def create_app() -> FastAPI:
     # not fold this into ops" a structural fact instead of a comment
     # somebody has to remember.
     app.include_router(decisions_router)
+    # PR ownership の判定記録の受け取り (T-pr-page-ownership-command-not-
+    # wired 段階 C1)。`/v1/ownership/...` は他の route と重ならない。
+    app.include_router(ownership_records_router)
     # 3 セグメント ∴ 判断ページ本体 (2) とも板 (1) とも衝突しない。
     app.include_router(decision_summary_router)
     # 「聞くべきだったか」ラベル: ラベル画面 (`/{project}/{thread_id}/label`、
