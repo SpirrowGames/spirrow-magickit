@@ -207,3 +207,135 @@ async def test_build_report_carries_targets_and_cases():
     assert rep["held"]["targets"]["missed_rate"]["den"] == 1
     assert rep["tuning"]["targets"]["missed_rate"]["verdict"] == "評価不能"
     assert [c["case_id"] for c in rep["cases"]] == ["h"]
+
+
+# --- Round 22/23: MCP からの読み取りと事前確認 (合成した応答だけ。実際の投稿本文は入れない) ---
+
+class _Text:
+    def __init__(self, text):
+        self.text = text
+
+
+class _Res:
+    def __init__(self, *, structured=None, content=(), is_error=False):
+        self.structured_content = structured
+        self.content = list(content)
+        self.is_error = is_error
+
+
+def test_unwrap_structured_and_text():
+    import pytest
+
+    from magickit.core.human_work_measure import ContractError
+    from magickit.core.human_work_measure_run import unwrap_tool_result
+
+    body = _thread(2)
+    assert unwrap_tool_result(_Res(structured=body)) == body
+    assert unwrap_tool_result(_Res(structured={"result": body})) == body
+    assert unwrap_tool_result(_Res(content=[_Text(json.dumps(body))])) == body
+    for bad in (_Res(is_error=True, content=[_Text("boom")]), _Res(content=[_Text("not json")]),
+                _Res(content=[_Text("[1]")]), _Res()):
+        with pytest.raises(ContractError):
+            unwrap_tool_result(bad)
+
+
+async def test_unwrap_real_fastmcp_dict_tool():
+    """FastMCP 自身が dict を返すツールをどう包むか (in-memory。ネットワークにつながない)。"""
+    from fastmcp import Client, FastMCP
+
+    from magickit.core.human_work_measure_run import unwrap_tool_result
+
+    srv = FastMCP("t")
+    body = _thread(2)
+
+    @srv.tool()
+    def chatroom_get_thread(project: str, thread_id: str, mode: str = "full",
+                            digest: str = "off", identity_name: str = "") -> dict:
+        return body
+
+    async with Client(srv) as client:
+        res = await client.call_tool("chatroom_get_thread", {"project": "p", "thread_id": "t"},
+                                     raise_on_error=False)
+    assert unwrap_tool_result(res) == body
+
+
+async def test_contract_error_on_last_case_calls_no_llm():
+    from magickit.core.human_work_measure import ContractError
+
+    calls = []
+
+    async def fetch(project, tid):
+        if tid == "c":
+            raise ContractError("no structured or text content")
+        return _thread(3)
+
+    async def call(tier, prompt):
+        calls.append(prompt)
+        return LLMReply(EMPTY, "Qwen3.8-27B")
+
+    cases = [{"case_id": x, "project": "p", "thread_id": x,
+              "expected": [{"origin_msg_id": "msg-1", "kind": "manual", "match": ["本文"]}]}
+             for x in ("a", "b", "c")]
+    r = await measure(cases, fetch=fetch, call=call, tier="light", local_models=["Qwen3.8-27B"])
+    assert calls == []
+    assert r.precheck_failed["case_id"] == "c"
+    assert all(rep.excluded.startswith("not run: precheck failed") for rep in r.reports)
+
+
+async def test_error_type_and_missing_messages_stop_before_llm():
+    calls = []
+
+    async def call(tier, prompt):
+        calls.append(prompt)
+        return LLMReply(EMPTY, "Qwen3.8-27B")
+
+    for bad, word in (({"error_type": "not_found", "message": "x"}, "error_type"),
+                      ({"thread": {"status": "active"}}, "messages")):
+        cases = [{"case_id": "a", "project": "p", "thread_id": "a", "expected": []},
+                 {"case_id": "b", "project": "p", "thread_id": "b", "expected": []}]
+        r = await measure(cases, fetch=_fetcher({"a": _thread(2), "b": bad}), call=call,
+                          tier="light", local_models=["Qwen3.8-27B"])
+        assert word in r.precheck_failed["check"]
+    assert calls == []
+
+
+async def test_snapshot_mismatch_is_excluded_after_contract_check():
+    t = _thread(3)
+    cases = [{"case_id": "a", "project": "p", "thread_id": "a",
+              "snapshot": {"last_msg_id": "msg-9"},
+              "expected": [{"origin_msg_id": "msg-1", "kind": "manual", "match": ["本文"]}]}]
+    call, calls = _caller([])
+    r = await measure(cases, fetch=_fetcher({"a": t}), call=call, tier="light",
+                      local_models=["Qwen3.8-27B"])
+    assert r.precheck_failed is None
+    assert r.reports[0].excluded.startswith("snapshot mismatch")
+    assert calls == []
+
+
+async def test_missing_required_gaps_and_match_not_in_input_are_recorded():
+    t = _thread(3)
+    t["thread"]["msg_count"] = 5  # 検出できる切り詰め
+    t["messages"][2]["content"] = "<HOST_1> を変える"
+    cases = [{"case_id": "a", "project": "p", "thread_id": "a",
+              "required_input_msg_ids": ["msg-1", "msg-7"],
+              "expected": [{"origin_msg_id": "msg-1", "kind": "manual", "item_key": "k1",
+                            "match": ["memory_server_type"]},
+                           {"origin_msg_id": "msg-1", "kind": "manual", "item_key": "k2",
+                            "match": ["本文"]}]}]
+    call, _ = _caller([(EMPTY, "Qwen3.8-27B")])
+    r = await measure(cases, fetch=_fetcher({"a": t}), call=call, tier="light",
+                      local_models=["Qwen3.8-27B"])
+    rep = r.reports[0]
+    assert rep.excluded is None  # 原因未確定の記録だけで、止めも除外もしない
+    assert rep.missing_required == ["msg-7"]
+    assert rep.input_gaps == ["msg_count 5 != messages 3"]
+    assert rep.match_not_in_input == ["k1"]
+
+
+def test_input_gaps_empty_means_only_none_detectable():
+    from magickit.core.human_work_measure import input_gaps
+
+    assert input_gaps(_thread(2)) == []
+    t = _thread(2)
+    t["messages"][0]["truncated"] = True
+    assert input_gaps(t) == ["msg-0: truncated"]

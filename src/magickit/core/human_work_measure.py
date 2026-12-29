@@ -76,6 +76,12 @@ class CaseReport:
     done_at_fallback: list[str] = field(default_factory=list)
     #: 採点しなかった理由 (時点の不一致、判定開始時点が無い、停止で呼ばなかった)。
     excluded: str | None = None
+    #: 応答から検出できた入力の欠け (件数の不一致、切り詰めの印)。空でも「切り詰めなしを
+    #: 確認」ではなく「検出できる切り詰めなし」(Round 23 advisory 1)。
+    input_gaps: list[str] = field(default_factory=list)
+    #: 入力の本文に 1 つも出てこない ``match`` の語の item_key。原因は確定しない
+    #: (伏せ字か、もともと無いかは返った本文からは分からない。Round 23 objection 1)。
+    match_not_in_input: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -84,6 +90,49 @@ class MeasureResult:
     held: ev.Score
     reports: list[CaseReport]
     halted: str | None = None
+    #: 事前確認で止まったとき、どのケースのどの判定で止まったか。LLM は一度も呼ばない。
+    precheck_failed: dict | None = None
+
+
+class ContractError(Exception):
+    """取得に失敗した、または応答の形が合わない (事前確認で全件を止める)。"""
+
+
+def contract_problem(result: Any) -> str | None:
+    """応答に ``thread`` (dict) と ``messages`` (msg_id のある dict の list) があるか。"""
+    if not isinstance(result, Mapping):
+        return f"response is {type(result).__name__}, not an object"
+    if result.get("error_type"):
+        return f"error_type={result.get('error_type')}"
+    if not isinstance(result.get("thread"), Mapping):
+        return "no thread object"
+    msgs = result.get("messages")
+    if not isinstance(msgs, list):
+        return "no messages list"
+    if any(not isinstance(m, Mapping) or not m.get("msg_id") for m in msgs):
+        return "message without msg_id"
+    return None
+
+
+def input_gaps(result: Mapping[str, Any]) -> list[str]:
+    """応答の中の印から検出できる切り詰め。印が無ければ空 (検出できないだけ)。"""
+    gaps: list[str] = []
+    meta = result.get("thread") or {}
+    msgs = list(result.get("messages") or [])
+    count = meta.get("msg_count")
+    if isinstance(count, int) and count != len(msgs):
+        gaps.append(f"msg_count {count} != messages {len(msgs)}")
+    for key in ("truncated", "partial"):
+        if result.get(key) or meta.get(key):
+            gaps.append(f"response flag {key}")
+    gaps += [f"{m.get('msg_id')}: truncated" for m in msgs if m.get("truncated")]
+    return gaps
+
+
+def match_not_in_input(c: Mapping[str, Any], result: Mapping[str, Any]) -> list[str]:
+    text = "\n".join(str(m.get("content") or "") for m in result.get("messages") or [])
+    return [str(e.get("item_key")) for e in c.get("expected") or []
+            if e.get("match") and not any(w in text for w in e["match"])]
 
 
 def load_cases(path: str | Path) -> list[dict]:
@@ -188,6 +237,28 @@ async def measure(
     reports: list[CaseReport] = []
     state = SweepState()
     halted: str | None = None
+    # 事前確認 (Round 23 advisory 3 の順): 1) 全ケースを取得して応答の形を確かめ、1 件でも
+    # 合わなければ LLM を一度も呼ばずに全件を止める。2) 時点の照合 (合わないケースは除く)。
+    # 3) 残ったケースの必須投稿・検出できる欠け・入力に無い照合語を記録する。4) そのあと呼ぶ。
+    # pin: tests/unit/test_human_work_measure.py::test_contract_error_on_last_case_calls_no_llm
+    fetched: list[Mapping[str, Any]] = []
+    for c in cases:
+        try:
+            result = await fetch(c["project"], c["thread_id"])
+        except ContractError as e:
+            problem = f"fetch: {e}"
+        else:
+            problem = contract_problem(result)
+        if problem:
+            fail = {"case_id": c["case_id"], "check": problem}
+            return MeasureResult(
+                ev.score([]), ev.score([]),
+                [CaseReport(case_id=x["case_id"], held_back=bool(x.get("held_back")),
+                            missing_required=[], cards=[], unreadable=False,
+                            excluded=f"not run: precheck failed ({fail['case_id']}: {problem})")
+                 for x in cases],
+                halted=f"precheck: {fail['case_id']}: {problem}", precheck_failed=fail)
+        fetched.append(result)
     with tempfile.TemporaryDirectory() as tmp:
         for i, c in enumerate(cases):
             base = dict(case_id=c["case_id"], held_back=bool(c.get("held_back")),
@@ -197,11 +268,13 @@ async def measure(
                 continue
             db = str(Path(tmp) / f"case{i}.db")
             store, purposes = HumanWorkStore(db), PurposeStore(db)
-            result = await fetch(c["project"], c["thread_id"])
+            result = fetched[i]
             t = build_thread_input(c["project"], c["thread_id"], result)
             ids = {p.msg_id for p in t.posts}
             base["missing_required"] = [
                 m for m in c.get("required_input_msg_ids", []) if m not in ids]
+            base["input_gaps"] = input_gaps(result)
+            base["match_not_in_input"] = match_not_in_input(c, result)
             why = _snapshot_mismatch(c, result) or await _seed(db, t, c)
             if why:
                 reports.append(CaseReport(**base, excluded=why))
