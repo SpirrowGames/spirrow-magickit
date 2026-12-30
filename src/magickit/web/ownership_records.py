@@ -3,7 +3,7 @@
 thread: spirrow-magickit/T-pr-page-ownership-command-not-wired (設計 (c⁶)
 msg-3483、go msg-3484)。保存の規則は :mod:`magickit.core.ownership_records`。
 
-経路は三つ:
+経路は四つ:
 
 - ``PUT /v1/ownership/{project}/{thread_id}/{msg_id}`` — routing 時の個別
   PUT 1 件。``read_at`` が保存済みより新しくなければ 200 ``outcome=kept``
@@ -15,6 +15,9 @@ msg-3483、go msg-3484)。保存の規則は :mod:`magickit.core.ownership_recor
   ``last_msg_id`` と一致する記録が無いスレッドと ``unread`` のスレッドを
   数えて ID を返す。C2 を再開する条件を確かめるためのもので、画面には
   繋がない。
+- ``GET /v1/ownership/projects`` — C1 が数えるのと同じ project の ID の
+  一覧 (:func:`read_project_ids`)。記録の store には触れない
+  (thread spirrow-magickit/T-ownership-projects-route msg-4044)。
 
 認可は判断材料の PUT (``/v1/decisions/{project}/{thread_id}/material``) と
 同じ扱い (この層では検査しない) で、principal・向き・閲覧範囲は変えない
@@ -28,6 +31,7 @@ from __future__ import annotations
 
 import functools
 import re
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Request
@@ -224,6 +228,32 @@ class ScopeIncomplete(Exception):
     """open スレッドの集合を読み切れなかった (D2')。``reason`` に段階を書く。"""
 
 
+async def read_project_ids(adapter: Any) -> list[str]:
+    """Conclair の全 project の ID を ``items`` の順に返す (重複もそのまま)。
+
+    C1 の :func:`enumerate_open_threads` と ``GET /v1/ownership/projects`` の
+    両方がこの関数で project を数える (thread spirrow-magickit/
+    T-ownership-projects-route msg-4044)。応答が dict でない・``error_type``
+    を持つ・``items`` が list でない・``project`` が空でない str でない要素を
+    1 つでも含む、のどれでも :class:`ScopeIncomplete` を投げ、部分的な結果は
+    返さない (``tests/unit/test_ownership_records.py::
+    test_projects_route_refuses_a_listing_with_one_bad_element``)。
+    """
+    summaries = await adapter.list_project_summaries()
+    if not isinstance(summaries, dict) or "error_type" in summaries:
+        raise ScopeIncomplete("project listing failed")
+    items = summaries.get("items")
+    if not isinstance(items, list):
+        raise ScopeIncomplete("project listing has no items")
+    out: list[str] = []
+    for entry in items:
+        project = entry.get("project") if isinstance(entry, dict) else None
+        if not isinstance(project, str) or not project:
+            raise ScopeIncomplete("project listing has an entry without a project")
+        out.append(project)
+    return out
+
+
 async def enumerate_open_threads(adapter: Any) -> list[tuple[str, str, str]]:
     """Conclair の全 open スレッドの ``(project, thread_id, last_msg_id)``。
 
@@ -232,17 +262,8 @@ async def enumerate_open_threads(adapter: Any) -> list[tuple[str, str, str]]:
     ときだけ読み切れたとみなす。どこか一つでも欠けたら
     :class:`ScopeIncomplete` を投げ、部分的な結果は返さない。
     """
-    summaries = await adapter.list_project_summaries()
-    if not isinstance(summaries, dict) or "error_type" in summaries:
-        raise ScopeIncomplete("project listing failed")
-    items = summaries.get("items")
-    if not isinstance(items, list):
-        raise ScopeIncomplete("project listing has no items")
     out: list[tuple[str, str, str]] = []
-    for entry in items:
-        project = entry.get("project") if isinstance(entry, dict) else None
-        if not isinstance(project, str) or not project:
-            raise ScopeIncomplete("project listing has an entry without a project")
+    for project in await read_project_ids(adapter):
         result = await adapter.list_threads(
             project=project, status_filter=list(OPEN_STATUSES), limit=LIST_LIMIT
         )
@@ -293,10 +314,66 @@ async def get_ownership_diagnostics() -> JSONResponse:
     return JSONResponse(status_code=200, content=report)
 
 
+@router.get("/v1/ownership/projects")
+async def get_ownership_projects() -> JSONResponse:
+    """C1 が数えるのと同じ project の集合を返す。
+
+    記録の store には触れない (``tests/unit/test_ownership_records.py::
+    test_projects_route_does_not_touch_the_store``)。C1 と同じ関数で数える
+    ことは ``tests/unit/test_ownership_records.py::
+    test_projects_route_and_c1_share_one_project_reader`` で固定する。
+
+    thread spirrow-magickit/T-ownership-projects-route (設計 msg-4044)。
+    200 は ``{"projects": [...], "read_at": ...}`` で、
+    ``projects`` は :func:`read_project_ids` の結果そのまま (``[]`` は
+    「project が無い」で、失敗ではない)。``read_at`` は Magickit が upstream
+    の読み取りを始める直前の UTC 時刻で、それ以上の鮮度は約束しない。
+
+    読み切れなければ 503 ``OwnershipScopeIncomplete`` で ``projects`` を
+    返さない (``tests/unit/test_ownership_records.py::
+    test_projects_route_refuses_an_unreadable_listing``)。外向けの
+    ``error`` は固定の文言で、例外の文字列は返さない。
+    """
+    from magickit.adapters.chatroom import ChatroomAdapter  # noqa: PLC0415
+
+    settings = get_settings()
+    adapter = ChatroomAdapter(base_url=settings.conclair_url, timeout=settings.conclair_timeout)
+    read_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    try:
+        projects = await read_project_ids(adapter)
+    except ScopeIncomplete as exc:
+        logger.warning("ownership projects: listing incomplete", reason=str(exc))
+        return _projects_unavailable()
+    except Exception as exc:  # noqa: BLE001 - 通信失敗も「読み切れない」
+        logger.warning("ownership projects: listing raised", err=str(exc))
+        return _projects_unavailable()
+    finally:
+        # close の失敗で、確定した応答 (200 / 503) を上書きしない
+        # (``tests/unit/test_ownership_records.py::
+        # test_projects_route_keeps_its_answer_when_close_fails``)。
+        try:
+            await adapter.close()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("ownership projects: adapter close raised", err=str(exc))
+    return JSONResponse(status_code=200, content={"projects": projects, "read_at": read_at})
+
+
+def _projects_unavailable() -> JSONResponse:
+    return JSONResponse(
+        status_code=503,
+        content={
+            "error_type": "OwnershipScopeIncomplete",
+            "error": "the project listing could not be read whole",
+            "details": {},
+        },
+    )
+
+
 __all__ = [
     "LIST_LIMIT",
     "OPEN_STATUSES",
     "ScopeIncomplete",
     "enumerate_open_threads",
+    "read_project_ids",
     "router",
 ]
