@@ -686,9 +686,11 @@ class _TimedAdapter(_FakeAdapter):
 def _forbid_store(monkeypatch) -> list[str]:
     """Record every store lookup; the caller asserts the list is empty.
 
-    A recorder, not a raising guard: the route catches ``Exception``, so an
-    ``AssertionError`` raised inside it would turn into the expected 503 and
-    hide the store access (gate round-1 blocking finding 1).
+    A recording guard: it appends to ``calls`` and then raises. The raise
+    alone proves nothing, because the route catches ``Exception`` and would
+    turn the ``AssertionError`` into the expected 503 (gate round-1 blocking
+    finding 1); the caller's ``assert calls == []`` outside the handler is
+    what detects a store access, independent of exception handling.
     """
     calls: list[str] = []
 
