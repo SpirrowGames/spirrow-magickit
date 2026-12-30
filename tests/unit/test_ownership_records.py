@@ -638,7 +638,7 @@ async def test_diagnose_keeps_one_generation_when_a_snapshot_commits_mid_report(
 
 # --- GET /v1/ownership/projects ---------------------------------------------
 # Thread spirrow-magickit/T-ownership-projects-route (design msg-4044,
-# advisories msg-4045 round 1 folded in).
+# Einstein's round-1 advisories folded in).
 
 PROJECTS_EXAMPLE = json.loads(
     (Path(__file__).parents[1] / "data" / "ownership_records" / "projects_example.json").read_text(
