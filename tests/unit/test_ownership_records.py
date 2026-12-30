@@ -16,12 +16,17 @@ What is pinned here:
 - the material PUT and the ownership records do not erase each other;
 - the shared send/receive examples survive the HTTP intake and the store;
 - the diagnostic counts missing and ``unread`` separately, and refuses to
-  count at all when the open-thread set could not be read whole.
+  count at all when the open-thread set could not be read whole;
+- ``GET /v1/ownership/projects`` counts projects with the same reader as
+  C1, refuses a listing with any bad element (503, no list), answers an
+  empty listing with 200, and never touches the store (thread
+  spirrow-magickit/T-ownership-projects-route msg-4044).
 """
 
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -629,3 +634,191 @@ async def test_diagnose_keeps_one_generation_when_a_snapshot_commits_mid_report(
     assert later["last_scan"]["scan_started_at"] == _at(20)
     assert later["stored_record_count"] == 2
     assert later["unread_count"] == 1
+
+
+# --- GET /v1/ownership/projects ---------------------------------------------
+# Thread spirrow-magickit/T-ownership-projects-route (design msg-4044,
+# advisories msg-4045 round 1 folded in).
+
+PROJECTS_EXAMPLE = json.loads(
+    (Path(__file__).parents[1] / "data" / "ownership_records" / "projects_example.json").read_text(
+        encoding="utf-8"
+    )
+)
+
+
+class _TimedAdapter(_FakeAdapter):
+    """Records when the upstream listing was called, then waits a little.
+
+    The wait makes a ``read_at`` stamped *after* the upstream call measurably
+    later than ``called_at``, so moving the stamp fails the test.
+    """
+
+    def __init__(self, projects: Any, *, close_raises: bool = False) -> None:
+        super().__init__(projects, {})
+        self.called_at: datetime | None = None
+        self._close_raises = close_raises
+
+    async def list_project_summaries(self) -> Any:
+        import asyncio
+
+        self.called_at = datetime.now(timezone.utc)
+        await asyncio.sleep(0.02)
+        return await super().list_project_summaries()
+
+    async def close(self) -> None:
+        self.closed = True
+        if self._close_raises:
+            raise RuntimeError("close failed http://secret-host/")
+
+
+def _forbid_store(monkeypatch) -> None:
+    def boom():
+        raise AssertionError("GET /v1/ownership/projects must not touch the store")
+
+    monkeypatch.setattr(web, "_get_ownership_store", boom)
+
+
+@pytest.mark.asyncio
+async def test_projects_route_and_c1_share_one_project_reader(monkeypatch):
+    """(a) Both C1 and the route count projects through ``read_project_ids``."""
+    calls: list[str] = []
+
+    async def sentinel(adapter: Any) -> list[str]:
+        calls.append("called")
+        return ["sentinel-project"]
+
+    fake = _FakeAdapter(RuntimeError("the reader was bypassed"), {"sentinel-project": _threads(("T-1", "msg-1"))})
+    monkeypatch.setattr(web, "read_project_ids", sentinel)
+    assert await web.enumerate_open_threads(fake) == [("sentinel-project", "T-1", "msg-1")]
+    monkeypatch.setattr("magickit.adapters.chatroom.ChatroomAdapter", lambda **_: fake)
+    _forbid_store(monkeypatch)
+    response = await _request("GET", "/v1/ownership/projects")
+    assert response.status_code == 200, response.text
+    assert response.json()["projects"] == ["sentinel-project"]
+    assert calls == ["called", "called"]
+
+
+@pytest.mark.asyncio
+async def test_projects_route_returns_projects_in_order_with_read_at_before_the_read(monkeypatch):
+    """(b) 200 keeps ``items`` order (duplicates too); ``read_at`` precedes the upstream call."""
+    fake = _TimedAdapter(_projects("spirrow-mindwire", "spirrow-magickit", "spirrow-mindwire"))
+    monkeypatch.setattr("magickit.adapters.chatroom.ChatroomAdapter", lambda **_: fake)
+    _forbid_store(monkeypatch)
+    response = await _request("GET", "/v1/ownership/projects")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert set(body) == {"projects", "read_at"}
+    assert body["projects"] == ["spirrow-mindwire", "spirrow-magickit", "spirrow-mindwire"]
+    read_at = core.parse_iso_z(body["read_at"])
+    assert read_at is not None
+    assert fake.called_at is not None and read_at <= fake.called_at
+    assert fake.closed
+
+
+@pytest.mark.asyncio
+async def test_projects_route_answers_an_empty_listing_with_200(monkeypatch):
+    """(c) ``items: []`` means "no projects", not a failure."""
+    fake = _TimedAdapter({"items": []})
+    monkeypatch.setattr("magickit.adapters.chatroom.ChatroomAdapter", lambda **_: fake)
+    _forbid_store(monkeypatch)
+    response = await _request("GET", "/v1/ownership/projects")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["projects"] == []
+    assert core.parse_iso_z(body["read_at"]) is not None
+    assert fake.closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad",
+    [{}, {"project": ""}, {"project": 3}, "x"],
+    ids=["empty-object", "empty-project", "non-str-project", "non-object"],
+)
+async def test_projects_route_refuses_a_listing_with_one_bad_element(monkeypatch, bad):
+    """(d) Regression: a valid JSON array with one bad element among good ones is 503, not a partial list."""
+    fake = _TimedAdapter({"items": [{"project": "spirrow-magickit"}, bad, {"project": "spirrow-mindwire"}]})
+    monkeypatch.setattr("magickit.adapters.chatroom.ChatroomAdapter", lambda **_: fake)
+    _forbid_store(monkeypatch)
+    response = await _request("GET", "/v1/ownership/projects")
+    assert response.status_code == 503
+    body = response.json()
+    assert body["error_type"] == "OwnershipScopeIncomplete"
+    assert "projects" not in body
+    assert fake.closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "projects",
+    [
+        {"error_type": "Unavailable", "error": "down"},
+        {},
+        {"items": "spirrow-magickit"},
+        ["spirrow-magickit"],
+        RuntimeError("connect failed to http://secret-host:1234/v1/projects"),
+    ],
+    ids=["envelope", "items-missing", "items-not-a-list", "top-level-not-a-dict", "adapter-raises"],
+)
+async def test_projects_route_refuses_an_unreadable_listing(monkeypatch, projects):
+    """(e) 503 with no ``projects`` key, and a fixed ``error`` text (no exception string leaks)."""
+    fake = _TimedAdapter(projects)
+    monkeypatch.setattr("magickit.adapters.chatroom.ChatroomAdapter", lambda **_: fake)
+    _forbid_store(monkeypatch)
+    response = await _request("GET", "/v1/ownership/projects")
+    assert response.status_code == 503
+    body = response.json()
+    assert body == {
+        "error_type": "OwnershipScopeIncomplete",
+        "error": "the project listing could not be read whole",
+        "details": {},
+    }
+    assert fake.closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "projects,status",
+    [(_projects("spirrow-magickit"), 200), (RuntimeError("down"), 503)],
+    ids=["after-200", "after-503"],
+)
+async def test_projects_route_keeps_its_answer_when_close_fails(monkeypatch, projects, status):
+    """A failing ``close`` does not override the response already decided."""
+    fake = _TimedAdapter(projects, close_raises=True)
+    monkeypatch.setattr("magickit.adapters.chatroom.ChatroomAdapter", lambda **_: fake)
+    _forbid_store(monkeypatch)
+    response = await _request("GET", "/v1/ownership/projects")
+    assert response.status_code == status
+    assert "secret-host" not in response.text
+    assert fake.closed
+
+
+@pytest.mark.asyncio
+async def test_projects_route_does_not_touch_the_store(monkeypatch):
+    """(f) Read only: the record store is never obtained, on success or on refusal."""
+    for projects in (_projects("spirrow-magickit"), {"error_type": "X"}):
+        fake = _TimedAdapter(projects)
+        monkeypatch.setattr("magickit.adapters.chatroom.ChatroomAdapter", lambda **_: fake)
+        _forbid_store(monkeypatch)
+        response = await _request("GET", "/v1/ownership/projects")
+        assert response.status_code in (200, 503)
+        assert "must not touch the store" not in response.text
+
+
+@pytest.mark.asyncio
+async def test_projects_route_matches_the_shared_example(monkeypatch):
+    """(g) The provisional shared example: same keys, same projects, same read_at shape."""
+    canonical = PROJECTS_EXAMPLE["canonical_commit"]
+    assert canonical is None or (isinstance(canonical, str) and re.fullmatch(r"[0-9a-f]{7,40}", canonical))
+    example = PROJECTS_EXAMPLE["response"]
+    assert core.parse_iso_z(example["read_at"]) is not None
+    fake = _TimedAdapter(_projects(*example["projects"]))
+    monkeypatch.setattr("magickit.adapters.chatroom.ChatroomAdapter", lambda **_: fake)
+    _forbid_store(monkeypatch)
+    response = await _request("GET", "/v1/ownership/projects")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert set(body) == set(example)
+    assert body["projects"] == example["projects"]
+    assert core.parse_iso_z(body["read_at"]) is not None
