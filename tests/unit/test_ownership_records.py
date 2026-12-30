@@ -647,23 +647,34 @@ PROJECTS_EXAMPLE = json.loads(
 )
 
 
-class _TimedAdapter(_FakeAdapter):
-    """Records when the upstream listing was called, then waits a little.
+class _TickingClock:
+    """A stand-in for ``datetime`` in the route module: each ``now()`` is 1 s later.
 
-    The wait makes a ``read_at`` stamped *after* the upstream call measurably
-    later than ``called_at``, so moving the stamp fails the test.
+    The route's ``read_at`` stamp and the fake adapter's ``called_at`` both read
+    this clock, so their order is the order of the two calls, with no sleep and
+    no dependence on the wall clock (gate round-1 advisory 2).
     """
 
-    def __init__(self, projects: Any, *, close_raises: bool = False) -> None:
+    def __init__(self) -> None:
+        self._t = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+    def now(self, tz: Any = None) -> datetime:
+        self._t += timedelta(seconds=1)
+        return self._t
+
+
+class _TimedAdapter(_FakeAdapter):
+    """Records, on an optional controlled clock, when the upstream listing was called."""
+
+    def __init__(self, projects: Any, *, close_raises: bool = False, clock: _TickingClock | None = None) -> None:
         super().__init__(projects, {})
         self.called_at: datetime | None = None
         self._close_raises = close_raises
+        self._clock = clock
 
     async def list_project_summaries(self) -> Any:
-        import asyncio
-
-        self.called_at = datetime.now(timezone.utc)
-        await asyncio.sleep(0.02)
+        if self._clock is not None:
+            self.called_at = self._clock.now(timezone.utc)
         return await super().list_project_summaries()
 
     async def close(self) -> None:
@@ -672,11 +683,21 @@ class _TimedAdapter(_FakeAdapter):
             raise RuntimeError("close failed http://secret-host/")
 
 
-def _forbid_store(monkeypatch) -> None:
-    def boom():
+def _forbid_store(monkeypatch) -> list[str]:
+    """Record every store lookup; the caller asserts the list is empty.
+
+    A recorder, not a raising guard: the route catches ``Exception``, so an
+    ``AssertionError`` raised inside it would turn into the expected 503 and
+    hide the store access (gate round-1 blocking finding 1).
+    """
+    calls: list[str] = []
+
+    def record():
+        calls.append("store")
         raise AssertionError("GET /v1/ownership/projects must not touch the store")
 
-    monkeypatch.setattr(web, "_get_ownership_store", boom)
+    monkeypatch.setattr(web, "_get_ownership_store", record)
+    return calls
 
 
 @pytest.mark.asyncio
@@ -692,8 +713,9 @@ async def test_projects_route_and_c1_share_one_project_reader(monkeypatch):
     monkeypatch.setattr(web, "read_project_ids", sentinel)
     assert await web.enumerate_open_threads(fake) == [("sentinel-project", "T-1", "msg-1")]
     monkeypatch.setattr("magickit.adapters.chatroom.ChatroomAdapter", lambda **_: fake)
-    _forbid_store(monkeypatch)
+    store_calls = _forbid_store(monkeypatch)
     response = await _request("GET", "/v1/ownership/projects")
+    assert store_calls == []
     assert response.status_code == 200, response.text
     assert response.json()["projects"] == ["sentinel-project"]
     assert calls == ["called", "called"]
@@ -702,17 +724,20 @@ async def test_projects_route_and_c1_share_one_project_reader(monkeypatch):
 @pytest.mark.asyncio
 async def test_projects_route_returns_projects_in_order_with_read_at_before_the_read(monkeypatch):
     """(b) 200 keeps ``items`` order (duplicates too); ``read_at`` precedes the upstream call."""
-    fake = _TimedAdapter(_projects("spirrow-mindwire", "spirrow-magickit", "spirrow-mindwire"))
+    clock = _TickingClock()
+    fake = _TimedAdapter(_projects("spirrow-mindwire", "spirrow-magickit", "spirrow-mindwire"), clock=clock)
+    monkeypatch.setattr(web, "datetime", clock)
     monkeypatch.setattr("magickit.adapters.chatroom.ChatroomAdapter", lambda **_: fake)
-    _forbid_store(monkeypatch)
+    store_calls = _forbid_store(monkeypatch)
     response = await _request("GET", "/v1/ownership/projects")
+    assert store_calls == []
     assert response.status_code == 200, response.text
     body = response.json()
     assert set(body) == {"projects", "read_at"}
     assert body["projects"] == ["spirrow-mindwire", "spirrow-magickit", "spirrow-mindwire"]
     read_at = core.parse_iso_z(body["read_at"])
     assert read_at is not None
-    assert fake.called_at is not None and read_at <= fake.called_at
+    assert fake.called_at is not None and read_at < fake.called_at
     assert fake.closed
 
 
@@ -721,8 +746,9 @@ async def test_projects_route_answers_an_empty_listing_with_200(monkeypatch):
     """(c) ``items: []`` means "no projects", not a failure."""
     fake = _TimedAdapter({"items": []})
     monkeypatch.setattr("magickit.adapters.chatroom.ChatroomAdapter", lambda **_: fake)
-    _forbid_store(monkeypatch)
+    store_calls = _forbid_store(monkeypatch)
     response = await _request("GET", "/v1/ownership/projects")
+    assert store_calls == []
     assert response.status_code == 200, response.text
     body = response.json()
     assert body["projects"] == []
@@ -740,8 +766,9 @@ async def test_projects_route_refuses_a_listing_with_one_bad_element(monkeypatch
     """(d) Regression: a valid JSON array with one bad element among good ones is 503, not a partial list."""
     fake = _TimedAdapter({"items": [{"project": "spirrow-magickit"}, bad, {"project": "spirrow-mindwire"}]})
     monkeypatch.setattr("magickit.adapters.chatroom.ChatroomAdapter", lambda **_: fake)
-    _forbid_store(monkeypatch)
+    store_calls = _forbid_store(monkeypatch)
     response = await _request("GET", "/v1/ownership/projects")
+    assert store_calls == []
     assert response.status_code == 503
     body = response.json()
     assert body["error_type"] == "OwnershipScopeIncomplete"
@@ -765,8 +792,9 @@ async def test_projects_route_refuses_an_unreadable_listing(monkeypatch, project
     """(e) 503 with no ``projects`` key, and a fixed ``error`` text (no exception string leaks)."""
     fake = _TimedAdapter(projects)
     monkeypatch.setattr("magickit.adapters.chatroom.ChatroomAdapter", lambda **_: fake)
-    _forbid_store(monkeypatch)
+    store_calls = _forbid_store(monkeypatch)
     response = await _request("GET", "/v1/ownership/projects")
+    assert store_calls == []
     assert response.status_code == 503
     body = response.json()
     assert body == {
@@ -787,23 +815,33 @@ async def test_projects_route_keeps_its_answer_when_close_fails(monkeypatch, pro
     """A failing ``close`` does not override the response already decided."""
     fake = _TimedAdapter(projects, close_raises=True)
     monkeypatch.setattr("magickit.adapters.chatroom.ChatroomAdapter", lambda **_: fake)
-    _forbid_store(monkeypatch)
+    store_calls = _forbid_store(monkeypatch)
     response = await _request("GET", "/v1/ownership/projects")
+    assert store_calls == []
     assert response.status_code == status
     assert "secret-host" not in response.text
     assert fake.closed
 
 
 @pytest.mark.asyncio
-async def test_projects_route_does_not_touch_the_store(monkeypatch):
+@pytest.mark.parametrize(
+    "projects,status",
+    [
+        (_projects("spirrow-magickit"), 200),
+        ({"error_type": "X"}, 503),
+        ({"items": [{"project": "spirrow-magickit"}, {}]}, 503),
+        (RuntimeError("down"), 503),
+    ],
+    ids=["success", "envelope", "bad-element", "adapter-raises"],
+)
+async def test_projects_route_does_not_touch_the_store(monkeypatch, projects, status):
     """(f) Read only: the record store is never obtained, on success or on refusal."""
-    for projects in (_projects("spirrow-magickit"), {"error_type": "X"}):
-        fake = _TimedAdapter(projects)
-        monkeypatch.setattr("magickit.adapters.chatroom.ChatroomAdapter", lambda **_: fake)
-        _forbid_store(monkeypatch)
-        response = await _request("GET", "/v1/ownership/projects")
-        assert response.status_code in (200, 503)
-        assert "must not touch the store" not in response.text
+    fake = _TimedAdapter(projects)
+    monkeypatch.setattr("magickit.adapters.chatroom.ChatroomAdapter", lambda **_: fake)
+    store_calls = _forbid_store(monkeypatch)
+    response = await _request("GET", "/v1/ownership/projects")
+    assert store_calls == []
+    assert response.status_code == status
 
 
 @pytest.mark.asyncio
@@ -815,8 +853,9 @@ async def test_projects_route_matches_the_shared_example(monkeypatch):
     assert core.parse_iso_z(example["read_at"]) is not None
     fake = _TimedAdapter(_projects(*example["projects"]))
     monkeypatch.setattr("magickit.adapters.chatroom.ChatroomAdapter", lambda **_: fake)
-    _forbid_store(monkeypatch)
+    store_calls = _forbid_store(monkeypatch)
     response = await _request("GET", "/v1/ownership/projects")
+    assert store_calls == []
     assert response.status_code == 200, response.text
     body = response.json()
     assert set(body) == set(example)
