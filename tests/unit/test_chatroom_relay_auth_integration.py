@@ -87,9 +87,8 @@ async def test_relay_credential_reaches_relay_tool_only(authed_mcp: Any) -> None
             # (authenticated) instance.
             assert RELAY_TOOL_NAME in {t.name for t in await c.list_tools()}
 
-            # The relay tool runs: the token-derived principal equalled the
-            # configured one, so the call got past check_relay_principal and
-            # the request checks to the principal surface, unset here.
+            # The relay tool runs: the call got past the request checks to the
+            # principal surface, unset here.
             out = await c.call_tool(RELAY_TOOL_NAME, _RELAY_ARGS)
             assert out.data["error_type"] == "RelayPrincipalSurfaceUnavailable"
 
@@ -113,8 +112,10 @@ async def test_ordinary_credential_keeps_everything_but_relay(authed_mcp: Any) -
             assert res[0].text == "resource-ok"
             prompt = await c.get_prompt("probe_prompt")
             assert prompt.messages[0].content.text == "prompt-ok"
-            with pytest.raises(ToolError, match="requires the relay credential"):
-                await c.call_tool(RELAY_TOOL_NAME, _RELAY_ARGS)
+            out = (await c.call_tool(RELAY_TOOL_NAME, _RELAY_ARGS)).data
+            # msg-365: no longer refused to other callers; the call reaches
+            # the principal surface (unset here).
+            assert out["error_type"] == "RelayPrincipalSurfaceUnavailable"
 
 
 async def test_unverified_email_is_no_principal(authed_mcp: Any) -> None:
@@ -131,10 +132,15 @@ async def test_unverified_email_is_no_principal(authed_mcp: Any) -> None:
                 pass
 
 
-async def test_tailnet_instance_has_no_relay_tool(monkeypatch: pytest.MonkeyPatch) -> None:
-    """M-1 at runtime: the production server built with
-    MAGICKIT_AUTH_DISABLED=1 registers neither the tool nor the middleware."""
+async def test_tailnet_instance_has_relay_tool_without_middleware(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """msg-365 at runtime: the production server built with
+    MAGICKIT_AUTH_DISABLED=1 registers the relay tool (the conductor calls
+    it over the tailnet) but not the M-4 middleware, and the call goes out
+    with no authenticated_principal."""
     from magickit import config
+    from magickit.mcp.tools import chatroom_relay as relay_tool
     from magickit.mcp.tools.chatroom_relay import RelayCredentialScopeMiddleware
 
     monkeypatch.setenv("MAGICKIT_AUTH_DISABLED", "1")
@@ -142,13 +148,33 @@ async def test_tailnet_instance_has_no_relay_tool(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setenv("MAGICKIT_CHATROOM_RELAY_PRINCIPAL", RELAY)
     config.get_settings.cache_clear()
     sys.modules.pop("magickit.mcp_server", None)
+    seen: list[dict[str, Any]] = []
+
+    class _Adapter:
+        def __init__(self, **_: Any) -> None:
+            pass
+
+        async def relay_post(self, **kw: Any) -> dict[str, Any]:
+            seen.append(kw)
+            return {"msg_id": "msg-11", "target": kw["target"]}
+
+        async def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(relay_tool, "ChatroomAdapter", _Adapter)
     try:
         mcp = importlib.import_module("magickit.mcp_server").mcp
         assert mcp.auth is None
         async with Client(mcp) as c:
             names = {t.name for t in await c.list_tools()}
-        assert RELAY_TOOL_NAME not in names
-        assert "chatroom_post_message" in names  # the server did build
+            assert RELAY_TOOL_NAME in names
+            assert "chatroom_post_message" in names  # the server did build
+            args = {**_RELAY_ARGS, "target": "spirrow-conclair/T-target"}
+            out = (await c.call_tool(RELAY_TOOL_NAME, args)).data
+        assert out["msg_id"] == "msg-11"
+        (kw,) = seen
+        assert kw["authenticated_principal"] is None
+        assert kw["target"] == "spirrow-conclair/T-target"
         assert not any(isinstance(m, RelayCredentialScopeMiddleware) for m in mcp.middleware)
     finally:
         sys.modules.pop("magickit.mcp_server", None)
@@ -405,8 +431,10 @@ async def test_19_relay_credential_reaches_the_claim_tools(claim_mcp: Any) -> No
             refused = (await c.call_tool(
                 "identity_release", {"claim_id": claim_id, "reason": "x"})).data
             assert refused["error"] == "not_owner"
-            with pytest.raises(ToolError, match="requires the relay credential"):
-                await c.call_tool(RELAY_TOOL_NAME, _RELAY_ARGS)
+            out = (await c.call_tool(RELAY_TOOL_NAME, _RELAY_ARGS)).data
+            # msg-365: no longer refused to other callers; the call reaches
+            # the principal surface (unset here).
+            assert out["error_type"] == "RelayPrincipalSurfaceUnavailable"
 
         async with _client(app, relay_token) as c:
             released = (await c.call_tool(

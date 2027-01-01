@@ -432,31 +432,38 @@ class ChatroomAdapter(BaseAdapter):
         persona: str,
         target: str,
         content: str,
-        authenticated_principal: str,
+        authenticated_principal: str | None,
     ) -> dict[str, Any]:
         """Relay a report from ``origin_thread`` into ``target`` (UDS only).
 
-        Wire contract with Conclair (T-chatroom-relay-authenticated-post v3):
+        Wire contract with Conclair (T-chatroom-relay-authenticated-post v3,
+        X-3 / X-5a of T-conclair-cross-project-references-and-relay-target):
         ``POST /v1/projects/{origin_project}/threads/{origin_thread}/relay``
         on the principal socket, body ``{head_msg_id, persona, target,
-        content, authenticated_principal}``. ``target`` is an unqualified
-        thread id in ``origin_project`` (Obj-1-6: same project only).
-        Conclair performs M-3 a-e under the origin thread lock, builds the
-        M-5 header, fixes the relay message's fields, and answers
+        content[, authenticated_principal]}``. ``target`` is a thread id in
+        ``origin_project`` or ``<project>/<thread-id>``. A None principal
+        (unauthenticated caller) omits the key; no placeholder is sent.
+        Conclair performs M-3 under the thread locks, builds the M-5 header,
+        fixes the relay message's fields, and answers
         ``{msg_id, target, relay_origin}`` or a ``Relay*`` error envelope.
+
+        Pinned by tests/unit/test_chatroom_relay.py::test_relay_post_wire_contract
+        and ::test_relay_post_wire_contract_without_principal.
         """
         client = self._principal_http()
+        body: dict[str, Any] = {
+            "head_msg_id": head_msg_id,
+            "persona": persona,
+            "target": target,
+            "content": content,
+        }
+        if authenticated_principal is not None:
+            body["authenticated_principal"] = authenticated_principal
         return await self._request_json(
             "POST",
             f"/v1/projects/{quote(origin_project, safe='')}/threads/"
             f"{quote(origin_thread, safe='')}/relay",
-            json={
-                "head_msg_id": head_msg_id,
-                "persona": persona,
-                "target": target,
-                "content": content,
-                "authenticated_principal": authenticated_principal,
-            },
+            json=body,
             client=client,
         )
 
