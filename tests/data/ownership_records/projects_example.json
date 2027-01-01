@@ -1,0 +1,8 @@
+{
+  "_comment": "Provisional example of GET /v1/ownership/projects (thread spirrow-magickit/T-ownership-projects-route msg-4044). Once mindwire's B7 lands its canonical example, replace this file with a copy of it and set canonical_commit to the mindwire commit the copy came from.",
+  "canonical_commit": null,
+  "response": {
+    "projects": ["spirrow-magickit", "spirrow-playproof"],
+    "read_at": "2026-12-31T00:00:00.000000Z"
+  }
+}
