@@ -66,6 +66,11 @@ class Settings(BaseSettings):
     # where Drive API + BGE-M3 embedding + Qdrant write run serially.
     lexora_url: str = Field(default="http://localhost:8001")
     lexora_timeout: float = Field(default=240.0)
+    # 人の作業の仕分け (T-todo-board-by-remaining-human-work-llm-triage, msg-3857 の 2)。
+    # 応答の model がこのどれでもなければ仕分けを止める。初期値は spirrow-lexora 57727e2 の
+    # config/lexora_config.yaml で light ティアの backend `light` (118 行) と heavy ティアの
+    # backend `deep` (139 行) が名乗る名前 (2026-12-25 に読んだ)。
+    human_work_local_models: list[str] = Field(default_factory=lambda: ["Qwen3.8-27B"])
 
     cognilens_url: str = Field(default="http://localhost:8003")
     cognilens_timeout: float = Field(default=240.0)
