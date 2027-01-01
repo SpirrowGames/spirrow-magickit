@@ -49,6 +49,7 @@ from magickit.web.decisions import (
     _load_material,
     compose_decision_post,
     no_target_refusal,
+    shown_card_refusal,
     spawn_blocked_of,
     unspawnable_ack_refusal,
     wants_stop_done_hint,
@@ -373,6 +374,29 @@ def _with_posted(
     return f"{location}{sep}{urlencode(params)}"
 
 
+async def _current_thread_head(project: str, thread_id: str) -> str | None:
+    """Read ``thread.last_msg_id`` now, or ``None`` if it cannot be read.
+
+    ``None`` makes :func:`shown_card_refusal` refuse (fail-to-stale, the same
+    default the judgement page uses for an unreadable head).
+    """
+    adapter = _adapter()
+    try:
+        result = await adapter.get_thread(
+            project=project, thread_id=thread_id, mode="summary"
+        )
+    except Exception:  # noqa: BLE001 - unreadable head refuses, never passes
+        return None
+    finally:
+        await adapter.close()
+    if not isinstance(result, dict) or _is_error(result):
+        return None
+    value = (result.get("thread") or {}).get("last_msg_id")
+    if not isinstance(value, str) or not value.strip():
+        return None
+    return value.strip()
+
+
 async def _post_via_adapter(adapter: Any, **kwargs: Any) -> dict[str, Any]:
     """``adapter.post_message`` を呼ぶ境 (判例のヒントの送信権が状態を分ける点)。"""
     return await adapter.post_message(**kwargs)
@@ -463,6 +487,13 @@ async def post_message(
     # 「前例どおり送る」「提案を下書きに使う」だけ。判断ページ由来の分岐の
     # 中でだけ読む (G-1)。
     adopted_proposal: Annotated[str | None, Form(alias="_adopted_proposal")] = None,
+    # 表示した版 (T-conductor-transition-table-post-fields 設計 v2 Obj-1-1)。
+    # J-fresh で描いた判断フォームだけが送る。判断ページ由来の分岐の中でだけ
+    # 読む (G-1)。照らし方は ``decisions.shown_card_refusal``。
+    shown_head_msg_id: Annotated[str | None, Form(alias="_shown_head_msg_id")] = None,
+    shown_material_digest: Annotated[
+        str | None, Form(alias="_shown_material_digest")
+    ] = None,
 ) -> Response:
     """Post a message from the browser, through every gate that applies.
 
@@ -576,6 +607,26 @@ async def post_message(
         # 求める。判定はこのカードの材料が運ぶ Conductor の判定だけを使い、
         # 材料が読めない / 判定が無いときは求めない (推測で止めない)。
         material, _material_ok = await _load_material(project, thread_id)
+        # 表示した後でカードが変わっていたら送らない (設計 v2 Obj-1-1)。
+        # 照らすのは、この下の確認と同じ 1 回の読みの材料。
+        if shown_material_digest:
+            card_refusal = shown_card_refusal(
+                material=material,
+                thread_head_msg_id=await _current_thread_head(project, thread_id),
+                shown_head_msg_id=shown_head_msg_id,
+                shown_material_digest=shown_material_digest,
+            )
+            if card_refusal is not None:
+                return await _render_decision_error(
+                    request,
+                    project=project, thread_id=thread_id,
+                    content_value=original_content,
+                    freeform_value=original_freeform,
+                    next_participant_value=next_participant,
+                    label_input=label_input,
+                    error_message=card_refusal,
+                    refusal_code="shown_card_changed",
+                )
         ack_refusal, ack_target = unspawnable_ack_refusal(
             spawn_blocked=spawn_blocked_of(material),
             next_participant=next_participant,

@@ -95,6 +95,8 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import hashlib
+import json
 import math
 import re
 import time
@@ -849,6 +851,66 @@ def _classify_judgement_state(
     if not isinstance(material_head, str) or material_head != head_msg_id:
         return "stale"
     return "fresh"
+
+
+#: 送信時に、表示したカードと今のカードが同じかを照らすための文言
+#: (T-conductor-transition-table-post-fields 設計 v2 Obj-1-1)。
+SHOWN_CARD_CHANGED_NOTICE = (
+    "表示した後で、このカードの判断材料かスレッドが更新されました。"
+    "送信していません。今の内容を確かめてから、もう一度送ってください。"
+)
+
+
+def material_version_digest(material: dict[str, Any] | None) -> str:
+    """Return a digest that names one exact stored version of the material.
+
+    Why not the material's ``signature``: it is supplied by the producer and
+    Magickit cannot tell which fields it covers (Einstein, design v2 review,
+    A1). ``decision_materials`` is an UPSERT on (project, thread_id), so the
+    same ``head_msg_id`` can be overwritten with different options or
+    targets. The digest is taken over every field the store returns
+    (``signature`` and ``stored_at`` included), so any overwrite -- and any
+    field added to the store later -- changes it. Pinned by
+    ``tests/unit/test_decision_shown_card_check.py::test_digest_changes_when_any_field_changes``.
+    """
+    if material is None:
+        return ""
+    canonical = json.dumps(
+        material, sort_keys=True, ensure_ascii=False, separators=(",", ":"),
+        default=str,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def shown_card_refusal(
+    *,
+    material: dict[str, Any] | None,
+    thread_head_msg_id: str | None,
+    shown_head_msg_id: str | None,
+    shown_material_digest: str | None,
+) -> str | None:
+    """Refuse a decision post whose card changed after it was shown.
+
+    Only a form rendered in J-fresh carries ``_shown_material_digest``; a form
+    without it (J-stale / J-absent cards, the bulk approval, the plain
+    ``/ui`` compose form) is not checked here and keeps today's behaviour.
+    When it is present, the post is refused unless all of these hold at
+    submit time: the material exists, its digest equals the shown one, its
+    ``head_msg_id`` equals the shown one, and the thread head still equals
+    it (fail-to-stale: an unreadable thread head refuses). Pinned by
+    ``tests/unit/test_decision_shown_card_check.py``.
+    """
+    if not shown_material_digest:
+        return None
+    if material is None:
+        return SHOWN_CARD_CHANGED_NOTICE
+    if material_version_digest(material) != shown_material_digest:
+        return SHOWN_CARD_CHANGED_NOTICE
+    if not shown_head_msg_id or material.get("head_msg_id") != shown_head_msg_id:
+        return SHOWN_CARD_CHANGED_NOTICE
+    if thread_head_msg_id is None or thread_head_msg_id != shown_head_msg_id:
+        return SHOWN_CARD_CHANGED_NOTICE
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -1757,6 +1819,10 @@ async def build_judgement_context(
         "material_state": material_state,
         "material": material_for_render,
         "material_head_msg_id": (material or {}).get("head_msg_id"),
+        # 表示した版 (設計 v2 Obj-1-1)。J-fresh のときだけ form に載る。
+        "material_digest": (
+            material_version_digest(material) if material_state == "fresh" else ""
+        ),
         "thread_head_msg_id": head_msg_id,
         "choice_options": choice_options,
         "verification_unavailable": verification_unavailable,
