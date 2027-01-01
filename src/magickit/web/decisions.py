@@ -856,7 +856,8 @@ def _classify_judgement_state(
 #: 送信時に、表示したカードと今のカードが同じかを照らすための文言
 #: (T-conductor-transition-table-post-fields 設計 v2 Obj-1-1)。
 SHOWN_CARD_CHANGED_NOTICE = (
-    "表示した後で、このカードの判断材料かスレッドが更新されました。"
+    "表示したカードが今も同じだと確かめられませんでした"
+    "（判断材料かスレッドが更新されたか、読めませんでした）。"
     "送信していません。今の内容を確かめてから、もう一度送ってください。"
 )
 
@@ -899,6 +900,10 @@ def shown_card_refusal(
     ``head_msg_id`` equals the shown one, and the thread head still equals
     it (fail-to-stale: an unreadable thread head refuses). Pinned by
     ``tests/unit/test_decision_shown_card_check.py``.
+
+    This is a best-effort check at the reads the caller makes, not a
+    commit-time guarantee: a change after those reads and before the post
+    is not caught (see ``chatroom_writes.post_message``).
     """
     if not shown_material_digest:
         return None

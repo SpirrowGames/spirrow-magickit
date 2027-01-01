@@ -100,6 +100,16 @@
    スレッドでも「何が起きたか」の読み物としては意味がある ∴ ここは
    form ブロックだけを差し替える (材料表示は残す).
 #}
+{# 表示した版 (T-conductor-transition-table-post-fields 設計 v2 Obj-1-1).
+   J-fresh で描いたときだけ載せる. 送信時にサーバが今の材料とスレッドの
+   head に照らし, 違えば送らずに描き直す (chatroom_writes.post_message).
+   判断 form と「前例どおり送る」form の両方がこの 1 か所を使う. #}
+{% macro shown_version_fields() -%}
+{% if material_state == "fresh" and material_digest %}
+  <input type="hidden" name="_shown_head_msg_id" value="{{ material_head_msg_id }}">
+  <input type="hidden" name="_shown_material_digest" value="{{ material_digest }}">
+{% endif %}
+{%- endmacro %}
 {% if thread_write_state == "open" %}
 {# 判例のヒントの「前例どおり送る」(T-precedent-hints-on-decision-cards 設計 v4 C).
    提案の計画そのものを送る別の form. ボタンは下の判断 form の中にあり,
@@ -113,13 +123,7 @@
   <input type="hidden" name="_decision_form" value="1">
   <input type="hidden" name="type" value="decide">
   <input type="hidden" name="author" value="human">
-  {# 表示した版 (T-conductor-transition-table-post-fields 設計 v2 Obj-1-1).
-     J-fresh で描いたときだけ載せる. 送信時にサーバが今の材料とスレッドの
-     head に照らし, 違えば送らずに描き直す (chatroom_writes.post_message). #}
-  {% if material_state == "fresh" and material_digest %}
-  <input type="hidden" name="_shown_head_msg_id" value="{{ material_head_msg_id }}">
-  <input type="hidden" name="_shown_material_digest" value="{{ material_digest }}">
-  {% endif %}
+  {{ shown_version_fields() }}
   <input type="hidden" name="_return_to" value="{{ return_to }}">
   <input type="hidden" name="content" value="{{ ph_.proposal.option_id }}">
   <input type="hidden" name="_freeform" value="{{ ph_.proposal.body }}">
@@ -145,13 +149,7 @@
   <input type="hidden" name="_decision_form" value="1">
   <input type="hidden" name="type" value="decide">
   <input type="hidden" name="author" value="human">
-  {# 表示した版 (T-conductor-transition-table-post-fields 設計 v2 Obj-1-1).
-     J-fresh で描いたときだけ載せる. 送信時にサーバが今の材料とスレッドの
-     head に照らし, 違えば送らずに描き直す (chatroom_writes.post_message). #}
-  {% if material_state == "fresh" and material_digest %}
-  <input type="hidden" name="_shown_head_msg_id" value="{{ material_head_msg_id }}">
-  <input type="hidden" name="_shown_material_digest" value="{{ material_digest }}">
-  {% endif %}
+  {{ shown_version_fields() }}
   {# 送信が成功したら、やることに戻る (スレッドへは飛ばない。2026-12-06).
      受け付ける値は chatroom_writes._safe_return_to が決める. 右ペインでは
      inbox.js が送信の直前に今のタブ・絞り込みへ書き換える. #}

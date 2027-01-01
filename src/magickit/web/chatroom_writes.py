@@ -391,7 +391,10 @@ async def _current_thread_head(project: str, thread_id: str) -> str | None:
         await adapter.close()
     if not isinstance(result, dict) or _is_error(result):
         return None
-    value = (result.get("thread") or {}).get("last_msg_id")
+    thread = result.get("thread")
+    if not isinstance(thread, dict):
+        return None
+    value = thread.get("last_msg_id")
     if not isinstance(value, str) or not value.strip():
         return None
     return value.strip()
@@ -606,13 +609,24 @@ async def post_message(
         # 実効宛先が Conductor の起動できない identity なら、その宛先への確認を
         # 求める。判定はこのカードの材料が運ぶ Conductor の判定だけを使い、
         # 材料が読めない / 判定が無いときは求めない (推測で止めない)。
-        material, _material_ok = await _load_material(project, thread_id)
         # 表示した後でカードが変わっていたら送らない (設計 v2 Obj-1-1)。
-        # 照らすのは、この下の確認と同じ 1 回の読みの材料。
+        # 読む順は「スレッドの head → 材料」。材料を先に読むと、head を待つ間に
+        # 同じ head へ上書きされた材料を見逃す (PR #232 gate round 1 #1)。
+        # 保証の範囲は best-effort: この 2 回の読みの時点までの変化だけを見つける。
+        # 材料を読んだ後・投稿するまでの間の上書きや新しい投稿は見つけない
+        # (材料の保存先にも Conclair にも条件付きの書き込みが無いため)。
+        # head より後に材料が変わった場合を拒否することは
+        # tests/unit/test_decision_shown_card_check.py::test_overwrite_while_reading_head_is_refused
+        # が押さえる。照らす材料は、この下の確認と同じ 1 回の読み。
+        shown_thread_head = (
+            await _current_thread_head(project, thread_id)
+            if shown_material_digest else None
+        )
+        material, _material_ok = await _load_material(project, thread_id)
         if shown_material_digest:
             card_refusal = shown_card_refusal(
                 material=material,
-                thread_head_msg_id=await _current_thread_head(project, thread_id),
+                thread_head_msg_id=shown_thread_head,
                 shown_head_msg_id=shown_head_msg_id,
                 shown_material_digest=shown_material_digest,
             )

@@ -185,3 +185,142 @@ async def test_post_without_shown_version_keeps_todays_behaviour():
     r = await _post(adapter, {})
     assert r.status_code in (302, 303), r.text
     adapter.post_message.assert_awaited_once()
+
+
+# ---------------------------------------------------------------------------
+# PR #232 gate round 1
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_overwrite_while_reading_head_is_refused():
+    """#1: a same-head overwrite that lands while the head is being read.
+
+    The head is read before the material, so the material compared is the
+    overwritten one and the post is refused.
+    """
+    await _put_material("A")
+    shown = await _shown_fields()
+    adapter = _adapter()
+    thread = await adapter.get_thread()
+
+    async def overwrite_then_answer(**_kw):
+        await decisions._get_material_store().put_material(
+            project=PROJECT, thread_id=THREAD, head_msg_id="msg-1",
+            signature=None, question="Q?",
+            options=[{"id": "a", "label": "A changed"}],
+            recommendation=None, recommendation_reason=None, unknowns=None,
+        )
+        return thread
+
+    adapter.get_thread = AsyncMock(side_effect=overwrite_then_answer)
+    r = await _post(adapter, shown)
+    assert r.status_code == 400
+    assert decisions.SHOWN_CARD_CHANGED_NOTICE in r.text
+    adapter.post_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("thread_value", ["unavailable", ["msg-1"], 1])
+async def test_malformed_thread_value_is_refused(thread_value):
+    """#2: a non-dict ``thread`` reads as an unknown head and refuses."""
+    await _put_material()
+    shown = await _shown_fields()
+    adapter = _adapter()
+    good = await adapter.get_thread()
+    calls: list[int] = []
+
+    async def malformed_first(**_kw):
+        # Only the submit-time head read gets the malformed value; the
+        # re-render after the refusal reads a normal thread.
+        calls.append(1)
+        return {"thread": thread_value, "messages": []} if len(calls) == 1 else good
+
+    adapter.get_thread = AsyncMock(side_effect=malformed_first)
+    r = await _post(adapter, shown)
+    assert r.status_code == 400, r.text
+    assert decisions.SHOWN_CARD_CHANGED_NOTICE in r.text
+    adapter.post_message.assert_not_awaited()
+
+
+# ---- #3: the "前例どおり送る" (proposal adoption) form ---------------------
+
+from tests.unit.test_escalation_labels import (  # noqa: E402
+    decision_post,
+    fake_adapter,
+    page_get,
+    put_material,
+)
+from tests.unit.test_precedent_hints_web import (  # noqa: E402,F401
+    _form,
+    _proposal,
+    _r6_card,
+    stores,
+)
+
+_FORM_RE = re.compile(r"<form\b(?P<attrs>[^>]*)>(?P<body>.*?)</form>", re.S)
+_SHOWN_RE = re.compile(
+    r'name="(_shown_head_msg_id|_shown_material_digest)" value="([^"]*)"'
+)
+
+
+def _shown_per_form(html: str) -> dict[str, list[tuple[str, str]]]:
+    forms: dict[str, list[tuple[str, str]]] = {}
+    for m_ in _FORM_RE.finditer(html):
+        attrs = m_.group("attrs")
+        if 'id="precedent-send-form"' in attrs:
+            key = "adoption"
+        elif 'class="decision-form"' in attrs:
+            key = "decision"
+        else:
+            continue
+        forms[key] = _SHOWN_RE.findall(m_.group("body"))
+    return forms
+
+
+@pytest.mark.asyncio
+async def test_each_form_carries_both_shown_fields(isolated_material_store, stores):
+    msgs = await _r6_card(isolated_material_store)
+    r = await page_get(fake_adapter(msgs))
+    assert r.status_code == 200, r.text
+    forms = _shown_per_form(r.text)
+    assert set(forms) == {"adoption", "decision"}
+    for key, fields in forms.items():
+        names = sorted(name for name, _ in fields)
+        assert names == ["_shown_head_msg_id", "_shown_material_digest"], key
+        values = dict(fields)
+        assert values["_shown_head_msg_id"] == "msg-2", key
+        assert len(values["_shown_material_digest"]) == 64, key
+
+
+@pytest.mark.asyncio
+async def test_adoption_after_same_head_overwrite_is_refused(
+    isolated_material_store, stores
+):
+    msgs = await _r6_card(isolated_material_store)
+    r = await page_get(fake_adapter(msgs))
+    shown = dict(_shown_per_form(r.text)["adoption"])
+    p = await _proposal(msgs)
+    # 同じ head (msg-2) に, 別の材料を上書きする
+    await put_material(
+        isolated_material_store, "msg-2", stop_reason="human",
+        human_stop="already_reviewed",
+        human_stop_pr_ref="SpirrowGames/spirrow-magickit#13",
+    )
+    adapter = fake_adapter(msgs)
+    r = await decision_post(adapter, {**_form(p), **shown})
+    assert r.status_code == 400, r.text
+    assert decisions.SHOWN_CARD_CHANGED_NOTICE in r.text
+    adapter.post_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_adoption_with_unchanged_card_posts(isolated_material_store, stores):
+    msgs = await _r6_card(isolated_material_store)
+    r = await page_get(fake_adapter(msgs))
+    shown = dict(_shown_per_form(r.text)["adoption"])
+    p = await _proposal(msgs)
+    adapter = fake_adapter(msgs)
+    r = await decision_post(adapter, {**_form(p), **shown})
+    assert r.status_code == 303, r.text
+    adapter.post_message.assert_awaited_once()
