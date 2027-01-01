@@ -147,6 +147,11 @@ def test_target_grammar_refuses(target: Any) -> None:
 # missing, not a str, trailing newline, non-ASCII digits, other shapes.
 MALFORMED_SUCCESS = [
     {},
+    # gate round 1 advisory 4: an error_type that is not a non-empty str is
+    # not a refusal, so it cannot carry a success past the msg_id check.
+    {"error_type": None, "ok": True},
+    {"error_type": "", "ok": True},
+    {"error_type": 1, "ok": True},
     {"target": "T-x"},
     {"msg_id": None},
     {"msg_id": 9},

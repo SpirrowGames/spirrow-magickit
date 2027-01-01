@@ -127,15 +127,16 @@ def target_representable(value: object) -> bool:
 def check_relay_response(out: Any) -> dict[str, Any] | None:
     """X-9: refuse a success-shaped answer without a well-formed ``msg_id``.
 
-    An answer carrying ``error_type`` is Conclair's refusal and is passed
-    through (None). Any other answer must be a dict whose ``msg_id`` is a
+    An answer whose ``error_type`` is a non-empty str is Conclair's refusal
+    and is passed through (None); a null, empty or non-str ``error_type``
+    is not a refusal and gets the ``msg_id`` check like any other answer. Any other answer must be a dict whose ``msg_id`` is a
     str fully matching ``msg-[0-9]+`` (ASCII, no trailing newline);
     otherwise the caller gets ``RelayResponseMalformed``, never a success.
 
     Pinned by tests/unit/test_chatroom_relay.py::test_response_check_refuses_malformed
     and ::test_response_check_passes_good_and_errors.
     """
-    if isinstance(out, dict) and "error_type" in out:
+    if isinstance(out, dict) and isinstance(out.get("error_type"), str) and out["error_type"]:
         return None
     msg_id = out.get("msg_id") if isinstance(out, dict) else None
     if isinstance(msg_id, str) and identifier_representable(msg_id, kind="head"):

@@ -103,7 +103,7 @@ async def test_relay_credential_reaches_relay_tool_only(authed_mcp: Any) -> None
                 await c.get_prompt("probe_prompt")
 
 
-async def test_ordinary_credential_keeps_everything_but_relay(authed_mcp: Any) -> None:
+async def test_ordinary_credential_keeps_everything_and_may_relay(authed_mcp: Any) -> None:
     async with _serving(authed_mcp) as app:
         token = await _mint(authed_mcp.auth, "g-human")
         async with _client(app, token) as c:
@@ -440,3 +440,40 @@ async def test_19_relay_credential_reaches_the_claim_tools(claim_mcp: Any) -> No
             released = (await c.call_tool(
                 "identity_release", {"claim_id": claim_id, "reason": "turn ended"})).data
             assert released == {"ok": True, "state": "released", "claim_id": claim_id}
+
+
+class _RelayRecordingAdapter:
+    """Stands in for Conclair's relay surface; records what relay_post got."""
+
+    def __init__(self, seen: list[Any]) -> None:
+        self._seen = seen
+
+    async def relay_post(self, **kw: Any) -> dict[str, Any]:
+        self._seen.append(kw.get("authenticated_principal", "<absent>"))
+        return {"msg_id": "msg-12", "target": kw["target"]}
+
+    async def close(self) -> None:
+        return None
+
+
+@pytest.mark.parametrize(
+    "upstream,expected", [("g-human", f"google:{HUMAN_EMAIL}"), ("g-relay", RELAY)]
+)
+async def test_relay_tool_forwards_exact_token_principal(
+    authed_mcp: Any, monkeypatch: pytest.MonkeyPatch, upstream: str, expected: str
+) -> None:
+    """Gate round 1 finding 2 / X-5a: through the registered MCP tool on the
+    authenticated instance, relay_post is handed exactly the principal derived
+    from the request's token, for an ordinary and for the relay credential.
+    (An unverified identity cannot invoke the tool at all: the entry refuses
+    it -- test_unverified_email_is_no_principal.)"""
+    from magickit.mcp.tools import chatroom_relay as relay_tool
+
+    seen: list[Any] = []
+    monkeypatch.setattr(relay_tool, "ChatroomAdapter", lambda **_: _RelayRecordingAdapter(seen))
+    async with _serving(authed_mcp) as app:
+        token = await _mint(authed_mcp.auth, upstream)
+        async with _client(app, token) as c:
+            out = (await c.call_tool(RELAY_TOOL_NAME, _RELAY_ARGS)).data
+    assert out["msg_id"] == "msg-12"
+    assert seen == [expected]
