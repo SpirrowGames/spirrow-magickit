@@ -132,6 +132,21 @@ async def test_unverified_email_is_no_principal(authed_mcp: Any) -> None:
                 pass
 
 
+class _RelayRecordingAdapter:
+    """Stands in for Conclair's relay surface; records the complete keyword
+    arguments each relay_post was handed, and answers one fixed success."""
+
+    def __init__(self, seen: list[dict[str, Any]]) -> None:
+        self._seen = seen
+
+    async def relay_post(self, **kw: Any) -> dict[str, Any]:
+        self._seen.append(kw)
+        return {"msg_id": "msg-11", "target": kw["target"]}
+
+    async def close(self) -> None:
+        return None
+
+
 async def test_tailnet_instance_has_relay_tool_without_middleware(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -150,18 +165,7 @@ async def test_tailnet_instance_has_relay_tool_without_middleware(
     sys.modules.pop("magickit.mcp_server", None)
     seen: list[dict[str, Any]] = []
 
-    class _Adapter:
-        def __init__(self, **_: Any) -> None:
-            pass
-
-        async def relay_post(self, **kw: Any) -> dict[str, Any]:
-            seen.append(kw)
-            return {"msg_id": "msg-11", "target": kw["target"]}
-
-        async def close(self) -> None:
-            return None
-
-    monkeypatch.setattr(relay_tool, "ChatroomAdapter", _Adapter)
+    monkeypatch.setattr(relay_tool, "ChatroomAdapter", lambda **_: _RelayRecordingAdapter(seen))
     try:
         mcp = importlib.import_module("magickit.mcp_server").mcp
         assert mcp.auth is None
@@ -442,20 +446,6 @@ async def test_19_relay_credential_reaches_the_claim_tools(claim_mcp: Any) -> No
             assert released == {"ok": True, "state": "released", "claim_id": claim_id}
 
 
-class _RelayRecordingAdapter:
-    """Stands in for Conclair's relay surface; records what relay_post got."""
-
-    def __init__(self, seen: list[Any]) -> None:
-        self._seen = seen
-
-    async def relay_post(self, **kw: Any) -> dict[str, Any]:
-        self._seen.append(kw.get("authenticated_principal", "<absent>"))
-        return {"msg_id": "msg-12", "target": kw["target"]}
-
-    async def close(self) -> None:
-        return None
-
-
 @pytest.mark.parametrize(
     "upstream,expected", [("g-human", f"google:{HUMAN_EMAIL}"), ("g-relay", RELAY)]
 )
@@ -469,11 +459,13 @@ async def test_relay_tool_forwards_exact_token_principal(
     it -- test_unverified_email_is_no_principal.)"""
     from magickit.mcp.tools import chatroom_relay as relay_tool
 
-    seen: list[Any] = []
+    seen: list[dict[str, Any]] = []
     monkeypatch.setattr(relay_tool, "ChatroomAdapter", lambda **_: _RelayRecordingAdapter(seen))
     async with _serving(authed_mcp) as app:
         token = await _mint(authed_mcp.auth, upstream)
         async with _client(app, token) as c:
             out = (await c.call_tool(RELAY_TOOL_NAME, _RELAY_ARGS)).data
-    assert out["msg_id"] == "msg-12"
-    assert seen == [expected]
+    assert out["msg_id"] == "msg-11"
+    (kw,) = seen
+    assert kw.get("authenticated_principal", "<absent>") == expected
+    assert kw["target"] == _RELAY_ARGS["target"]
