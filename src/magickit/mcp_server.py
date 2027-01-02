@@ -235,15 +235,20 @@ rather than calling individual services separately.""",
     # authenticated, so the loop cannot write or delete knowledge.
     knowledge.register_tools(mcp, settings, allow_write=not auth_disabled())
 
-    # T-chatroom-relay-authenticated-post M-1 / M-4: the relay tool and the
-    # middleware confining the relay credential exist only where the caller
-    # had to authenticate, like deploy_approve above.
+    # T-chatroom-relay-post-project-qualified-target (ruling msg-365):
+    # chatroom_relay_post is on both instances, so the conductor can call it
+    # over its tailnet connection; unauthenticated there, it sends no
+    # authenticated_principal. Still not in mindwire-readonly (that proxy
+    # lists tools by name; ADR-2026-12-06-26).
+    chatroom_relay.register_tools(mcp, settings)
+
+    # T-chatroom-relay-authenticated-post M-4: the middleware confining the
+    # relay credential exists only where the caller had to authenticate.
     # T-verimend-m4-b-service-health: get_reconciliation_status returns
-    # verimend's /runs/latest body unchanged, so it shares that condition.
-    # Not on the tailnet / loop instance, and not in mindwire-readonly (that
-    # proxy lists tools by name; ADR-2026-12-06-26).
+    # verimend's /runs/latest body unchanged, so it is only there too.
+    # Not on the tailnet / loop instance, and not in mindwire-readonly.
     if not auth_disabled():
-        chatroom_relay.register_tools(mcp, settings)
+        chatroom_relay.register_scope_middleware(mcp, settings)
         verimend.register_tools(mcp, settings)
 
     # CodePyxis (spirrow-codepyxis T-codepyxis-v1 msg-064 ruling 2): the same

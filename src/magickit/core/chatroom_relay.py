@@ -1,7 +1,7 @@
 """Authenticated relay post: the Magickit-side checks.
 
 T-chatroom-relay-authenticated-post (design v3, msg-2276; go msg after it).
-The relay lets the mindwire daemon, holding a dedicated credential, post a
+The relay lets the mindwire daemon post a
 ``report`` into a thread that the origin thread references, on behalf of the
 persona whose turn it is on the origin thread.
 
@@ -12,8 +12,6 @@ duplicate key) are performed by Conclair inside one transaction, under the
 same thread lock ordinary posts take. Magickit cannot perform them correctly:
 it does not hold that lock. What Magickit checks here is:
 
-- the caller's principal (derived only from the verified access token, never
-  from an argument) is the configured relay principal;
 - the persona is on the relay allow-list, compared by exact canonical name
   with no normalization (ADR-11 point in msg-2263);
 - every identifier that goes into the server-built header is representable
@@ -24,9 +22,14 @@ Conclair repeats the persona, identifier and marker checks itself (v0.6
 Obj-5-1: the server verifies on its own); the Magickit copies fail early with
 the same ``error_type`` so the caller sees one vocabulary.
 
-ADR-09 D-4 (msg-2263 addition): the principal is compared only with the
-configured principal value. It is never written to ``author`` and never
-compared with ``author``.
+T-chatroom-relay-post-project-qualified-target (design v1, Bohr; ruling
+msg-365 via msg-4059): the caller is no longer compared with a relay
+principal (X-5). ``author`` is the self-declared persona, and the verified
+principal, when there is one, is passed to Conclair as
+``authenticated_principal`` only (ADR-09 D-4); it is never written to
+``author`` and never compared with ``author``. ``target`` may be
+project-qualified, ``<project>/<thread-id>`` (X-1 / X-3), and a successful
+answer must carry a ``msg_id`` of the form ``msg-[0-9]+`` (X-9).
 """
 
 from __future__ import annotations
@@ -101,24 +104,47 @@ def principal_from_access_token(token: Any) -> str | None:
     return PRINCIPAL_GOOGLE_PREFIX + email.strip()
 
 
-def check_relay_principal(principal: str | None, configured: str) -> dict[str, Any] | None:
-    """Refuse unless ``principal`` equals the configured relay principal.
+def target_representable(value: object) -> bool:
+    """Is ``value`` a relay target Conclair can address (X-1 / X-3)?
 
-    An empty configuration refuses every relay (fail-closed). Exact match.
+    ``T`` (a thread in the origin project) or ``P/T``, split at the first
+    ``/``; each part must be a whole name (:func:`identifier_representable`),
+    so an empty part or a second ``/`` (``p/a/b``) is refused. The same
+    grammar as Conclair's ``split_thread_ref`` + ``IDENTIFIER_RE``.
 
-    Pinned by tests/unit/test_chatroom_relay.py::test_principal_check_fail_closed.
+    Pinned by tests/unit/test_chatroom_relay.py::test_target_grammar.
     """
-    if not configured:
-        return relay_error(
-            "RelayPrincipalNotAllowed",
-            "relay is disabled: chatroom_relay_principal is not configured",
-        )
-    if principal is None or principal != configured:
-        return relay_error(
-            "RelayPrincipalNotAllowed",
-            "the authenticated principal is not the relay principal",
-        )
-    return None
+    if not isinstance(value, str):
+        return False
+    if "/" not in value:
+        return identifier_representable(value, kind="name")
+    project, thread = value.split("/", 1)
+    return identifier_representable(project, kind="name") and identifier_representable(
+        thread, kind="name"
+    )
+
+
+def check_relay_response(out: Any) -> dict[str, Any] | None:
+    """X-9: refuse a success-shaped answer without a well-formed ``msg_id``.
+
+    An answer whose ``error_type`` is a non-empty str is Conclair's refusal
+    and is passed through (None); a null, empty or non-str ``error_type``
+    is not a refusal and gets the ``msg_id`` check like any other answer. Any other answer must be a dict whose ``msg_id`` is a
+    str fully matching ``msg-[0-9]+`` (ASCII, no trailing newline);
+    otherwise the caller gets ``RelayResponseMalformed``, never a success.
+
+    Pinned by tests/unit/test_chatroom_relay.py::test_response_check_refuses_malformed
+    and ::test_response_check_passes_good_and_errors.
+    """
+    if isinstance(out, dict) and isinstance(out.get("error_type"), str) and out["error_type"]:
+        return None
+    msg_id = out.get("msg_id") if isinstance(out, dict) else None
+    if isinstance(msg_id, str) and identifier_representable(msg_id, kind="head"):
+        return None
+    return relay_error(
+        "RelayResponseMalformed",
+        "Conclair answered the relay without a well-formed msg_id",
+    )
 
 
 def check_relay_request(
@@ -140,9 +166,14 @@ def check_relay_request(
         ("name", "origin_thread", origin_thread),
         ("head", "head_msg_id", head_msg_id),
         ("name", "persona", persona),
-        ("name", "target", target),
+        ("target", "target", target),
     ):
-        if not identifier_representable(value, kind=kind):
+        ok = (
+            target_representable(value)
+            if kind == "target"
+            else identifier_representable(value, kind=kind)
+        )
+        if not ok:
             return relay_error(
                 "RelayIdentifierNotRepresentable",
                 f"{field} cannot be written into the relay header",

@@ -211,8 +211,10 @@ async def test_ordinary_and_relay_credentials_are_unchanged_by_confinement(
                 assert prompt.messages[0].content.text == "prompt-ok"
                 closed = await _ordinary_close_by_bohr(c, bohr_store)
                 assert "error_type" not in closed, closed
-                with pytest.raises(ToolError, match="requires the relay credential"):
-                    await c.call_tool(RELAY_TOOL_NAME, _RELAY_ARGS)
+                out = (await c.call_tool(RELAY_TOOL_NAME, _RELAY_ARGS)).data
+                # msg-365: no longer refused to other callers; the call reaches
+                # the principal surface (unset here).
+                assert out["error_type"] == "RelayPrincipalSurfaceUnavailable"
 
             relay = await _mint(sweeper_mcp.auth, "g-relay")
             async with _client(app, relay) as c:

@@ -114,6 +114,78 @@ def test_request_check_marker_case_insensitive(content: str) -> None:
     assert err is not None and err["error_type"] == "RelayMarkerInBody"
 
 
+# --- target grammar (X-1 / X-3) ----------------------------------------------
+
+@pytest.mark.parametrize(
+    "target",
+    ["T-target", "spirrow-conclair/T-target", "a/b", "p" * 200 + "/T-x",
+     "spirrow.x_y-z/" + "t" * 200],
+)
+def test_target_grammar(target: str) -> None:
+    assert core.target_representable(target)
+    assert core.check_relay_request(**_req(target=target)) is None
+
+
+@pytest.mark.parametrize(
+    "target",
+    ["/T-x", "p/", "/", "p/a/b", "p//b", "-p/T-x", ".p/T-x", "p q/T-x",
+     "p" * 201 + "/T-x", "p/" + "t" * 201, "p/T-x\n", "p\n/T-x", "p/T-x\r",
+     "p/T-x -->", "", "p/\u0661", None, 3],
+)
+def test_target_grammar_refuses(target: Any) -> None:
+    assert not core.target_representable(target)
+    if isinstance(target, str):
+        err = core.check_relay_request(**_req(target=target))
+        assert err is not None
+        assert err["error_type"] == "RelayIdentifierNotRepresentable"
+        assert err["details"]["field"] == "target"
+
+
+# --- response check (X-9) -----------------------------------------------------
+
+# Shared rejection examples with mindwire #754's response check (advisory 3):
+# missing, not a str, trailing newline, non-ASCII digits, other shapes.
+MALFORMED_SUCCESS = [
+    {},
+    # gate round 1 advisory 4: an error_type that is not a non-empty str is
+    # not a refusal, so it cannot carry a success past the msg_id check.
+    {"error_type": None, "ok": True},
+    {"error_type": "", "ok": True},
+    {"error_type": 1, "ok": True},
+    {"target": "T-x"},
+    {"msg_id": None},
+    {"msg_id": 9},
+    {"msg_id": ["msg-9"]},
+    {"msg_id": ""},
+    {"msg_id": "msg-9\n"},
+    {"msg_id": "msg-9\r"},
+    {"msg_id": " msg-9"},
+    {"msg_id": "msg-"},
+    {"msg_id": "msg-\u0669"},
+    {"msg_id": "MSG-9"},
+    {"msg_id": "msg-9a"},
+    {"msg_id": "m-9"},
+    None,
+    "msg-9",
+    ["msg-9"],
+]
+
+
+@pytest.mark.parametrize("out", MALFORMED_SUCCESS)
+def test_response_check_refuses_malformed(out: Any) -> None:
+    err = core.check_relay_response(out)
+    assert err is not None and err["error_type"] == "RelayResponseMalformed"
+
+
+@pytest.mark.parametrize(
+    "out",
+    [{"msg_id": "msg-9"}, {"msg_id": "msg-0012", "target": "p/T"},
+     {"error_type": "RelayStaleHead", "error": "stale"}],
+)
+def test_response_check_passes_good_and_errors(out: Any) -> None:
+    assert core.check_relay_response(out) is None
+
+
 # --- principal ---------------------------------------------------------------
 
 def test_principal_requires_verified_email() -> None:
@@ -124,16 +196,6 @@ def test_principal_requires_verified_email() -> None:
     assert core.principal_from_access_token(_token("  ")) is None
     assert core.principal_from_access_token(None) is None
     assert core.principal_from_access_token(SimpleNamespace(claims=None)) is None
-
-
-def test_principal_check_fail_closed() -> None:
-    assert core.check_relay_principal(RELAY, "")["error_type"] == "RelayPrincipalNotAllowed"
-    assert core.check_relay_principal(None, RELAY)["error_type"] == "RelayPrincipalNotAllowed"
-    assert (
-        core.check_relay_principal("google:Relay@example.com", RELAY)["error_type"]
-        == "RelayPrincipalNotAllowed"
-    )
-    assert core.check_relay_principal(RELAY, RELAY) is None
 
 
 # --- M-4 scope ---------------------------------------------------------------
@@ -170,16 +232,12 @@ def test_scope_relay_principal_may_call_claim_tools(name: str) -> None:
 
 @pytest.mark.parametrize("principal", [None, "google:someone@example.com"])
 @pytest.mark.parametrize("configured", ["", RELAY])
-def test_scope_relay_tool_refused_to_others(principal: str | None, configured: str) -> None:
-    assert tool.relay_scope_refusal(
-        tool_name=core.RELAY_TOOL_NAME, principal=principal, relay_principal=configured
-    )
-    assert (
-        tool.relay_scope_refusal(
-            tool_name="chatroom_post_message", principal=principal, relay_principal=configured
-        )
-        is None
-    )
+def test_scope_relay_tool_open_to_others(principal: str | None, configured: str) -> None:
+    """msg-365: the relay tool is no longer refused to other callers."""
+    for name in (core.RELAY_TOOL_NAME, "chatroom_post_message"):
+        assert tool.relay_scope_refusal(
+            tool_name=name, principal=principal, relay_principal=configured
+        ) is None
 
 
 async def test_middleware_enforces_scope(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -197,6 +255,7 @@ async def test_middleware_enforces_scope(monkeypatch: pytest.MonkeyPatch) -> Non
     def pr() -> str:
         return "prompt-ok"
 
+    tool.register_scope_middleware(mcp, _settings())
     tool.register_tools(mcp, _settings())
     state: dict[str, str | None] = {"p": RELAY}
     monkeypatch.setattr(tool, "current_principal", lambda: state["p"])
@@ -209,14 +268,15 @@ async def test_middleware_enforces_scope(monkeypatch: pytest.MonkeyPatch) -> Non
             await c.read_resource("test://r")
         with pytest.raises(McpError, match="may not fetch prompts"):
             await c.get_prompt("pr")
-        # ordinary principal and no principal keep all three, lose the relay
+        # ordinary principal and no principal keep all three and, since
+        # msg-365, the relay tool too (it reaches the unset principal surface)
         for p in ("google:human@example.com", None):
             state["p"] = p
             assert (await c.call_tool("other", {})).data == "ok"
             assert (await c.read_resource("test://r"))[0].text == "resource-ok"
             assert (await c.get_prompt("pr")).messages[0].content.text == "prompt-ok"
-            with pytest.raises(ToolError):
-                await c.call_tool(core.RELAY_TOOL_NAME, _req())
+            out = (await c.call_tool(core.RELAY_TOOL_NAME, _req())).data
+            assert out["error_type"] == "RelayPrincipalSurfaceUnavailable"
 
 
 # --- adapter routing -----------------------------------------------------------
@@ -308,26 +368,68 @@ async def test_relay_post_wire_contract() -> None:
     await a.close()
 
 
+async def test_relay_post_wire_contract_without_principal() -> None:
+    uds_seen, uds = _recorder()
+    a = ChatroomAdapter("http://tcp", principal_transport=uds)
+    await a.relay_post(**{**_relay_adapter_kw(), "authenticated_principal": None,
+                          "target": "spirrow-conclair/T-target"})
+    (req,) = uds_seen
+    assert req.url.path == "/v1/projects/spirrow-magickit/threads/T-origin/relay"
+    body = json.loads(req.content)
+    assert "authenticated_principal" not in body
+    assert body["target"] == "spirrow-conclair/T-target"
+    await a.close()
+
+
 # --- tool body -------------------------------------------------------------------
 
 async def test_relay_tool_refuses_before_conclair() -> None:
     uds_seen, uds = _recorder()
     a = ChatroomAdapter("http://tcp", principal_transport=uds)
     s = _settings()
-    for principal, req, expected in [
-        ("google:other@example.com", _req(), "RelayPrincipalNotAllowed"),
-        (RELAY, _req(persona="Heisenberg"), "RelayRoleNotAllowed"),
-        (RELAY, _req(target="T-x\n"), "RelayIdentifierNotRepresentable"),
-        (RELAY, _req(content="mindwire:relay"), "RelayMarkerInBody"),
+    for req, expected in [
+        (_req(persona="Heisenberg"), "RelayRoleNotAllowed"),
+        (_req(target="T-x\n"), "RelayIdentifierNotRepresentable"),
+        (_req(target="p/a/b"), "RelayIdentifierNotRepresentable"),
+        (_req(content="mindwire:relay"), "RelayMarkerInBody"),
     ]:
-        out = await tool.relay_post(s, principal=principal, adapter=a, **req)
+        out = await tool.relay_post(s, principal=RELAY, adapter=a, **req)
         assert out["error_type"] == expected
-    out = await tool.relay_post(_settings(chatroom_relay_principal=""), principal=RELAY, adapter=a, **_req())
-    assert out["error_type"] == "RelayPrincipalNotAllowed"
     assert not uds_seen
-    out = await tool.relay_post(s, principal=RELAY, adapter=a, **_req())
+    # msg-365: no principal check -- any principal, or none, and an empty
+    # chatroom_relay_principal all reach Conclair.
+    for settings, principal in [
+        (s, RELAY),
+        (s, "google:other@example.com"),
+        (_settings(chatroom_relay_principal=""), RELAY),
+    ]:
+        out = await tool.relay_post(settings, principal=principal, adapter=a, **_req())
+        assert out == {"msg_id": "msg-9"}
+    assert len(uds_seen) == 3
+    assert all(json.loads(r.content)["authenticated_principal"] for r in uds_seen)
+    await a.close()
+
+
+async def test_relay_tool_unauthenticated_omits_principal() -> None:
+    uds_seen, uds = _recorder()
+    a = ChatroomAdapter("http://tcp", principal_transport=uds)
+    out = await tool.relay_post(
+        _settings(), principal=None, adapter=a, **_req(target="spirrow-conclair/T-target")
+    )
     assert out == {"msg_id": "msg-9"}
-    assert len(uds_seen) == 1
+    (req,) = uds_seen
+    assert "authenticated_principal" not in json.loads(req.content)
+    await a.close()
+
+
+@pytest.mark.parametrize("answer", [{"ok": True}, {"msg_id": "msg-9\n"}, {"msg_id": 9}])
+async def test_relay_tool_malformed_success_is_an_error(answer: Any) -> None:
+    def handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=answer)
+
+    a = ChatroomAdapter("http://tcp", principal_transport=httpx.MockTransport(handler))
+    out = await tool.relay_post(_settings(), principal=RELAY, adapter=a, **_req())
+    assert out["error_type"] == "RelayResponseMalformed"
     await a.close()
 
 
@@ -361,10 +463,10 @@ def test_tool_has_no_principal_argument() -> None:
     assert "authenticated_principal" not in t.parameters["properties"]
 
 
-# M-1 registration is checked at runtime against the production server in
+# Registration is checked at runtime against the production server in
 # tests/unit/test_chatroom_relay_auth_integration.py
 # (::test_relay_credential_reaches_relay_tool_only and
-# ::test_tailnet_instance_has_no_relay_tool).
+# ::test_tailnet_instance_has_relay_tool_without_middleware).
 
 
 # --- principal on the existing write paths (M-2) -------------------------------
